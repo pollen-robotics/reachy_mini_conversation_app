@@ -65,6 +65,11 @@ def _call_item(name: str, args: dict[str, Any], call_id: str = "c1") -> dict[str
     }
 
 
+def _reasoning_item(rs_id: str = "rs_1") -> dict[str, Any]:
+    """Build a reasoning output item as emitted by reasoning models (gpt-5.x)."""
+    return {"type": "reasoning", "id": rs_id, "summary": [], "status": "completed"}
+
+
 @pytest.fixture
 def manager(tmp_path: Path) -> MemoryManager:
     """Create a fresh MemoryManager and queue one non-live log to dream on."""
@@ -118,6 +123,42 @@ class TestDreamerSingleLog:
         memory_file = manager.memories_dir / "2026-04-14_user-name_a01.md"
         assert memory_file.is_file()
         assert manager.active_memory_path.read_text(encoding="utf-8").count("[2026-04-14_user-name_a01]") == 1
+
+    def test_reasoning_items_are_replayed_without_status(self, manager: MemoryManager) -> None:
+        """Reasoning items are replayed in the next turn's input without `status`.
+
+        Reasoning models require the `reasoning` item to be echoed back alongside its
+        `function_call`; the output-only `status` field must be stripped on input.
+        """
+        steps: list[list[dict[str, Any]]] = [
+            [
+                _reasoning_item("rs_abc"),
+                _call_item(
+                    "write_memory",
+                    {
+                        "id": "2026-04-14_user-name_a01",
+                        "body": "User's name is Rémi.",
+                        "kind": "fact",
+                        "tags": ["identity"],
+                        "sources": ["2026-04-14_09-15.log"],
+                    },
+                    call_id="c1",
+                ),
+            ],
+            [_msg_item("Done.")],
+        ]
+        fake = _FakeClient(responses=_FakeResponses(on_create=lambda _i: steps.pop(0)))
+        Dreamer(manager, model="fake-model", client=fake).run()
+
+        # The second LLM call's input must include the reasoning item, before its
+        # function_call, with no `status` key.
+        second_input = fake.responses.calls[1]["input"]
+        reasoning = [it for it in second_input if it.get("type") == "reasoning"]
+        assert len(reasoning) == 1
+        assert reasoning[0]["id"] == "rs_abc"
+        assert "status" not in reasoning[0]
+        types = [it.get("type") for it in second_input]
+        assert types.index("reasoning") < types.index("function_call")
 
     def test_overlap_update_flow(self, manager: MemoryManager) -> None:
         """Scripted LLM: consult existing, then update instead of create."""

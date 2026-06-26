@@ -537,6 +537,14 @@ class Dreamer:
                     if final_text:
                         logger.info("[DREAM] Dreamer on %s said: %s", filename, final_text)
                     input_items.append(item_dict)
+                elif item_type == "reasoning":
+                    # Reasoning models (e.g. gpt-5.x) emit a `reasoning` item before each
+                    # `function_call`. The Responses API rejects a follow-up turn that
+                    # echoes the function_call in `input` without its paired reasoning
+                    # item, so replay it, preserving output order. Drop the output-only
+                    # `status` field, which is not accepted on input items.
+                    item_dict.pop("status", None)
+                    input_items.append(item_dict)
                 else:
                     logger.debug("[DREAM] Ignoring output item type=%s", item_type)
 
