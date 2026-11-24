@@ -19,6 +19,7 @@ default_tools = [
   "hugging_face_hub",
   "compose_song",
   "play_song",
+  "speak_in_voice",
   "pollen_robotics_reachy_mini_search_tool__search_web",
   "pollen_robotics_reachy_mini_weather_tool__get_weather",
   "pollen_robotics_reachy_mini_knowledge_tool__get_info",
