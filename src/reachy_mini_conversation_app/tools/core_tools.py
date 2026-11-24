@@ -53,6 +53,8 @@ class ToolDependencies:
     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader
     pending_nfc_write: "dict[str, str] | None" = None  # {"code", "personality"} waiting for a blank tag
     recently_written_codes: "set[str]" = field(default_factory=set)  # written but not yet welcomed
+    # True while the robot speaks or the user talks; set by the realtime handler.
+    conversation_busy: Callable[[], bool] | None = None
 
 
 class ToolSpec(TypedDict):
