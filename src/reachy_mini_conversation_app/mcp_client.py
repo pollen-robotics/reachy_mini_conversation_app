@@ -378,7 +378,8 @@ class RemoteMcpToolClient:
                     f"Timed out calling MCP tool '{namespaced_tool_name}' from '{self.server.alias}'."
                 ) from exc
             raise McpToolInvocationError(
-                f"Failed to call MCP tool '{namespaced_tool_name}' from '{self.server.alias}': {exc}"
+                f"Failed to call MCP tool '{namespaced_tool_name}' from '{self.server.alias}': "
+                f"{_describe_exception(exc)}"
             ) from exc
 
         return RemoteToolCallResponse.from_call_tool_result(
