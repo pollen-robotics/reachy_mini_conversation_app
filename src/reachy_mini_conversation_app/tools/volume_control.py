@@ -21,7 +21,6 @@ class VolumeControl(Tool):
     description = (
         "Read or change Reachy's own speaker or microphone volume (0-100). Omit 'level' to read the current "
         "value; call without 'level' first when the user asks for a relative change like 'louder' or 'quieter'. "
-        "Setting the speaker volume plays a short confirmation beep on the robot."
     )
     parameters_schema = {
         "type": "object",
