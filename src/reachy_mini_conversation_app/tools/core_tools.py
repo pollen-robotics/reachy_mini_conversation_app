@@ -10,14 +10,14 @@ import importlib.util
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Callable, ClassVar, Sequence, TypedDict
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import field, dataclass
 
 from reachy_mini import ReachyMini
 from reachy_mini_conversation_app.config import config, list_tool_module_names
 from reachy_mini_conversation_app.mcp_client import McpToolTimeoutError, McpToolInvocationError
 from reachy_mini_conversation_app.tool_spaces import build_remote_client, read_installed_tool_spaces
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
-from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names
+from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names, read_profile_tool_override
 from reachy_mini_conversation_app.tools.tool_constants import SystemTool
 
 
@@ -44,6 +44,11 @@ class ToolDependencies:
     camera_enabled: bool = False
     motion_duration_s: float = 1.0
     go_to_sleep: Callable[[], dict[str, Any]] | None = None
+    # NFC accessory reader (injected at runtime by console.py)
+    nfc_client: Any | None = None  # NfcDaemonClient
+    blank_tag_present: bool = False  # True while a blank NFC tag is on the reader
+    pending_nfc_write: "dict[str, str] | None" = None  # {"code", "personality"} waiting for a blank tag
+    recently_written_codes: "set[str]" = field(default_factory=set)  # written but not yet welcomed
 
 
 class ToolSpec(TypedDict):
@@ -90,12 +95,32 @@ class Tool(abc.ABC):
 
 
 ALL_TOOLS: Dict[str, Tool] = {}
-_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None] | None = None
+_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None, bool] | None = None
 _TOOLS_INSTANCE_PATH: str | Path | None = None
 _LOADED_TOOL_CLASS_CACHE: Dict[tuple[str, str], List[type[Tool]]] = {}
 _REMOTE_TOOL_RETRY_DELAY_S = 0.25
 _TOOLS_LOCK = threading.RLock()
 _EXTERNAL_TOOL_MODULE_NAMESPACE = "reachy_mini_conversation_app._external_tools"
+
+# The accessory tool is offered only while an NFC reader is attached; rfid_routes flips
+# this flag, which is part of the registry signature so initialize_tools() rebuilds.
+ACCESSORY_PERSONALITY_TOOL_NAME = "create_accessory_personality"
+_ACCESSORY_PERSONALITY_TOOL_AVAILABLE = False
+
+
+def set_accessory_personality_tool_available(available: bool) -> bool:
+    """Offer or withdraw the accessory-personality tool; return whether it changed."""
+    global _ACCESSORY_PERSONALITY_TOOL_AVAILABLE
+    with _TOOLS_LOCK:
+        if _ACCESSORY_PERSONALITY_TOOL_AVAILABLE == available:
+            return False
+        _ACCESSORY_PERSONALITY_TOOL_AVAILABLE = available
+    logger.info(
+        "%s tool %s",
+        ACCESSORY_PERSONALITY_TOOL_NAME,
+        "available (NFC reader attached)" if available else "withdrawn (no NFC reader)",
+    )
+    return True
 
 
 class RemoteMcpTool(Tool):
@@ -281,7 +306,9 @@ def _build_tool_registry(
     return {tool.name: tool for tool in tool_instances}
 
 
-def _tool_registry_signature(instance_path: str | Path | None) -> tuple[str, str, str | None, bool, str | None]:
+def _tool_registry_signature(
+    instance_path: str | Path | None,
+) -> tuple[str, str, str | None, bool, str | None, bool]:
     """Return the runtime inputs that determine the active tool registry."""
     return (
         config.REACHY_MINI_CUSTOM_PROFILE or "default",
@@ -289,6 +316,7 @@ def _tool_registry_signature(instance_path: str | Path | None) -> tuple[str, str
         _normalize_signature_path(config.TOOLS_DIRECTORY),
         bool(config.AUTOLOAD_EXTERNAL_TOOLS),
         _normalize_signature_path(instance_path),
+        _ACCESSORY_PERSONALITY_TOOL_AVAILABLE,
     )
 
 
@@ -304,6 +332,16 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
         raise RuntimeError(f"Failed to read tools for profile {profile!r}") from exc
 
     tool_names.extend(tool.value for tool in SystemTool if tool.value not in tool_names)
+
+    # Offered by default to every profile while a reader is attached, unless the
+    # profile's tools were set explicitly in the Tool access panel.
+    if _ACCESSORY_PERSONALITY_TOOL_AVAILABLE:
+        has_explicit_toolset = read_profile_tool_override(profile, instance_path) is not None
+        if not has_explicit_toolset and ACCESSORY_PERSONALITY_TOOL_NAME not in tool_names:
+            tool_names.append(ACCESSORY_PERSONALITY_TOOL_NAME)
+    elif ACCESSORY_PERSONALITY_TOOL_NAME in tool_names:
+        # No reader: the tool cannot run, so never offer it even if a profile lists it.
+        tool_names.remove(ACCESSORY_PERSONALITY_TOOL_NAME)
 
     if config.AUTOLOAD_EXTERNAL_TOOLS:
         discovered_external_tools = list_tool_module_names(config.TOOLS_DIRECTORY)

@@ -4,7 +4,15 @@
  * Robot stays live, tapping the orb only mutes or unmutes the user's mic.
  */
 
-import { applyPersonality, getMicState, listPersonalities, setMicMuted, subscribe, untilReady } from "../api.js";
+import {
+  applyPersonality,
+  getMicState,
+  listPersonalities,
+  setMicMuted,
+  subscribe,
+  untilReady,
+} from "../api.js";
+import { createAccessoryToast } from "../components/accessory-toast.js";
 import { createConversationPanel } from "../components/conversation-panel.js";
 import { createLanguagePicker } from "../components/language-picker.js";
 import { ORB_STATES } from "../constants.js";
@@ -45,6 +53,7 @@ export async function mountTalkView({ outlet, signal }) {
     defaultAction.hidden = true;
     defaultAction.addEventListener("click", onSetDefault);
   }
+  const accessoryToast = createAccessoryToast({ signal });
   const languageRoot = document.querySelector('[data-component="language-picker"]');
   const languagePicker = languageRoot
     ? createLanguagePicker({
@@ -69,12 +78,22 @@ export async function mountTalkView({ outlet, signal }) {
     signal,
   });
 
+  const stopWatchingPersonality = subscribe("conversation.personality", () => {
+    void refreshPersonalityState();
+  });
+
   signal.addEventListener("abort", cleanup, { once: true });
 
   const view = h(
     "section",
     { class: "view view--talk" },
-    h("div", { class: "talk__stage" }, h("div", { class: "talk__orb-wrap" }, orb.root), caption),
+    h(
+      "div",
+      { class: "talk__stage" },
+      h("div", { class: "talk__orb-wrap" }, orb.root),
+      caption,
+      accessoryToast
+    ),
     conversationPanel.root
   );
   outlet.replaceChildren(view);
@@ -136,6 +155,7 @@ export async function mountTalkView({ outlet, signal }) {
       defaultAction.hidden = true;
       defaultAction.removeEventListener("click", onSetDefault);
     }
+    stopWatchingPersonality();
   }
 
   function restingState() {

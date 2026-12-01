@@ -9,7 +9,7 @@ import asyncio
 import logging
 import itertools
 import threading
-from typing import Any, List, TypeVar, Optional
+from typing import TYPE_CHECKING, Any, List, TypeVar, Optional, cast
 from pathlib import Path
 from collections import deque
 from collections.abc import Mapping, Callable, Coroutine
@@ -42,9 +42,11 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_language, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32
+from reachy_mini_conversation_app.rfid_routes import RfidController, register_rfid_methods
 from reachy_mini_conversation_app.memory_routes import register_memory_methods
 from reachy_mini_conversation_app.profile_store import canonical_profile_name
 from reachy_mini_conversation_app.vision_routes import register_vision_methods
+from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.settings_store import (
     AppSettings,
     update_settings,
@@ -54,6 +56,7 @@ from reachy_mini_conversation_app.settings_store import (
 from reachy_mini_conversation_app.language_routes import LanguageScope, register_language_methods
 from reachy_mini_conversation_app.startup_settings import read_startup_settings, write_startup_settings
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies, initialize_tools
+from reachy_mini_conversation_app.nfc_daemon_client import NO_BOARD
 from reachy_mini_conversation_app.tool_space_routes import register_tool_space_methods
 from reachy_mini_conversation_app.personality_routes import (
     build_personality_ops,
@@ -80,6 +83,10 @@ except Exception:  # pragma: no cover - only loaded when settings_app is used
     FileResponse = object  # type: ignore
     StaticFiles = object  # type: ignore
     BaseModel = object  # type: ignore
+
+if TYPE_CHECKING:
+    from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+
 
 logger = logging.getLogger(__name__)
 ResultT = TypeVar("ResultT")
@@ -108,7 +115,7 @@ LOCAL_PLAYER_BACKEND = (
     or getattr(MediaBackend, "DEFAULT", None)
 )
 
-HandlerFactory = Callable[[Optional[str]], ConversationHandler]
+HandlerFactory = Callable[[], ConversationHandler]
 
 LEGACY_STARTUP_ENV_NAMES = (
     "REACHY_MINI_CUSTOM_PROFILE",
@@ -130,7 +137,7 @@ class LocalStream:
         settings_app: Optional[FastAPI] = None,
         instance_path: Optional[str] = None,
         handler_factory: HandlerFactory | None = None,
-        startup_voice: Optional[str] = None,
+        startup_accessory_personality: Optional[str] = None,
         tool_deps: ToolDependencies | None = None,
         camera_forced_off: bool = False,
     ):
@@ -139,6 +146,8 @@ class LocalStream:
         - ``settings_app``: the Reachy Mini Apps FastAPI to attach settings endpoints.
         - ``instance_path``: directory where per-instance ``.env`` should be stored.
         - ``handler_factory``: builds a fresh handler for the currently selected backend.
+        - ``startup_accessory_personality``: the personality the app started as
+          because an accessory was already on the reader.
         - ``tool_deps``: live tool dependencies, so vision.* can toggle the camera.
         """
         self._robot = robot
@@ -148,7 +157,6 @@ class LocalStream:
         self._restart_requested = asyncio.Event()
         self._tasks: List[asyncio.Task[None]] = []
         self._handler_factory = handler_factory
-        self._voice_override = startup_voice
         self._settings_app: Optional[FastAPI] = settings_app
         self._instance_path: Optional[str] = instance_path
         self._tool_deps = tool_deps
@@ -172,13 +180,24 @@ class LocalStream:
         self._conversation_seq = itertools.count(int(time.time() * 1000))
         # Per-role throttle timestamps for conversation.level (orb audio meter).
         self._last_level_emit: dict[str, float] = {}
+        # NFC accessory reader, started with the JSON-RPC surface. Set before
+        # _install_handler so the first install can inject it like any later one.
+        self._rfid_controller: Optional[RfidController] = None
+        self._startup_accessory_personality = startup_accessory_personality
         self._install_handler(handler)
 
     def _install_handler(self, handler: ConversationHandler) -> None:
         """Set the active handler and wire LocalStream-owned helpers into it."""
         self.handler = handler
         self.handler._clear_queue = self.clear_audio_queue
+        self._inject_rfid_into_handler()
         self._attach_observers_to_handler()
+
+    def _inject_rfid_into_handler(self) -> None:
+        """Hand the NFC reader to the active handler's tool dependencies."""
+        deps = getattr(self.handler, "deps", None)
+        if self._rfid_controller is not None and deps is not None:
+            deps.nfc_client = self._rfid_controller.client
 
     def _attach_observers_to_handler(self) -> None:
         """Wire the handler's activity, transcript and latency observers to JSON-RPC pushes."""
@@ -265,6 +284,14 @@ class LocalStream:
                 self._last_turn_state = state
                 self._rpc.broadcast_threadsafe("conversation.turn", {"state": state})
 
+    def notify_personality(self, profile: Optional[str]) -> None:
+        """Push a conversation.personality notification to JSON-RPC clients."""
+        if self._rpc is not None:
+            self._rpc.broadcast_threadsafe(
+                "conversation.personality",
+                {"profile": canonical_profile_name(profile)},
+            )
+
     def emit_phase(self, phase: str, reason: Optional[str] = None) -> None:
         """Push a conversation.phase notification to JSON-RPC clients."""
         if self._rpc is not None:
@@ -290,7 +317,7 @@ class LocalStream:
         """Create and install a fresh handler for the current runtime backend config."""
         if self._handler_factory is None:
             return self.handler
-        handler = self._handler_factory(self._voice_override)
+        handler = self._handler_factory()
         self._install_handler(handler)
         return handler
 
@@ -466,22 +493,26 @@ class LocalStream:
         """Remember the camera switch across restarts."""
         self._save_settings(AppSettings(camera_enabled=enabled))
 
-    def _persist_personality(self, profile: Optional[str], voice_override: Optional[str] = None) -> None:
-        """Persist startup profile and voice in instance-local UI settings."""
+    def _persist_personality(self, profile: Optional[str]) -> None:
+        """Persist the startup personality in instance-local UI settings."""
         if LOCKED_PROFILE is not None:
             return
         selection = (profile or "").strip() or None
-        normalized_voice_override = (voice_override or "").strip() or None
         set_custom_profile(selection)
+        self._write_startup_personality(selection)
 
+    def _persist_default_personality(self, profile: Optional[str]) -> None:
+        """Save the startup personality without making it the running one."""
+        if LOCKED_PROFILE is not None:
+            return
+        self._write_startup_personality((profile or "").strip() or None)
+
+    def _write_startup_personality(self, selection: Optional[str]) -> None:
+        """Write the startup personality to instance-local UI settings."""
         if not self._instance_path:
             return
         try:
-            write_startup_settings(
-                self._instance_path,
-                profile=selection,
-                voice=normalized_voice_override,
-            )
+            write_startup_settings(self._instance_path, profile=selection)
             self._remove_persisted_env_values(LEGACY_STARTUP_ENV_NAMES)
             logger.info("Persisted startup personality settings to %s", Path(self._instance_path))
         except Exception as e:
@@ -503,25 +534,55 @@ class LocalStream:
             set_custom_profile(previous_profile)
             raise
 
+        self.notify_personality(profile)
         await self.request_backend_restart("personality_changed")
         return "Applied personality and restarting backend."
+
+    def _nfc_status(self) -> dict[str, object]:
+        """Summarise the NFC accessory reader for the settings panel.
+
+        Kept cheap: the polling thread already holds a fresh reading, so this
+        never waits on the daemon.
+        """
+        controller = self._rfid_controller
+        if controller is None:
+            return {"nfc_supported": False, "nfc_connected": False, "nfc_enabled": True, "nfc_error": None}
+        status = controller.last_status()
+        enabled = status.get("enabled") is not False
+        error = status.get("error")
+        no_board = status.get("error_code") == NO_BOARD
+        return {
+            "nfc_supported": bool(status.get("driver_available")),
+            "nfc_connected": bool(status.get("connected")),
+            "nfc_enabled": enabled,
+            # Switched off, the daemon's error only restates that: not a fault.
+            "nfc_error": None if no_board or not enabled else error,
+        }
 
     async def get_available_voices(self) -> list[str]:
         """Return the voices available for the Hugging Face backend."""
         return get_available_voices()
 
     def get_current_voice(self) -> str:
-        """Return the currently selected voice override or profile voice."""
-        if self._voice_override:
-            return self._voice_override
-        try:
-            return get_session_voice(default=get_default_voice())
-        except Exception as exc:
-            logger.warning("Failed to resolve the current profile voice: %s", exc)
-            return get_default_voice()
+        """Return the active personality's voice, read from the live handler."""
+        return self.handler.get_current_voice()
 
     async def change_voice(self, voice: str) -> str:
-        """Change the voice through the active handler without rebuilding the backend."""
+        """Change the voice for this session only, without rebuilding the backend.
+
+        The handler drops the pick on the next personality swap, so the
+        personality speaks with its own voice again the next time it starts.
+        """
+        try:
+            return await self.handler.change_voice(voice)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error("Error changing voice to %r: %s", voice, e)
+            return f"Failed to change voice: {e}"
+
+    async def save_voice(self, voice: str) -> str:
+        """Change the voice and make it the active personality's own voice."""
         try:
             status = await self.handler.change_voice(voice)
         except asyncio.CancelledError:
@@ -530,25 +591,41 @@ class LocalStream:
             logger.error("Error changing voice to %r: %s", voice, e)
             return f"Failed to change voice: {e}"
 
+        # The pick belongs to the personality it was made for, so it survives
+        # a swap to an accessory and back, and the next launch.
         try:
-            current_voice = self.handler.get_current_voice()
-            if isinstance(current_voice, str) and current_voice.strip():
-                self._voice_override = current_voice
-        except Exception as e:
-            logger.debug("Could not sync LocalStream voice override after voice change: %s", e)
-        if self._voice_override:
-            self._persist_voice_override(self._voice_override)
+            write_profile_voice_override(
+                config.REACHY_MINI_CUSTOM_PROFILE,
+                self.handler.get_current_voice(),
+                config.INSTANCE_PATH,
+            )
+        except (OSError, RuntimeError, ValueError) as e:
+            logger.warning("Failed to persist the voice of the active personality: %s", e)
+            raise RuntimeError(f"Voice changed for this session, but could not be saved: {e}") from e
         return status
 
-    def _persist_voice_override(self, voice: str) -> None:
-        """Persist the chosen voice as the startup voice, keeping the startup profile."""
-        if not self._instance_path:
-            return
-        try:
-            existing = read_startup_settings(self._instance_path)
-            write_startup_settings(self._instance_path, profile=existing.profile, voice=voice)
-        except Exception as e:
-            logger.warning("Failed to persist startup voice: %s", e)
+    def _init_rfid_controller(self, rpc: JsonRpcServer) -> None:
+        """Start the NFC accessory reader and expose its rfid.* JSON-RPC methods.
+
+        Placing an accessory on the reader applies the personality its token
+        names; the state machine and the polling thread live in rfid_routes.
+        """
+        controller = RfidController(
+            # The app runs one backend, so the live handler always carries the
+            # NFC injection methods the controller drives.
+            get_handler=lambda: cast("HuggingFaceRealtimeHandler", self.handler),
+            get_loop=lambda: self._asyncio_loop,
+            robot=self._robot,
+            rpc=rpc,
+            on_personality_applied=self.notify_personality,
+            get_default_personality=self._read_persisted_personality,
+            initial_personality=self._startup_accessory_personality,
+        )
+        register_rfid_methods(rpc, controller)
+        self._rfid_controller = controller
+        self._inject_rfid_into_handler()
+        controller.start()
+        logger.info("RFID controller initialized.")
 
     def _init_settings_ui_if_needed(self) -> None:
         """Attach minimal settings UI to the settings app.
@@ -606,6 +683,7 @@ class LocalStream:
                 "gestures_level": config.GESTURES_LEVEL,
                 "vision_enabled": bool(self._tool_deps and self._tool_deps.camera_enabled),
                 **backend_connection,
+                **self._nfc_status(),
             }
 
         # GET / -> index.html
@@ -748,11 +826,13 @@ class LocalStream:
                 self.handler,
                 lambda: self._asyncio_loop,
                 persist_personality=self._persist_personality,
+                persist_default_personality=self._persist_default_personality,
                 get_persisted_personality=self._read_persisted_personality,
                 apply_personality=self.apply_personality,
                 get_voices=self.get_available_voices,
                 get_current_voice=self.get_current_voice,
                 change_voice=self.change_voice,
+                save_voice=self.save_voice,
             )
             # personalities.* / voices.* over JSON-RPC — the local UI and remote
             # clients drive personalities the same way, one control surface.
@@ -807,6 +887,11 @@ class LocalStream:
                 )
             except Exception:
                 logger.exception("Failed to register vision methods; the camera switch will be unavailable")
+
+        try:
+            self._init_rfid_controller(rpc)
+        except Exception:
+            logger.exception("Failed to start the NFC reader; accessory personalities will be unavailable")
 
         self._settings_initialized = True
 

@@ -5,6 +5,7 @@ import asyncio
 import logging
 from types import SimpleNamespace
 from typing import Any
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call
 
 import numpy as np
@@ -14,10 +15,18 @@ import reachy_mini_conversation_app.conversation_handler as conv_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 from reachy_mini_conversation_app.config import config, get_default_voice, refresh_runtime_config_from_env
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
+from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.conversation_handler import VADStatus
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolState, ToolNotification
+
+
+@pytest.fixture(autouse=True)
+def _restore_selected_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the profile selected by apply_personality from leaking into other tests."""
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", config.REACHY_MINI_CUSTOM_PROFILE)
+    monkeypatch.delenv("REACHY_MINI_CUSTOM_PROFILE", raising=False)
 
 
 HF_DEFAULT_VOICE = get_default_voice()
@@ -465,16 +474,6 @@ async def test_parallel_tool_calls_trigger_single_response(monkeypatch: Any) -> 
     assert create.await_count == 1
 
 
-def test_handler_uses_hf_startup_voice_at_startup(monkeypatch: Any) -> None:
-    """Hugging Face startup should restore persisted HF voices."""
-    handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
-        startup_voice="Aiden",
-    )
-
-    assert handler.get_current_voice() == "Aiden"
-
-
 def test_handler_ignores_unsupported_hf_profile_voice(monkeypatch: Any) -> None:
     """Unsupported profile voices should not be sent to the Hugging Face backend."""
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "cedar")
@@ -737,6 +736,38 @@ async def test_apply_personality_uses_selected_voice_for_lb_allocated_sessions(m
     session = captured_update["session"]
     assert session["instructions"] == "new instructions"
     assert session["audio"]["output"]["voice"] == "Serena"
+
+
+@pytest.mark.asyncio
+async def test_apply_personality_rearms_the_greeting_for_the_new_personality(monkeypatch: Any) -> None:
+    """An accessory swaps personality on a live handler, and the new one introduces itself."""
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "new instructions")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Serena")
+
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    monkeypatch.setattr(handler, "_restart_session", AsyncMock(return_value=None))
+    handler._startup_greeting_sent = True
+
+    await handler.apply_personality("mars_rover")
+
+    assert handler._startup_greeting_sent is False
+
+
+@pytest.mark.asyncio
+async def test_apply_personality_leaves_the_greeting_alone_when_it_fails(monkeypatch: Any) -> None:
+    """A personality that could not be resolved must not make the current one greet again."""
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "new instructions")
+
+    def fail_tool_reload(*, force: bool = False) -> None:
+        raise RuntimeError("tool reload failed")
+
+    monkeypatch.setattr(hf_mod.core_tools, "initialize_tools", fail_tool_reload)
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    handler._startup_greeting_sent = True
+
+    await handler.apply_personality("broken")
+
+    assert handler._startup_greeting_sent is True
 
 
 @pytest.mark.asyncio
@@ -1224,6 +1255,57 @@ async def test_run_session_response_lifecycle_toggles_done_event(monkeypatch: An
     assert handler._response_done_event.is_set()
     handler.deps.movement_manager.set_speaking.assert_any_call(True)
     handler.deps.movement_manager.set_speaking.assert_any_call(False)
+
+
+@pytest.mark.asyncio
+async def test_applying_a_personality_drops_the_manual_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A voice picked from Settings must not follow you into the next personality."""
+    handler = _plain_handler()
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Serena")
+    monkeypatch.setattr(hf_mod.core_tools, "initialize_tools", lambda **_kwargs: None)
+    handler._voice_override = "Dylan"
+
+    await handler.apply_personality("sorry_bro")
+
+    assert handler._voice_override is None
+    assert handler.get_current_voice() == "Serena"
+
+
+@pytest.mark.asyncio
+async def test_swapping_personality_and_back_restores_the_picked_voice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Taking an accessory off must bring back the voice its personality was given."""
+    monkeypatch.setattr(config, "INSTANCE_PATH", tmp_path)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
+    monkeypatch.setattr(hf_mod.core_tools, "initialize_tools", lambda **_kwargs: None)
+    write_profile_voice_override("hype_bot", "Serena", tmp_path)
+    handler = _plain_handler()
+
+    await handler.apply_personality("captain_circuit")
+    assert handler.get_current_voice() == "Eric"
+
+    await handler.apply_personality("hype_bot")
+    assert handler.get_current_voice() == "Serena"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_personality_apply_keeps_the_manual_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing changed, so the voice the user picked is still in effect."""
+    handler = _plain_handler()
+
+    def _boom(_instance_path: Any = None) -> str:
+        raise RuntimeError("profile unreadable")
+
+    monkeypatch.setattr(hf_mod, "get_session_instructions", _boom)
+    handler._voice_override = "Dylan"
+
+    status = await handler.apply_personality("sorry_bro")
+
+    assert "Failed to apply personality" in status
+    assert handler._voice_override == "Dylan"
 
 
 @pytest.mark.asyncio
@@ -1716,3 +1798,78 @@ async def test_unavailable_gesture_model_leaves_the_conversation_without_gesture
     assert "Gestures unavailable: offline and not cached" in caplog.text
     assert handler._gestures is None
     handler.deps.movement_manager.play_gesture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_session_is_reopened_by_start_up_alone(monkeypatch: Any) -> None:
+    """A personality switch closes the session; start_up reopens it, so only one ever runs."""
+    handler = _plain_handler()
+    monkeypatch.setattr(handler, "_build_realtime_client", AsyncMock(return_value=MagicMock()))
+    runs: list[int] = []
+
+    async def run_session() -> None:
+        runs.append(len(runs))
+        if len(runs) == 1:
+            handler._session_restart_requested = True
+
+    monkeypatch.setattr(handler, "_run_realtime_session", run_session)
+
+    await handler.start_up()
+
+    assert runs == [0, 1]
+    assert handler._session_restart_requested is False
+
+
+@pytest.mark.asyncio
+async def test_restart_session_opens_no_session_of_its_own(monkeypatch: Any) -> None:
+    """Opening one here as well is what ran two sessions side by side."""
+    handler = _plain_handler()
+    connection = MagicMock()
+    connection.close = AsyncMock()
+    connection.response.cancel = AsyncMock()
+    handler.connection = connection
+    handler._clear_queue = AsyncMock()
+    run = AsyncMock()
+    monkeypatch.setattr(handler, "_run_realtime_session", run)
+    handler._connected_event = MagicMock(wait=AsyncMock())
+
+    await handler._restart_session()
+
+    connection.close.assert_awaited_once()
+    run.assert_not_called()
+    assert handler._session_restart_requested is True
+
+
+@pytest.mark.asyncio
+async def test_a_second_tag_write_restarts_the_transition_watchdog(monkeypatch: Any) -> None:
+    """The first write's watchdog would otherwise cut the second pause short."""
+    handler = _plain_handler()
+    handler.connection = MagicMock()
+    monkeypatch.setattr(handler, "_cancel_responses", AsyncMock())
+    monkeypatch.setattr(handler, "_inject_system_event", AsyncMock())
+
+    await handler.inject_nfc_write_result(True)
+    first = handler._nfc_watchdog_task
+    await handler.inject_nfc_write_result(True)
+    await asyncio.sleep(0)
+
+    assert first is not None and first.cancelled()
+    assert handler._nfc_watchdog_task is not first
+    handler._nfc_watchdog_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(monkeypatch: Any) -> None:
+    """A reader plugged in after the session opened must reach the model as a new tool."""
+    spec = {"type": "function", "name": "create_accessory_personality", "description": "d", "parameters": {}}
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [spec])
+    handler = _plain_handler()
+    assert await handler.refresh_tools() is False
+
+    handler.connection = MagicMock()
+    handler.connection.session.update = AsyncMock()
+    assert await handler.refresh_tools() is True
+
+    session = handler.connection.session.update.await_args.kwargs["session"]
+    assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
+    assert "instructions" not in session

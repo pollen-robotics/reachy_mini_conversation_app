@@ -31,6 +31,22 @@
         </a>
       </div>
       <div class="app-shell__actions">
+        <!-- Shown only with an NFC reader; orange while an accessory is on it. -->
+        <a
+          href="#/accessory"
+          class="app-shell__icon-btn app-shell__accessory"
+          data-component="accessory-link"
+          aria-label="Accessory"
+          title="Accessory"
+          hidden
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7 14.5V5.5A1.5 1.5 0 0 1 8.5 4h7A1.5 1.5 0 0 1 17 5.5v9"/>
+            <path d="M7 11.5h10"/>
+            <path d="M7 14.5C4.3 14.9 2.5 15.6 2.5 16.5c0 1.4 4.3 2.5 9.5 2.5s9.5-1.1 9.5-2.5c0-.9-1.8-1.6-4.5-2"/>
+            <path d="M7 14.5c1.4.4 3.1.6 5 .6s3.6-.2 5-.6"/>
+          </svg>
+        </a>
         <a
           href="#/tools"
           class="app-shell__icon-btn app-shell__tools"
@@ -73,29 +89,34 @@
       </div>
     </header>
     <div class="app-shell__personality-row" data-component="personality-row" hidden>
-      <button
-        type="button"
-        class="app-shell__personality"
-        data-component="personality-badge"
-        data-action="open-personalities"
-        aria-label="Change personality"
-      >
-        <span class="app-shell__personality-avatar" aria-hidden="true">
-          <img src="/static/avatars/default.svg" alt="" draggable="false" />
-        </span>
-        <span class="app-shell__personality-text">
-          <span class="app-shell__personality-label">Personality</span>
-          <span class="app-shell__personality-name" aria-live="polite"></span>
-        </span>
-      </button>
-      <button
-        type="button"
-        class="app-shell__default-personality"
-        data-component="default-personality-action"
-        hidden
-      >
-        Set as default
-      </button>
+      <div class="app-shell__badge-group">
+        <div class="app-shell__badge-row">
+          <button
+            type="button"
+            class="app-shell__personality"
+            data-component="personality-badge"
+            data-action="open-personalities"
+            aria-label="Change personality"
+          >
+            <span class="app-shell__personality-avatar" aria-hidden="true">
+              <img src="/static/avatars/default.svg" alt="" draggable="false" />
+            </span>
+            <span class="app-shell__personality-text">
+              <span class="app-shell__personality-label">Personality</span>
+              <span class="app-shell__personality-name" aria-live="polite"></span>
+            </span>
+          </button>
+        </div>
+        <button
+          type="button"
+          class="app-shell__default-personality"
+          data-component="default-personality-action"
+          hidden
+        >
+          Set as default
+        </button>
+      </div>
+      <!-- Inside the row so it shows and hides with it; pinned bottom-right. -->
       <div class="language-picker" data-component="language-picker" hidden></div>
     </div>
     <main id="view-outlet" class="app-shell__outlet" role="main"></main>

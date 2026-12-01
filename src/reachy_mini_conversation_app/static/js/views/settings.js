@@ -7,6 +7,7 @@ import {
   getStatus,
   listVoices,
   saveBackendConfig,
+  saveVoice,
   saveSpeechConfig,
   setGesturesEnabled,
   setGesturesLevel,
@@ -14,6 +15,7 @@ import {
 } from "../api.js";
 import { SHOW_LATENCIES_KEY } from "../constants.js";
 import { h } from "../ui.js";
+import { ROUTES } from "../constants.js";
 
 const HF_CONNECTION_MODES = Object.freeze({
   DEPLOYED: "deployed",
@@ -28,7 +30,7 @@ const HF_MODE_HINTS = Object.freeze({
   [HF_CONNECTION_MODES.LOCAL]: "Connects directly to the host and port below.",
 });
 
-export async function mountSettingsView({ outlet, signal }) {
+export async function mountSettingsView({ outlet, signal, navigate }) {
   const connectionSection = buildConnectionSection({
     onSaved: () =>
       Promise.all([
@@ -37,7 +39,7 @@ export async function mountSettingsView({ outlet, signal }) {
       ]),
   });
   const voiceSection = buildVoiceSection();
-  const statusSection = buildStatusSection();
+  const statusSection = buildStatusSection({ navigate });
   const speechSection = buildSpeechSection();
   const movementSection = buildMovementSection();
   const developerSection = buildDeveloperSection();
@@ -204,16 +206,22 @@ function buildVoiceSection() {
     h("option", { value: "" }, "Loading voices…")
   );
   const status = h("p", { class: "settings-status", role: "status", "aria-live": "polite" });
+  // Apply lasts until the personality changes; Save makes it the personality's own voice.
   const submitButton = h(
     "button",
     { type: "submit", class: "btn btn--primary", disabled: "disabled" },
     "Apply voice"
   );
+  const saveButton = h(
+    "button",
+    { type: "button", class: "btn btn--secondary", disabled: "disabled" },
+    "Save for personality"
+  );
   const form = h(
     "form",
     { class: "settings-form" },
     h("label", { class: "settings-field" }, h("span", { class: "settings-label" }, "Voice"), select),
-    h("div", { class: "settings-actions" }, submitButton),
+    h("div", { class: "settings-actions" }, submitButton, saveButton),
     status
   );
 
@@ -224,25 +232,45 @@ function buildVoiceSection() {
     form
   );
 
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
+  async function runVoiceAction({ action, pending, done, failure }) {
     if (submitButton.disabled || !select.value) return;
     submitButton.disabled = true;
+    saveButton.disabled = true;
     select.disabled = true;
     form.setAttribute("aria-busy", "true");
     status.classList.remove("is-error");
-    status.textContent = "Applying…";
+    status.textContent = pending;
     try {
-      const result = await applyVoice(select.value);
-      status.textContent = result?.status || "Voice applied.";
+      const result = await action(select.value);
+      status.textContent = result?.status || done;
     } catch (error) {
-      status.textContent = `Failed to apply: ${describeError(error)}`;
+      status.textContent = `${failure}: ${describeError(error)}`;
       status.classList.add("is-error");
     } finally {
       submitButton.disabled = !select.value;
+      saveButton.disabled = !select.value;
       select.disabled = !select.value;
       form.removeAttribute("aria-busy");
     }
+  }
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runVoiceAction({
+      action: applyVoice,
+      pending: "Applying…",
+      done: "Voice applied.",
+      failure: "Failed to apply",
+    });
+  });
+
+  saveButton.addEventListener("click", () => {
+    runVoiceAction({
+      action: saveVoice,
+      pending: "Saving…",
+      done: "Voice saved for this personality.",
+      failure: "Failed to save",
+    });
   });
 
   return {
@@ -253,6 +281,7 @@ function buildVoiceSection() {
         select.appendChild(h("option", { value: "" }, "No voices available"));
         select.disabled = true;
         submitButton.disabled = true;
+        saveButton.disabled = true;
         status.textContent = "Voices are unavailable right now.";
         return;
       }
@@ -263,6 +292,7 @@ function buildVoiceSection() {
       }
       select.disabled = false;
       submitButton.disabled = false;
+      saveButton.disabled = false;
       status.textContent = "";
     },
   };
@@ -467,7 +497,7 @@ function buildDeveloperSection() {
   );
 }
 
-function buildStatusSection() {
+function buildStatusSection({ navigate } = {}) {
   const list = h(
     "dl",
     { class: "settings-status-grid" },
@@ -519,11 +549,52 @@ function buildStatusSection() {
       if (payload.requires_restart) {
         list.appendChild(statusRow("Restart", "Required to apply changes", "warn"));
       }
+      list.append(...accessoryReaderRows(payload, navigate));
     },
     renderUnavailable(error) {
       list.replaceChildren(statusRow("Backend", `Unavailable: ${describeError(error)}`, "warn"));
     },
   };
+}
+
+/**
+ * The NFC accessory reader. No add-on fitted is the ordinary state of a robot,
+ * not a warning, so it stays grey and offers the explanation instead. Only a
+ * genuine fault — port busy, link lost — is amber and says what went wrong.
+ */
+function accessoryReaderRows(payload, navigate) {
+  const rows = [];
+  if (payload.nfc_connected) {
+    rows.push(statusRow("Accessory reader", "Connected", "ok"));
+  } else if (payload.nfc_enabled === false) {
+    // Someone switched it off on purpose: nothing to explain or to buy.
+    rows.push(statusRow("Accessory reader", "Turned off"));
+  } else {
+    const label = payload.nfc_supported ? "Not connected" : "Not installed on this robot";
+    rows.push(statusRow("Accessory reader", [label, accessoryHelpButton(navigate)]));
+  }
+  // The daemon clears it as soon as the chip answers, and console.py drops the
+  // one that only means "no add-on fitted", so this is a fault worth the amber.
+  if (payload.nfc_error) {
+    rows.push(statusRow("Accessory reader error", payload.nfc_error, "warn"));
+  }
+  return rows;
+}
+
+/** Sends the reader to the page that explains what the feature needs. */
+function accessoryHelpButton(navigate) {
+  if (!navigate) return null;
+  return h(
+    "button",
+    {
+      type: "button",
+      class: "settings-status-help",
+      "aria-label": "What does the accessory feature require?",
+      title: "What does the accessory feature require?",
+      onClick: () => navigate(ROUTES.ACCESSORY),
+    },
+    "?"
+  );
 }
 
 function statusRow(label, value, tone) {

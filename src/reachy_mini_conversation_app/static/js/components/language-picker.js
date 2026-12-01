@@ -81,9 +81,11 @@ export function createLanguagePicker({ root, signal, onStatus }) {
 
   async function refresh() {
     try {
+      // Retried: the desktop app can load this page before the app has mounted
+      // /rpc, and the picker would otherwise stay hidden all session.
       state = await untilReady(getLanguage, signal);
     } catch (error) {
-      console.warn("Failed to load the conversation language", error);
+      if (!signal.aborted) console.warn("Failed to load the conversation language", error);
       return;
     }
     if (signal.aborted) return;

@@ -7,11 +7,13 @@ import {
   mountPersonalityBadge,
   showPersonalityBadge,
 } from "./personality-badge.js";
+import { startAccessoryTracking } from "./accessory-badge.js";
 import { $ } from "./ui.js";
 import { mountHomeView } from "./views/home.js";
 import { mountTalkView } from "./views/talk.js";
 import { mountSettingsView } from "./views/settings.js";
 import { mountToolsView } from "./views/tools.js";
+import { mountAccessoryView } from "./views/accessory.js";
 
 const SETTINGS_RETURN_KEY = "settings-return-route";
 
@@ -19,7 +21,9 @@ const SETTINGS_RETURN_KEY = "settings-return-route";
 function readSettingsReturn() {
   try {
     const route = sessionStorage.getItem(SETTINGS_RETURN_KEY) || "";
-    return [ROUTES.TALK, ROUTES.PERSONALITIES, ROUTES.TOOLS].includes(route.split("?")[0])
+    return [ROUTES.TALK, ROUTES.PERSONALITIES, ROUTES.TOOLS, ROUTES.ACCESSORY].includes(
+      route.split("?")[0]
+    )
       ? route
       : ROUTES.TALK;
   } catch {
@@ -56,8 +60,9 @@ function boot() {
     {
       [ROUTES.TALK]: (ctx) => mountTalkView(ctx),
       [ROUTES.PERSONALITIES]: (ctx) => mountHomeView({ ...ctx, navigate: router.navigate }),
-      [ROUTES.SETTINGS]: (ctx) => mountSettingsView(ctx),
+      [ROUTES.SETTINGS]: (ctx) => mountSettingsView({ ...ctx, navigate: router.navigate }),
       [ROUTES.TOOLS]: (ctx) => mountToolsView(ctx),
+      [ROUTES.ACCESSORY]: (ctx) => mountAccessoryView(ctx),
     },
     { fallback: ROUTES.TALK, outlet, onRouteChange: syncHeaderForRoute }
   );
@@ -117,6 +122,7 @@ function boot() {
   }
 
   mountPersonalityBadge(document);
+  startAccessoryTracking();
 
   function syncHeaderForRoute(route = router.currentRoute() || ROUTES.TALK) {
     const routeName = route.split("?")[0];
@@ -138,6 +144,7 @@ function boot() {
         const returnName = settingsReturn.split("?")[0];
         if (returnName === ROUTES.PERSONALITIES) backLabel = "Back to personalities";
         if (returnName === ROUTES.TOOLS) backLabel = "Back to tools";
+        if (returnName === ROUTES.ACCESSORY) backLabel = "Back to accessory";
       } else if (
         routeName === ROUTES.TOOLS &&
         new URLSearchParams(route.split("?")[1] || "").get("from") === "personalities"

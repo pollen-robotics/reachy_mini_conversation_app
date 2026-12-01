@@ -8,6 +8,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
 from collections import deque
+from collections.abc import Callable
 
 import httpx
 import numpy as np
@@ -49,6 +50,7 @@ from reachy_mini_conversation_app.gestures import GestureKind, GestureLibrary
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
+    ACCESSORY_PERSONALITY_TOOL_NAME,
     ToolSpec,
     ToolDependencies,
     get_tool_specs,
@@ -179,7 +181,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self,
         deps: ToolDependencies,
         instance_path: Optional[str] = None,
-        startup_voice: Optional[str] = None,
     ):
         """Initialize the handler."""
         super().__init__()
@@ -191,7 +192,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self.output_queue: "asyncio.Queue[Tuple[int, NDArray[np.int16]] | AdditionalOutputs]" = asyncio.Queue()
 
         self.instance_path = instance_path
-        self._voice_override: str | None = self._normalize_startup_voice(startup_voice)
+        self._voice_override: str | None = None
         self._realtime_connect_query: dict[str, str] = {}
 
         # Debouncing for partial transcripts
@@ -244,6 +245,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_had_reaction = False  # the user's latest turn got a gesture of its own
         self._reply_audio_ends_at = 0.0
         self._tool_call_response_id: str | None = None
+
+        self._nfc_retry_task: asyncio.Task[None] | None = None
+        self._nfc_watchdog_task: asyncio.Task[None] | None = None
+        self._session_restart_requested = False
+        # True from a successful tag write until the switch: blocks new responses.
+        self._nfc_transition: bool = False
+        self._explicit_response_pending: bool = False
+        self._nfc_speech_done_event: asyncio.Event = asyncio.Event()
+        self._nfc_speech_done_event.set()
+        self._nfc_speech_start_time: float | None = None
+        self._nfc_speech_samples: int = 0
+        self._last_speech_start_time: float | None = None
+        self._last_speech_samples: int = 0
 
     def _start_loading_gestures(self) -> None:
         """Load the gesture model once a reply, usually the greeting, has finished playing.
@@ -439,10 +453,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return sanitized
         return tool_result
 
-    def _normalize_startup_voice(self, voice: str | None) -> str | None:
-        """Return a valid persisted startup voice, or None."""
-        return self._resolve_backend_voice(voice, source="persisted startup voice")
-
     async def _wait_for_response_done_before_tool_result(self) -> bool:
         """Return whether the function-call response finished before sending tool output."""
         if self._response_done_event.is_set():
@@ -586,18 +596,56 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         logger.info("Refreshed session instructions")
         return True
 
-    async def apply_personality(self, profile: str | None) -> str:
-        """Apply a personality to the active or next realtime connection."""
+    async def refresh_tools(self) -> bool:
+        """Push the current tool list to the live session, if there is one."""
+        if self.connection is None:
+            return False
+        tool_specs = get_tool_specs()
+        await self.connection.session.update(
+            session=RealtimeSessionCreateRequestParam(
+                type="realtime",
+                tools=to_realtime_tools_config(tool_specs),
+                tool_choice="auto",
+            ),
+        )
+        logger.info("Refreshed session tools: %s", [tool["name"] for tool in tool_specs])
+        return True
+
+    async def apply_personality(self, profile: str | None, on_applied: Callable[[], None] | None = None) -> str:
+        """Apply a personality to the active or next realtime connection.
+
+        ``on_applied`` runs once the personality is in effect, before the
+        session restart that follows it, which can take several seconds: a
+        caller showing the personality need not wait for that.
+        """
         previous_profile = config.REACHY_MINI_CUSTOM_PROFILE
+        previous_voice_override = self._voice_override
         set_custom_profile(profile)
+        # A voice picked from Settings is stored against the personality it was
+        # picked for, so dropping the in-session override here is what lets the
+        # incoming personality speak with its own.
+        self._voice_override = None
         try:
             instructions = get_session_instructions(self.instance_path)
             voice = self.get_current_voice()
             core_tools.initialize_tools(force=True)
         except Exception as exc:
             set_custom_profile(previous_profile)
+            self._voice_override = previous_voice_override
             logger.error("Failed to resolve personality %r: %s", profile, exc)
             return f"Failed to apply personality: {exc}"
+
+        if on_applied is not None:
+            try:
+                on_applied()
+            except Exception as exc:
+                logger.warning("Personality applied callback failed: %s", exc)
+
+        # A personality introduces itself when its session opens. Picking one in
+        # the panel rebuilds the whole backend, so it gets that for free; a live
+        # swap — an accessory placed on the reader — reuses this handler, whose
+        # gate is still closed from the session before.
+        self._startup_greeting_sent = False
 
         if self.connection is not None:
             try:
@@ -628,6 +676,160 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             profile or "default",
         )
         return "Applied personality. Will take effect on next connection."
+
+    # ── NFC / RFID event injection methods ───────────────────────────────────
+
+    async def _inject_system_event(self, text: str, response: dict[str, Any] | None = None) -> None:
+        """Tell the model about an NFC event and ask it to respond."""
+        if not self.connection:
+            logger.debug("NFC event skipped, no active connection: %s", text)
+            return
+        await self.connection.conversation.item.create(
+            item={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+            },
+        )
+        await self._safe_response_create(response=response or {})
+
+    async def inject_blank_nfc_tag(self) -> None:
+        """Notify the LLM that a blank NFC tag has been detected."""
+        logger.info("inject_blank_nfc_tag: injecting blank NFC tag event")
+        event_text = (
+            "[System event — follow this exact sequence, do not skip steps:\n"
+            "STEP 1 (this turn): An unknown object is on your head. React with curiosity. "
+            "Ask the user ONE question: would they like to give it a personality? Wait for their answer.\n"
+            "STEP 2 (only if user says yes, next turn): Ask them to describe the personality they want. "
+            "Do NOT call create_accessory_personality yet. Wait for their description.\n"
+            "STEP 3 (only after user has described the personality): "
+            "Express — spontaneously and joyfully — that you feel this new personality growing in this accessory.\n"
+            "THEN and only then call create_accessory_personality with name, instructions "
+            "(must include a rule that responses stay short), and voice. "
+            "NEVER call create_accessory_personality before the user has answered yes "
+            "AND described the personality in their own words.\n"
+            "If user says no at any point: react naturally and drop the topic.]"
+        )
+        await self._inject_system_event(
+            event_text,
+            response={
+                "instructions": (
+                    "An unfamiliar object is on your head. React with curiosity. "
+                    "Ask the user if they'd like to give it a personality. "
+                    "One or two sentences, warm and playful. Do NOT call any tool yet."
+                ),
+            },
+        )
+
+    async def abort_nfc_collection(self) -> None:
+        """Reset the NFC transition when the tag is removed mid-flow (before switch)."""
+        self._nfc_transition = False
+        self._nfc_speech_done_event.set()
+
+    async def _cancel_responses(self) -> None:
+        """Cancel the in-flight response and drop the queued ones."""
+        if self.connection is not None:
+            try:
+                await self.connection.response.cancel()
+            except Exception:
+                pass
+        while not self._pending_responses.empty():
+            try:
+                self._pending_responses.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def stop_current_speech(self) -> None:
+        """Cancel any in-flight LLM response and wait for buffered audio to finish playing."""
+        await self._cancel_responses()
+        try:
+            await asyncio.wait_for(self._response_done_event.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            logger.warning("stop_current_speech: timed out waiting for response.done")
+        start = self._last_speech_start_time
+        samples = self._last_speech_samples
+        sr = self.SAMPLE_RATE
+        if start is not None and samples > 0 and sr > 0:
+            remaining = start + samples / sr + 0.3 - asyncio.get_running_loop().time()
+            logger.info(
+                "stop_current_speech: %.2fs of speech, waiting %.2fs for buffer to drain",
+                samples / sr,
+                max(0.0, remaining),
+            )
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+        else:
+            await asyncio.sleep(0.3)
+        logger.info("stop_current_speech: audio buffer cleared, movement can start")
+
+    async def cancel_nfc_retry(self) -> None:
+        """Stop nudging the user once the blank tag for a pending write shows up."""
+        if self._nfc_retry_task is not None and not self._nfc_retry_task.done():
+            self._nfc_retry_task.cancel()
+            self._nfc_retry_task = None
+
+    async def inject_nfc_write_result(self, success: bool, detail: str = "") -> None:
+        """Have the model react to the tag write result; on success, pause dialogue until the switch."""
+        if not self.connection:
+            logger.debug("inject_nfc_write_result: no active connection, skipping")
+            return
+        logger.info("inject_nfc_write_result: success=%s detail=%r", success, detail)
+
+        if not success:
+            await self._inject_system_event(
+                f"[System event: Something went wrong and the object could not be linked ({detail}). "
+                "Tell the user lightly that something didn't work and they could try again.]"
+            )
+            return
+
+        await self._cancel_responses()
+        self._nfc_speech_done_event.clear()
+        self._nfc_speech_start_time = None
+        self._nfc_speech_samples = 0
+        await self._inject_system_event(
+            "[System event: The new personality is now linked to this object. "
+            "Say this new personality it's eager to express itself in one sentence.]"
+        )
+        self._nfc_transition = True
+        logger.info("inject_nfc_write_result: NFC transition started — dialogue paused until personality switch")
+
+        async def _nfc_transition_watchdog() -> None:
+            await asyncio.sleep(20.0)
+            if self._nfc_transition:
+                logger.warning("inject_nfc_write_result: watchdog resetting stuck _nfc_transition after 20 s")
+                self._nfc_transition = False
+                self._nfc_speech_done_event.set()
+
+        if self._nfc_watchdog_task is not None and not self._nfc_watchdog_task.done():
+            self._nfc_watchdog_task.cancel()
+        # Kept referenced so the task is not garbage-collected while it sleeps.
+        self._nfc_watchdog_task = asyncio.create_task(_nfc_transition_watchdog(), name="nfc-transition-watchdog")
+
+    async def _nfc_retry_loop(self) -> None:
+        """Wait up to 10 s for a blank tag after the accessory tool returned 'waiting_for_tag'.
+
+        - After 5 s with no tag: ask the user again.
+        - After another 5 s: cancel the pending write.
+        """
+        try:
+            await asyncio.sleep(5)
+            if self.deps.pending_nfc_write is None:
+                return
+            await self._inject_system_event(
+                "[System event: The object still hasn't appeared. "
+                "Ask the user gently and without pressure to bring it close so the personality can take shape.]"
+            )
+            await asyncio.sleep(5)
+            if self.deps.pending_nfc_write is None:
+                return
+            self.deps.pending_nfc_write = None
+            await self._inject_system_event(
+                "[System event: No object appeared after waiting a while. "
+                "Tell the user lightly and naturally that you'll drop it for now — "
+                "the personality idea is still there, it just isn't tied to any object yet.]"
+            )
+        except asyncio.CancelledError:
+            pass
 
     async def _emit_debounced_partial(self, transcript: str, item_id: str, sequence_counter: int) -> None:
         """Emit partial transcript after debounce delay."""
@@ -666,25 +868,26 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.paced_playback = False
         self.client = await self._build_realtime_client()
 
+        self._session_restart_requested = False
         max_attempts = 3
-        for attempt in range(1, max_attempts + 1):
+        attempt = 1
+        while True:
             try:
                 await self._run_realtime_session()
-                # Normal exit from the session, stop retrying
-                return
             except ConnectionClosedError as e:
-                # Abrupt close (e.g., "no close frame received or sent") → retry
-                logger.warning("Realtime websocket closed unexpectedly (attempt %d/%d): %s", attempt, max_attempts, e)
-                if attempt < max_attempts:
+                if not self._session_restart_requested:
+                    logger.warning(
+                        "Realtime websocket closed unexpectedly (attempt %d/%d): %s", attempt, max_attempts, e
+                    )
+                    if attempt >= max_attempts:
+                        raise
                     self.client = await self._build_realtime_client()
                     # exponential backoff with jitter
-                    base_delay = 2 ** (attempt - 1)  # 1s, 2s, 4s, 8s, etc.
-                    jitter = random.uniform(0, 0.5)
-                    delay = base_delay + jitter
+                    delay = 2 ** (attempt - 1) + random.uniform(0, 0.5)
+                    attempt += 1
                     logger.info("Retrying in %.1f seconds...", delay)
                     await asyncio.sleep(delay)
                     continue
-                raise
             finally:
                 # never keep a stale reference
                 self.connection = None
@@ -692,46 +895,43 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     self._connected_event.clear()
                 except Exception:
                     pass
+            if not self._session_restart_requested:
+                return
+            self._session_restart_requested = False
+            attempt = 1
+            self.client = await self._build_realtime_client()
 
     async def _restart_session(self) -> None:
-        """Force-close the current session and start a fresh one in background.
-
-        Does not block the caller while the new session is establishing.
-        """
+        """Close the session; start_up reopens it with the current personality."""
+        if self.connection is None:
+            return
+        await self._interrupt_playback(cancel_response_id=self._active_response_id)
+        await self._cancel_responses()
+        while not self.output_queue.empty():
+            try:
+                self.output_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        self._session_restart_requested = True
+        self._connected_event.clear()
         try:
-            if self.connection is not None:
-                try:
-                    await self.connection.close()
-                except Exception:
-                    pass
-                finally:
-                    self.connection = None
-
-            # Ensure we have a client (start_up must have run once)
-            if getattr(self, "client", None) is None:
-                logger.warning("Cannot restart: realtime client not initialized yet.")
-                return
-
-            # Fire-and-forget new session and wait briefly for connection
-            try:
-                self._connected_event.clear()
-            except Exception:
-                pass
-            self.client = await self._build_realtime_client()
-            asyncio.create_task(self._run_realtime_session(), name="realtime-session-restart")
-            try:
-                await asyncio.wait_for(self._connected_event.wait(), timeout=5.0)
-                logger.info("Realtime session restarted and connected.")
-            except asyncio.TimeoutError:
-                logger.warning("Realtime session restart timed out; continuing in background.")
+            await self.connection.close()
         except Exception as e:
-            logger.warning("_restart_session failed: %s", e)
+            logger.debug("connection.close() ignored during restart: %s", e)
+        try:
+            await asyncio.wait_for(self._connected_event.wait(), timeout=5.0)
+            logger.info("Realtime session restarted and connected.")
+        except asyncio.TimeoutError:
+            logger.warning("Realtime session restart timed out; continuing in background.")
 
     async def _safe_response_create(self, **kwargs: Any) -> None:
         """Enqueue a response.create() kwargs for the sender worker _response_sender_loop().
 
         This method never blocks the caller.
         """
+        if self._nfc_transition:
+            logger.debug("_safe_response_create: NFC transition in progress, dropping")
+            return
         await self._pending_responses.put(kwargs)
 
     async def interrupt(self) -> None:
@@ -833,6 +1033,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     break
 
                 self._last_response_rejected = False
+                self._explicit_response_pending = True
                 self._response_started_or_rejected_event.clear()
                 try:
                     await self.connection.response.create(**kwargs)
@@ -989,9 +1190,30 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             if isinstance(completed_tool.id, str):
                 self._in_flight_tool_calls.discard(completed_tool.id)
 
+            if (
+                completed_tool.tool_name == ACCESSORY_PERSONALITY_TOOL_NAME
+                and isinstance(tool_result, dict)
+                and tool_result.get("status") == "waiting_for_tag"
+            ):
+                if self._nfc_retry_task is not None and not self._nfc_retry_task.done():
+                    self._nfc_retry_task.cancel()
+                self._nfc_retry_task = asyncio.create_task(self._nfc_retry_loop())
+                logger.info("_handle_tool_result: started NFC retry loop")
+
+            # While the tag is being written the flow speaks from inject_nfc_write_result,
+            # so suppress the generic spoken follow-up for that result.
+            nfc_silent = (
+                completed_tool.tool_name == ACCESSORY_PERSONALITY_TOOL_NAME
+                and isinstance(tool_result, dict)
+                and tool_result.get("status") == "writing"
+            )
             tool = core_tools.get_tools().get(completed_tool.tool_name)
             # Always surface errors, skip the spoken follow-up for tools that opt out.
-            if model_result_submitted and (completed_tool.error is not None or tool is None or tool.needs_response):
+            if (
+                model_result_submitted
+                and not nfc_silent
+                and (completed_tool.error is not None or tool is None or tool.needs_response)
+            ):
                 self._tool_batch_needs_response = True
 
             # Parallel tool calls in one turn: respond once every result is in, not per tool.
@@ -1028,6 +1250,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 raise
 
             logger.info("Realtime session updated successfully")
+
+            # Reset NFC state for each new session
+            self._nfc_transition = False
+            self._explicit_response_pending = False
+            self._nfc_speech_done_event.set()  # ensure not blocking if restarted mid-transition
 
             # Reset the partial-transcript accumulator for each new session
             self.input_transcript_chunks_by_item = InputTranscriptChunksByItem()
@@ -1087,6 +1314,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self.deps.movement_manager.set_speaking(True)
                         self._response_done_event.clear()
                         self._response_started_or_rejected_event.set()
+                        self._last_speech_start_time = None  # reset for new response
+                        if self._nfc_transition and not self._explicit_response_pending:
+                            logger.info("NFC transition: cancelling VAD auto-response")
+                            try:
+                                await self.connection.response.cancel()
+                            except Exception as _ce:
+                                logger.debug("NFC transition: response.cancel failed: %s", _ce)
+                        self._explicit_response_pending = False
                         if self._turn_user_done_at is not None and self._turn_response_created_at is None:
                             self._turn_response_created_at = time.perf_counter()
                             delta_ms = (self._turn_response_created_at - self._turn_user_done_at) * 1000
@@ -1104,6 +1339,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._start_loading_gestures()
                         self._response_done_event.set()
                         self._response_started_or_rejected_event.set()
+                        if self._nfc_transition and not self._nfc_speech_done_event.is_set():
+                            self._nfc_speech_done_event.set()
+                            logger.info("NFC transition: welcome speech done, switch can proceed")
                         logger.debug("Response done")
                         latency = _parse_turn_latency(event.response.metadata)
                         if latency is not None:
@@ -1183,6 +1421,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         decoded_pcm_bytes = base64.b64decode(event.delta)
                         decoded_pcm = np.frombuffer(decoded_pcm_bytes, dtype=np.int16).reshape(1, -1)
                         self._mark_activity("assistant_audio_delta")
+                        now = asyncio.get_running_loop().time()
+                        if self._nfc_transition:
+                            if self._nfc_speech_start_time is None:
+                                self._nfc_speech_start_time = now
+                            self._nfc_speech_samples += decoded_pcm.shape[1]
+                        if self._last_speech_start_time is None:
+                            self._last_speech_start_time = now
+                            self._last_speech_samples = 0
+                        self._last_speech_samples += decoded_pcm.shape[1]
                         if self._turn_user_done_at is not None and self._turn_first_audio_at is None:
                             self._turn_first_audio_at = time.perf_counter()
                             delta_ms = (self._turn_first_audio_at - self._turn_user_done_at) * 1000
@@ -1375,6 +1622,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def shutdown(self) -> None:
         """Shutdown the handler."""
+        self._session_restart_requested = False
         self._reset_listening()
         self._local_vad = None
         # Unblock the response sender worker so it can exit
