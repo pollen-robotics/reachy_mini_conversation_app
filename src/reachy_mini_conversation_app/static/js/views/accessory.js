@@ -15,7 +15,8 @@ import { confirmDialog } from "../components/confirm-dialog.js";
 
 const NO_READER_ACCESSORY = Object.freeze({ state: "unavailable", personality: null, content: null });
 
-const LINK_LABEL = "Link accessory";
+const LINK_LABEL = "Link personality";
+const UNLINK_LABEL = "Unlink personality";
 const ERASE_LABEL = "Erase content";
 
 /** States that mean the tag holds something, so there is something to erase. */
@@ -104,6 +105,7 @@ export async function mountAccessoryView({ outlet, signal }) {
     disabled: "disabled",
   });
   const linkButton = h("button", { type: "button", class: "btn btn--primary", disabled: "disabled" }, LINK_LABEL);
+  const unlinkButton = h("button", { type: "button", class: "btn btn--ghost", disabled: "disabled" }, UNLINK_LABEL);
   // Rendered inside the tag card, next to what it erases.
   const eraseButton = h("button", { type: "button", class: "btn btn--ghost", disabled: "disabled" }, ERASE_LABEL);
   const status = h("p", { class: "settings-status", role: "status", "aria-live": "polite" });
@@ -124,7 +126,7 @@ export async function mountAccessoryView({ outlet, signal }) {
       h("span", { class: "settings-label" }, "Personality"),
       personalitySelect
     ),
-    h("div", { class: "settings-actions" }, linkButton),
+    h("div", { class: "settings-actions" }, linkButton, unlinkButton),
     status
   );
 
@@ -141,8 +143,9 @@ export async function mountAccessoryView({ outlet, signal }) {
         "See what the accessory on Reachy Mini's head carries, and choose the personality it should apply."
       )
     ),
-    readerSection,
-    linkSection
+    // Linking is what people come here for; the reader details follow.
+    linkSection,
+    readerSection
   );
   outlet.replaceChildren(view);
 
@@ -153,10 +156,17 @@ export async function mountAccessoryView({ outlet, signal }) {
     busy = nextBusy;
     view.toggleAttribute("aria-busy", nextBusy);
     linkButton.disabled = nextBusy || !canLink();
+    unlinkButton.disabled = nextBusy || !canUnlink();
     eraseButton.disabled = nextBusy || !canErase();
     personalitySelect.disabled = nextBusy || !personalitySelect.options.length;
     linkButton.textContent = (nextBusy && labels.link) || LINK_LABEL;
+    unlinkButton.textContent = (nextBusy && labels.unlink) || UNLINK_LABEL;
     eraseButton.textContent = (nextBusy && labels.erase) || ERASE_LABEL;
+  }
+
+  /** Only an accessory carrying a personality has one to unlink. */
+  function canUnlink() {
+    return latest?.accessory?.state === "known";
   }
 
   // Only a tag state means a tag is on a reader that answers, so neither action
@@ -249,6 +259,10 @@ export async function mountAccessoryView({ outlet, signal }) {
   if (!personalitySelect.options.length) {
     personalitySelect.appendChild(h("option", { value: "" }, "No personality to link"));
   }
+  // Start on the personality running, so "Link personality" works as is.
+  if (choices?.current && (choices.choices || []).includes(choices.current)) {
+    personalitySelect.value = choices.current;
+  }
 
   try {
     render(await getRfidStatus());
@@ -277,6 +291,25 @@ export async function mountAccessoryView({ outlet, signal }) {
       status.textContent = result?.written
         ? `Accessory linked to ${prettifyProfileName(personality)}.`
         : `This accessory already carries ${prettifyProfileName(personality)}.`;
+      render(await getRfidStatus());
+    } catch (error) {
+      status.textContent = describeError(error);
+      status.classList.add("is-error");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  // A quick erase, without the confirmation "Erase content" asks for: the
+  // personality can be linked again in one tap.
+  unlinkButton.addEventListener("click", async () => {
+    if (busy || !canUnlink()) return;
+    status.classList.remove("is-error");
+    status.textContent = "";
+    setBusy(true, { unlink: "Unlinking…" });
+    try {
+      await eraseRfidTag(false);
+      status.textContent = "Personality unlinked: the accessory is blank again.";
       render(await getRfidStatus());
     } catch (error) {
       status.textContent = describeError(error);

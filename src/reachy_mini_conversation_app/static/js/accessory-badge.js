@@ -1,118 +1,90 @@
 /**
- * Header accessory badge: what is on the NFC reader right now.
+ * What is on the NFC reader right now: drives the header's accessory icon and
+ * the Talk view's "Accessory: …" toast.
  *
- * Lives in the app shell (index.html) alongside the personality badge, so it
- * persists across view changes. It stays visible without a reader, reading
- * "Unavailable", so the feature is discoverable rather than silently absent.
+ * Tracked for the life of the page (the views come and go), from the poller's
+ * `rfid.tag` broadcasts and one status read at start.
  */
 
 import { getRfidStatus, subscribe, untilReady } from "./api.js";
 import { prettifyProfileName } from "./ui.js";
 
-const LABEL_BY_STATE = Object.freeze({
-  unavailable: "Unavailable",
-  none: "None",
-  blank: "Blank",
-  known: "Linked",
-  unknown: "Unrecognized",
-});
 // What to show before the first answer, and whenever the reader cannot be read.
 const NO_READER = Object.freeze({ state: "unavailable", personality: null });
+const ON_READER = Object.freeze(["blank", "known", "unknown"]);
 
-let rootEl = null;
-let groupEl = null;
-let nameEl = null;
-// The row only exists on Talk; elsewhere the whole row is hidden, so the badge
-// must not re-show itself when a tag notification lands on another view.
-let onTalkView = false;
+let started = false;
 let lastAccessory = NO_READER;
-let activeProfile = null;
 const listeners = new Set();
-// The badge lives as long as the page, unlike a view that unmounts.
+// Tracking lives as long as the page, unlike a view that unmounts.
 const neverAborts = new AbortController().signal;
 
-/** Bind to the static markup and start tracking the reader. Safe to call twice. */
-export function mountAccessoryBadge(headerRoot = document) {
-  const next = headerRoot.querySelector('[data-component="accessory-badge"]');
-  if (!next || rootEl === next) return;
-  rootEl = next;
-  groupEl = next.closest('[data-component="accessory-group"]') || next;
-  nameEl = next.querySelector('[data-role="accessory-name"]');
+/** Start tracking the reader, and keep the header's accessory icon in step. Safe to call twice. */
+export function startAccessoryTracking() {
+  if (started) return;
+  started = true;
+
+  const link = document.querySelector('[data-component="accessory-link"]');
+  if (link) {
+    onAccessoryChange((accessory) => {
+      link.hidden = accessory.state === "unavailable";
+      link.toggleAttribute("data-on", isOnReader(accessory));
+      link.dataset.state = accessory.state;
+    });
+  }
 
   // The poller broadcasts whether or not there is a reader to read, so the
   // state in the payload is what says which of the two this is.
-  subscribe("rfid.tag", (payload) => render(payload?.accessory));
+  subscribe("rfid.tag", (payload) => update(payload?.accessory));
 
   void (async () => {
     try {
       // The desktop panel loads this page as the app starts, well before /rpc
-      // answers; without the retry the badge would read "Unavailable" all session.
+      // answers; without the retry the reader would read "Unavailable" all session.
       const status = await untilReady(getRfidStatus, neverAborts);
-      render(status?.accessory);
+      update(status?.accessory);
     } catch (error) {
       console.warn("Accessory reader unavailable:", error);
-      render(NO_READER);
+      update(NO_READER);
     }
   })();
 }
 
-/**
- * Naming the personality here would only repeat the badge next to it, which
- * already says it. The name earns its place solely when the two disagree.
- */
-function labelFor(accessory) {
-  if (accessory.state === "known" && accessory.personality !== activeProfile) {
-    return prettifyProfileName(accessory.personality);
-  }
-  return LABEL_BY_STATE[accessory.state] || LABEL_BY_STATE.unavailable;
+/** True while an accessory (blank, linked or unrecognized) sits on the reader. */
+export function isOnReader(accessory) {
+  return ON_READER.includes(accessory.state);
 }
 
-function render(accessory) {
+/**
+ * The toast for an accessory put on or taken off the reader, or null.
+ *
+ * Coming from `unavailable` is the first reading (or the reader coming back),
+ * and going to it is the reader going away: neither is someone handling an
+ * accessory, so both stay quiet. Same rules as the mobile app.
+ */
+export function accessoryChangeText(prev, next) {
+  if (prev.state === "unavailable" || next.state === "unavailable") return null;
+  const was = isOnReader(prev);
+  if (!isOnReader(next)) return was ? "Accessory removed" : null;
+  if (was && prev.state === next.state && prev.personality === next.personality) return null;
+  if (next.state === "known") return `Accessory: ${prettifyProfileName(next.personality)}`;
+  return next.state === "blank" ? "Blank accessory" : "Unrecognized accessory";
+}
+
+function update(accessory) {
   lastAccessory = accessory || NO_READER;
-  if (nameEl) nameEl.textContent = labelFor(lastAccessory);
-  if (rootEl) {
-    rootEl.dataset.state = lastAccessory.state;
-    // "Linked" and another personality's name both read as a known tag; only the
-    // second one is something the user may want to act on.
-    rootEl.toggleAttribute(
-      "data-mismatch",
-      lastAccessory.state === "known" && lastAccessory.personality !== activeProfile
-    );
-  }
-  refreshVisibility();
   for (const listener of listeners) {
     try {
       listener(lastAccessory);
     } catch (error) {
-      console.error("accessory badge listener threw:", error);
+      console.error("accessory listener threw:", error);
     }
   }
 }
 
-function refreshVisibility() {
-  if (groupEl) groupEl.hidden = !onTalkView;
-}
-
-/** Tell the badge which personality is running, so it can stay out of its way. */
-export function setActivePersonality(profile) {
-  if (profile === activeProfile) return;
-  activeProfile = profile;
-  render(lastAccessory);
-}
-
-/** Observe accessory changes. Returns an unsubscribe function. */
+/** Observe accessory changes, starting with the current one. Returns an unsubscribe function. */
 export function onAccessoryChange(listener) {
   listeners.add(listener);
   listener(lastAccessory);
   return () => listeners.delete(listener);
-}
-
-export function showAccessoryBadge() {
-  onTalkView = true;
-  refreshVisibility();
-}
-
-export function hideAccessoryBadge() {
-  onTalkView = false;
-  refreshVisibility();
 }

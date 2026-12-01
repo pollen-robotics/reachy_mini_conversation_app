@@ -206,10 +206,6 @@ button {
   min-width: 0;
 }
 
-.app-shell__badge-group[data-component="accessory-group"] {
-  text-align: right;
-}
-
 .app-shell__badge-group[hidden] {
   display: none;
 }
@@ -233,10 +229,6 @@ button {
   cursor: pointer;
   appearance: none;
   transition: background 0.15s ease;
-}
-
-.app-shell__accessory {
-  justify-content: flex-end;
 }
 
 .app-shell__personality:hover {
@@ -321,10 +313,6 @@ button {
   white-space: nowrap;
   transition: background var(--transition-fast), border-color var(--transition-fast),
     color var(--transition-fast), opacity var(--transition-fast);
-}
-
-.app-shell__badge-group[data-component="accessory-group"] .app-shell__default-personality {
-  align-self: flex-end;
 }
 
 .app-shell__default-personality[hidden] {
@@ -578,6 +566,17 @@ button {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 60%, transparent);
   background: color-mix(in srgb, var(--accent) 14%, var(--bg-elev));
+}
+
+/* An accessory on the reader: orange outline and hat, like the mobile app's
+   mic button; dashed while it is blank. */
+.app-shell__accessory[data-on] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.app-shell__accessory[data-state="blank"] {
+  border-style: dashed;
 }
 
 .app-shell__conversation {
@@ -1039,6 +1038,42 @@ button {
   font-size: 1rem;
   text-align: center;
   min-height: 1.4em;
+}
+
+/* "Accessory: …" / "Accessory removed": a short pill under the caption, like the
+   mobile app's tool toast. Keeps its room while hidden, so nothing jumps. */
+.talk__toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: -8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(-4px) scale(0.96);
+  pointer-events: none;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.talk__toast[data-visible="true"] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.talk__toast-icon {
+  display: inline-flex;
+}
+
+.talk__toast-icon svg {
+  width: 14px;
+  height: 14px;
 }
 
 .talk-log {
@@ -2097,64 +2132,6 @@ button {
 .accessory-card__actions .btn {
   padding: 7px 13px;
   font-size: 0.86rem;
-}
-
-/* Accessory badge in the app shell: same shape as the personality badge, with an
-   icon instead of an avatar. */
-.app-shell__accessory-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-muted);
-  background: var(--bg-soft);
-  border: 1px solid var(--border);
-  border-radius: 50%;
-}
-
-.app-shell__accessory-icon svg {
-  width: 30px;
-  height: 30px;
-}
-
-/* Green reads "in agreement" at a glance, and keeps its distance from the amber
-   used when the accessory carries something else. */
-.app-shell__accessory[data-state="known"] .app-shell__accessory-icon {
-  color: var(--success);
-  border-color: color-mix(in srgb, var(--success) 55%, transparent);
-  background: color-mix(in srgb, var(--success) 16%, var(--bg-soft));
-}
-
-/* An empty accessory waiting to be given a personality. */
-.app-shell__accessory[data-state="blank"] .app-shell__accessory-icon {
-  border-width: 2px;
-  border-style: dashed;
-  border-color: var(--border-strong);
-  color: var(--text-soft);
-}
-
-/* Carries a personality other than the one running: worth noticing, not alarming. */
-.app-shell__accessory[data-mismatch] .app-shell__accessory-icon {
-  color: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 55%, transparent);
-  background: color-mix(in srgb, var(--warn) 16%, var(--bg-soft));
-}
-
-/* No add-on fitted: present, but plainly inert — struck through and greyed out,
-   so it never reads as a reader that simply has nothing on it. */
-.app-shell__accessory[data-state="unavailable"] .app-shell__accessory-icon {
-  opacity: 0.55;
-}
-
-.app-shell__accessory-slash {
-  display: none;
-}
-
-.app-shell__accessory[data-state="unavailable"] .app-shell__accessory-slash {
-  display: block;
-}
-
-.app-shell__accessory[data-state="unavailable"] .app-shell__personality-name {
-  color: var(--text-muted);
 }
 
 /* Sits under the paragraph explaining what the accessory feature needs. */
