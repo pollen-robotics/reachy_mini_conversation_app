@@ -60,6 +60,7 @@ SETTLE_ANTENNA_DEG_PER_S = 45.0
 SETTLE_BODY_DEG_PER_S = 10.0
 SETTLE_MIN_SECONDS = 1.0
 SETTLE_MAX_SECONDS = 4.0
+MOVE_BLEND_SECONDS = 0.6
 
 
 class BreathingMove(Move):  # type: ignore
@@ -133,6 +134,23 @@ class BreathingMove(Move):  # type: ignore
         return (head_pose, antennas, 0.0)
 
 
+def _minimum_jerk(progress: float) -> float:
+    """Minimum-jerk easing of 0..1."""
+    p = min(1.0, max(0.0, progress))
+    return p**3 * (10.0 - 15.0 * p + 6.0 * p**2)
+
+
+def blend_full_body_pose(start: FullBodyPose, target: FullBodyPose, progress: float) -> FullBodyPose:
+    """Interpolate from ``start`` to ``target``."""
+    eased = _minimum_jerk(progress)
+    head = linear_pose_interpolation(np.asarray(start[0]), np.asarray(target[0]), eased)
+    antennas = (
+        (1.0 - eased) * start[1][0] + eased * target[1][0],
+        (1.0 - eased) * start[1][1] + eased * target[1][1],
+    )
+    return head, antennas, (1.0 - eased) * start[2] + eased * target[2]
+
+
 def _settle_seconds(pose: FullBodyPose) -> float:
     """Return how long a slow glide from ``pose`` back to rest takes, or 0.0 when it is already there."""
     head, antennas, body_yaw = pose
@@ -169,8 +187,7 @@ class SettleMove(Move):  # type: ignore
 
     def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate the glide at time t."""
-        progress = min(1.0, max(0.0, t / self._duration)) if self._duration > 0 else 1.0
-        eased = progress**3 * (10.0 - 15.0 * progress + 6.0 * progress**2)  # minimum jerk: no jolt at either end
+        eased = _minimum_jerk(t / self._duration) if self._duration > 0 else 1.0
         head = linear_pose_interpolation(self._start_head, self._rest_head, eased)
         antennas = (1.0 - eased) * self._start_antennas + eased * np.asarray(REST_ANTENNAS)
         return head, antennas, (1.0 - eased) * self._start_body_yaw
@@ -258,6 +275,7 @@ class MovementManager:
         # Move queue (primary moves)
         self.move_queue: deque[Move] = deque()
         self._gesture: Move | None = None
+        self._blend: tuple[Move, FullBodyPose] | None = None
 
         # Configuration
         self.idle_inactivity_delay = 0.3  # seconds
@@ -493,8 +511,13 @@ class MovementManager:
             self.state.move_start_time = None
 
             if self.move_queue:
-                self.state.current_move = self.move_queue.popleft()
+                move = self.move_queue.popleft()
+                self.state.current_move = move
                 self.state.move_start_time = current_time
+                if isinstance(move, (BreathingMove, SettleMove)) or self.state.last_primary_pose is None:
+                    self._blend = None
+                else:
+                    self._blend = (move, clone_full_body_pose(self.state.last_primary_pose))
                 # Any real move cancels breathing mode flag
                 self._breathing_active = isinstance(self.state.current_move, BreathingMove)
                 logger.debug(f"Starting new move, duration: {self.state.current_move.duration}s")
@@ -559,6 +582,13 @@ class MovementManager:
                 antennas_tuple,
                 float(body_yaw),
             )
+            if self._blend is not None and self._blend[0] is self.state.current_move:
+                if move_time < MOVE_BLEND_SECONDS:
+                    primary_full_body_pose = blend_full_body_pose(
+                        self._blend[1], primary_full_body_pose, move_time / MOVE_BLEND_SECONDS
+                    )
+                else:
+                    self._blend = None
 
             self.state.last_primary_pose = clone_full_body_pose(primary_full_body_pose)
         # Otherwise reuse the last primary pose so we avoid jumps between moves

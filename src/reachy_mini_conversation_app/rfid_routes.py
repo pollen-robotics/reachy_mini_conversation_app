@@ -169,6 +169,8 @@ class RfidController:
         self._apply_generation = 0
         self._blank_tag_active = False
         self._blank_tag_cooldown_until = 0.0
+        self._transition_ends_at = 0.0
+        self._settle_pending = False
         self._delayed_switch_future: Any = None
         self._inject_move_future: Any = None
         self._previous_tag: NfcTagSnapshot | None = None
@@ -376,6 +378,9 @@ class RfidController:
         handler = self._get_handler()
         for success, code in write_results:
             self._on_write_result(handler, success, code)
+        if self._settle_pending and time.monotonic() >= self._transition_ends_at:
+            self._settle_pending = False
+            self._apply_reader_personality(handler, _tag_personality(tag))
         if previous is None:
             if tag.present:
                 self._on_tag_placed(handler, tag)
@@ -399,16 +404,48 @@ class RfidController:
         elif tag.content:
             self._on_tag_read(handler, tag.content)
 
-    def _queue_move(self, handler: "HuggingFaceRealtimeHandler", moves: RecordedMoves | None, name: str) -> None:
-        """Queue a recorded emotion move, doing nothing when its dataset is missing."""
+    def _queue_move(self, handler: "HuggingFaceRealtimeHandler", moves: RecordedMoves | None, name: str) -> float:
+        """Queue a transition move; return its duration."""
         if moves is None:
-            return
+            return 0.0
         try:
             move = EmotionQueueMove(name, moves)
             handler.deps.movement_manager.clear_move_queue()
             handler.deps.movement_manager.queue_move(move)
         except (KeyError, ValueError, RuntimeError) as exc:
             logger.warning("[RFID] >>> move %r failed: %s", name, exc)
+            return 0.0
+        duration = float(move.duration)
+        self._transition_ends_at = time.monotonic() + duration
+        return duration
+
+    def _change_personality(self, handler: "HuggingFaceRealtimeHandler", wanted: str | None) -> None:
+        """Switch once the transition ends, to the accessory then on the reader."""
+        if time.monotonic() < self._transition_ends_at:
+            logger.info("[RFID] >>> transition already playing, deciding at its end")
+            self._settle_pending = True
+            return
+        if self._queue_move(handler, self._transition_moves, TRANSITION_MOVE_NAME) > 0:
+            self._settle_pending = True
+            return
+        self._apply_reader_personality(handler, wanted)
+
+    def _apply_reader_personality(self, handler: "HuggingFaceRealtimeHandler", wanted: str | None) -> None:
+        """Switch to ``wanted`` (None: the default)."""
+        if wanted is not None:
+            if wanted != self._current_personality:
+                logger.info("[RFID] >>> applying personality %r", wanted)
+                self._switch_personality(handler, wanted, wanted, "apply")
+            return
+        if self._current_personality is None:
+            return
+        profile = self._default_personality()
+        if profile == self._current_personality:
+            logger.info("[RFID] >>> already on the default personality")
+            self._current_personality = None
+            return
+        logger.info("[RFID] >>> reverting to %s", profile or DEFAULT_PROFILE_NAME)
+        self._switch_personality(handler, profile, None, "default revert")
 
     def _run_on_loop(self, coroutine: Any, description: str, timeout: float = 10.0) -> bool:
         """Run a handler coroutine on the conversation loop and wait for it."""
@@ -513,17 +550,11 @@ class RfidController:
 
         if self._current_personality is None:
             return
-
-        profile = self._default_personality()
-        if profile == self._current_personality:
-            # The accessory carried the default personality: no restart needed.
+        if self._default_personality() == self._current_personality:
             logger.info("[RFID] >>> NO_TAG received — already on the default personality")
             self._current_personality = None
             return
-
-        logger.info("[RFID] >>> NO_TAG received — reverting to %s", profile or DEFAULT_PROFILE_NAME)
-        self._queue_move(handler, self._transition_moves, TRANSITION_MOVE_NAME)
-        self._switch_personality(handler, profile, None, "default revert")
+        self._change_personality(handler, None)
 
     def _default_personality(self) -> str | None:
         """Return the personality to fall back to with no accessory on the reader.
@@ -563,9 +594,7 @@ class RfidController:
             self._schedule_delayed_switch(handler, personality)
             return
 
-        logger.info("[RFID] >>> applying personality %r for code %r", personality, code)
-        self._queue_move(handler, self._transition_moves, TRANSITION_MOVE_NAME)
-        self._switch_personality(handler, personality, personality, "apply")
+        self._change_personality(handler, personality)
 
     def _on_blank_tag(self, handler: "HuggingFaceRealtimeHandler") -> None:
         handler.deps.blank_tag_present = True
