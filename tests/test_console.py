@@ -19,6 +19,7 @@ import reachy_mini_conversation_app.console as console_mod
 from reachy_mini_conversation_app.config import HF_AVAILABLE_VOICES, config
 from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
+from reachy_mini_conversation_app.rfid_routes import RfidController
 from reachy_mini_conversation_app.profile_voices import read_profile_voice_override
 from reachy_mini_conversation_app.settings_store import read_settings
 from reachy_mini_conversation_app.startup_settings import (
@@ -43,6 +44,15 @@ def _serializable_voice(monkeypatch: pytest.MonkeyPatch) -> None:
         return value if isinstance(value, str) else "Dylan"
 
     monkeypatch.setattr(LocalStream, "get_current_voice", voice)
+
+
+@pytest.fixture(autouse=True)
+def _no_nfc_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the NFC reader thread off: its rfid.tag broadcasts would race the /rpc replies these tests read.
+
+    The reader itself is tested in test_rfid_routes.py.
+    """
+    monkeypatch.setattr(RfidController, "start", lambda self: None)
 
 
 def _rpc_call(app: FastAPI, method: str, params: Any = None) -> dict[str, Any]:
