@@ -7,13 +7,14 @@ from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from reachy_mini.io.jsonrpc import JsonRpcError
 import reachy_mini_conversation_app.console as console_mod
 from reachy_mini_conversation_app.config import HF_AVAILABLE_VOICES, config
 from reachy_mini_conversation_app.console import LocalStream
@@ -1155,7 +1156,21 @@ def test_rpc_status_and_mic_over_websocket() -> None:
     assert stream._mic_muted is True
 
 
-def test_rpc_interrupt_broadcasts_turn_listening() -> None:
+@pytest.fixture
+def stream_loop() -> Iterator[asyncio.AbstractEventLoop]:
+    """Run an event loop in its own thread, like the stream loop in launch()."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, name="stream-loop", daemon=True)
+    thread.start()
+    try:
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+
+def test_rpc_interrupt_broadcasts_turn_listening(stream_loop: asyncio.AbstractEventLoop) -> None:
     """conversation.interrupt cancels the response and pushes a turn:listening event."""
     handler = MagicMock()
     handler.output_queue = asyncio.Queue()
@@ -1163,6 +1178,7 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
     handler.interrupt = AsyncMock()
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
     stream._init_settings_ui_if_needed()
     with TestClient(app).websocket_connect("/rpc") as ws:
         ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "conversation.interrupt"})
@@ -1172,6 +1188,76 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
     assert results and results[0]["result"] == {"ok": True}
     assert notes and notes[0]["params"] == {"state": "listening", "reason": "interrupted"}
     handler.interrupt.assert_awaited_once()
+
+
+def test_rpc_say_and_interrupt_run_on_the_stream_loop(stream_loop: asyncio.AbstractEventLoop) -> None:
+    """The realtime socket belongs to the stream loop: /rpc must not touch it from its own thread."""
+    calls: list[tuple[str, asyncio.AbstractEventLoop]] = []
+
+    async def interrupt() -> None:
+        calls.append(("interrupt", asyncio.get_running_loop()))
+
+    async def say(text: str) -> None:
+        calls.append((f"say:{text}", asyncio.get_running_loop()))
+
+    handler = MagicMock()
+    handler._is_connected.return_value = True
+    handler.interrupt = interrupt
+    handler.say = say
+    app = FastAPI()
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app)
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
+    stream._init_settings_ui_if_needed()
+    with TestClient(app).websocket_connect("/rpc") as ws:
+        ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "conversation.say", "params": {"text": "hi"}})
+        assert ws.receive_json()["result"] == {"ok": True}
+        ws.send_json({"jsonrpc": "2.0", "id": "2", "method": "conversation.interrupt"})
+        msgs = [ws.receive_json(), ws.receive_json()]
+    assert any(m.get("result") == {"ok": True} for m in msgs)
+    assert [name for name, _ in calls] == ["interrupt", "say:hi", "interrupt"]
+    assert all(loop is stream_loop for _, loop in calls)
+
+
+def test_rpc_say_without_stream_loop_is_not_running() -> None:
+    """Without a running stream loop there is no session to speak on."""
+    handler = MagicMock()
+    handler._is_connected.return_value = True
+    handler.interrupt = AsyncMock()
+    handler.say = AsyncMock()
+    app = FastAPI()
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app)
+    stream._init_settings_ui_if_needed()
+    with TestClient(app).websocket_connect("/rpc") as ws:
+        ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "conversation.say", "params": {"text": "hi"}})
+        resp = ws.receive_json()
+    assert resp["error"]["data"]["reason"] == "not_running"
+    handler.interrupt.assert_not_awaited()
+    handler.say.assert_not_awaited()
+
+
+def test_refresh_instructions_runs_on_the_stream_loop(stream_loop: asyncio.AbstractEventLoop) -> None:
+    """memory.* refreshes send session.update, so they must run on the stream loop too."""
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    async def refresh_instructions() -> bool:
+        loops.append(asyncio.get_running_loop())
+        return True
+
+    handler = MagicMock()
+    handler.refresh_instructions = refresh_instructions
+    stream = LocalStream(handler, _rpc_robot())
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
+    assert asyncio.run(stream._refresh_instructions()) is True
+    assert loops == [stream_loop]
+
+
+def test_run_on_stream_loop_timeout_is_a_json_rpc_error(stream_loop: asyncio.AbstractEventLoop) -> None:
+    """A stuck stream loop gives clients a 'timeout' reason, not an empty error."""
+    stream = LocalStream(MagicMock(), _rpc_robot())
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
+    with pytest.raises(JsonRpcError) as exc_info:
+        asyncio.run(stream._run_on_stream_loop(asyncio.sleep(1), timeout=0.05))
+    assert exc_info.value.reason == "timeout"
 
 
 def test_rpc_say_requires_active_session() -> None:
@@ -1585,6 +1671,80 @@ def test_saved_speech_switches_reconnect_and_control_new_handler(
     assert config.LOCAL_BARGE_IN_ENABLED is barge_in
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
     assert handler.paced_playback is (local_vad and barge_in)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_gesture_switch_applies_live_and_survives_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """Switching gestures saves the choice and applies it without reconnecting the conversation."""
+    monkeypatch.setattr(config, "GESTURES_ENABLED", not enabled)
+    app = FastAPI()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path)
+    stream._init_settings_ui_if_needed()
+
+    assert _rpc_call(app, "gestures.set_enabled", {"enabled": enabled})["result"] == {"enabled": enabled}
+
+    assert config.GESTURES_ENABLED is enabled
+    assert not stream._restart_requested.is_set()
+    assert _rpc_call(app, "conversation.status")["result"]["gestures_enabled"] is enabled
+    config.GESTURES_ENABLED = not enabled
+    console_mod.load_settings_into_runtime(tmp_path)
+    assert config.GESTURES_ENABLED is enabled
+
+
+@pytest.mark.parametrize("level", ["when_necessary", "every_sentence"])
+def test_gestures_level_applies_live_and_survives_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str
+) -> None:
+    """The expressiveness control saves the level and applies it without reconnecting."""
+    monkeypatch.setattr(config, "GESTURES_LEVEL", "when_sure")
+    app = FastAPI()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path)
+    stream._init_settings_ui_if_needed()
+
+    assert _rpc_call(app, "gestures.set_level", {"level": level})["result"] == {"level": level}
+
+    assert config.GESTURES_LEVEL == level
+    assert not stream._restart_requested.is_set()
+    assert _rpc_call(app, "conversation.status")["result"]["gestures_level"] == level
+    config.GESTURES_LEVEL = "when_sure"
+    console_mod.load_settings_into_runtime(tmp_path)
+    assert config.GESTURES_LEVEL == level
+
+
+@pytest.mark.parametrize("invalid", ["always", 0.4, None])
+def test_invalid_gestures_level_saves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: object
+) -> None:
+    """Anything but one of the four levels is refused."""
+    monkeypatch.setattr(config, "GESTURES_LEVEL", "when_sure")
+    app = FastAPI()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path)
+    stream._init_settings_ui_if_needed()
+
+    error = _rpc_call(app, "gestures.set_level", {"level": invalid})["error"]
+
+    assert error["data"]["reason"] == "invalid_params"
+    assert config.GESTURES_LEVEL == "when_sure"
+    assert read_settings(tmp_path).gestures_level is None
+
+
+@pytest.mark.parametrize("invalid", ["true", 1, None])
+def test_invalid_gesture_switch_saves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: object
+) -> None:
+    """A malformed value is refused instead of being read as on or off."""
+    monkeypatch.setattr(config, "GESTURES_ENABLED", False)
+    app = FastAPI()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path)
+    stream._init_settings_ui_if_needed()
+
+    error = _rpc_call(app, "gestures.set_enabled", {"enabled": invalid})["error"]
+
+    assert error["data"]["reason"] == "invalid_params"
+    assert config.GESTURES_ENABLED is False
+    assert read_settings(tmp_path).gestures_enabled is None
 
 
 @pytest.mark.parametrize("invalid", ["false", 0, None, []])

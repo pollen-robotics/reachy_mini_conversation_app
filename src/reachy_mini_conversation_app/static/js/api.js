@@ -108,6 +108,8 @@ export function subscribe(method, cb) {
 
 const STARTUP_POLL_MS = 2000;
 const STARTUP_DEADLINE_MS = 90000;
+// Errors a backend still coming up returns; anything else is real and surfaces at once.
+const STARTUP_REASONS = new Set(["disconnected", "timeout", "loop_unavailable"]);
 
 /** Retry a request while the backend is still coming up at startup. */
 export async function untilReady(requestFn, signal, onRetry) {
@@ -117,7 +119,7 @@ export async function untilReady(requestFn, signal, onRetry) {
     try {
       return await requestFn();
     } catch (error) {
-      if (signal.aborted || Date.now() >= deadline) throw error;
+      if (!STARTUP_REASONS.has(error?.reason) || signal.aborted || Date.now() >= deadline) throw error;
       if (!notified) {
         notified = true;
         onRetry?.();
@@ -152,6 +154,9 @@ export const setLanguage = (language, scope) => rpcCall("language.set", { langua
 
 export const saveBackendConfig = (payload) => rpcCall("backend.config", payload);
 export const saveSpeechConfig = (payload) => rpcCall("speech.config", payload);
+export const setGesturesEnabled = (enabled) => rpcCall("gestures.set_enabled", { enabled });
+/** level: "when_necessary", "when_sure", "when_unsure" or "every_sentence", calmest first. */
+export const setGesturesLevel = (level) => rpcCall("gestures.set_level", { level });
 
 export const listToolSpaces = () => rpcCall("tool_spaces.list");
 export const addToolSpace = (slug) =>
