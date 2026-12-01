@@ -181,6 +181,10 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         """
         return False
 
+    async def refresh_tools(self) -> bool:
+        """Push the current tool list to a live session; return whether one was updated."""
+        return False
+
     @abstractmethod
     async def get_available_voices(self) -> list[str]:
         """Return voices available for the active backend."""

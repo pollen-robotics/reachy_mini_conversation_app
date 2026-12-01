@@ -108,18 +108,19 @@ ACCESSORY_PERSONALITY_TOOL_NAME = "create_accessory_personality"
 _ACCESSORY_PERSONALITY_TOOL_AVAILABLE = False
 
 
-def set_accessory_personality_tool_available(available: bool) -> None:
-    """Offer or withdraw the accessory-personality tool as the reader comes and goes."""
+def set_accessory_personality_tool_available(available: bool) -> bool:
+    """Offer or withdraw the accessory-personality tool; return whether it changed."""
     global _ACCESSORY_PERSONALITY_TOOL_AVAILABLE
     with _TOOLS_LOCK:
         if _ACCESSORY_PERSONALITY_TOOL_AVAILABLE == available:
-            return
+            return False
         _ACCESSORY_PERSONALITY_TOOL_AVAILABLE = available
     logger.info(
         "%s tool %s",
         ACCESSORY_PERSONALITY_TOOL_NAME,
         "available (NFC reader attached)" if available else "withdrawn (no NFC reader)",
     )
+    return True
 
 
 class RemoteMcpTool(Tool):

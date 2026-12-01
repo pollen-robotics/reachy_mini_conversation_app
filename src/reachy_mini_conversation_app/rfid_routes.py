@@ -82,7 +82,9 @@ def accessory_personality_on_reader(timeout: float = 2.0) -> str | None:
     """
     client = NfcDaemonClient(timeout=timeout)
     try:
-        if not client.get_status().get("driver_available"):
+        connected = bool(client.get_status().get("connected"))
+        set_accessory_personality_tool_available(connected and LOCKED_PROFILE is None)
+        if not connected:
             return None
         return _tag_personality(client.get_tag())
     finally:
@@ -161,8 +163,6 @@ class RfidController:
         self._transition_moves: RecordedMoves | None = None
         self._write_moves: RecordedMoves | None = None
 
-        self._apply_lock = threading.Lock()
-
         self._current_personality: str | None = initial_personality
         # Bumped by every personality switch, so one that lands after a newer
         # one was asked for is not announced over it.
@@ -215,7 +215,8 @@ class RfidController:
         Also offers or withdraws the accessory-personality tool as the reader comes and goes.
         """
         status = self._client.get_status()
-        set_accessory_personality_tool_available(bool(status.get("connected")) and LOCKED_PROFILE is None)
+        if set_accessory_personality_tool_available(bool(status.get("connected")) and LOCKED_PROFILE is None):
+            self._refresh_session_tools()
         summary = {
             "connected": status.get("connected", False),
             # False when switched off in the control app: "not connected" then says
@@ -228,6 +229,19 @@ class RfidController:
         }
         self._last_status = summary
         return summary
+
+    def _refresh_session_tools(self) -> None:
+        """Push the tool list to the live session without waiting for it."""
+        loop = self._get_loop()
+        if loop is None or not loop.is_running():
+            return
+        future = asyncio.run_coroutine_threadsafe(self._get_handler().refresh_tools(), loop)
+
+        def done(f: Any) -> None:
+            if not f.cancelled() and f.exception() is not None:
+                logger.warning("[RFID] could not refresh the session tools: %s", f.exception())
+
+        future.add_done_callback(done)
 
     def last_status(self) -> dict[str, Any]:
         """Return the most recent reader status without contacting the daemon.
@@ -357,12 +371,7 @@ class RfidController:
         tag = _settled(self._client.get_tag(), previous)
         self._previous_tag = tag
 
-        write_results = self._client.drain_write_results()
-        if self._apply_lock.acquire(blocking=False):
-            try:
-                self._process(write_results, previous, tag)
-            finally:
-                self._apply_lock.release()
+        self._process(self._client.drain_write_results(), previous, tag)
 
         payload = {**status, "accessory": self.accessory_view(tag)}
         self._broadcast(payload)
@@ -589,9 +598,10 @@ class RfidController:
 
         if code in handler.deps.recently_written_codes:
             handler.deps.recently_written_codes.discard(code)
+            previous = self._current_personality
             self._current_personality = personality
             logger.info("[RFID] >>> newly written tag %r — delaying personality switch", code)
-            self._schedule_delayed_switch(handler, personality)
+            self._schedule_delayed_switch(handler, personality, previous)
             return
 
         self._change_personality(handler, personality)
@@ -616,7 +626,12 @@ class RfidController:
         logger.info("[RFID] >>> blank tag detected — injecting event to LLM")
         self._run_on_loop(handler.inject_blank_nfc_tag(), "blank tag inject")
 
-    def _schedule_delayed_switch(self, handler: "HuggingFaceRealtimeHandler", personality: str) -> None:
+    def _schedule_delayed_switch(
+        self,
+        handler: "HuggingFaceRealtimeHandler",
+        personality: str,
+        previous: str | None = None,
+    ) -> None:
         """Switch personality only once the welcome speech has finished playing."""
         loop = self._get_loop()
         if loop is None:
@@ -632,7 +647,15 @@ class RfidController:
                     logger.warning("[RFID] >>> NFC speech done event timed out, switching anyway")
                 await self._wait_for_welcome_speech(handler)
                 self._queue_move(handler, self._transition_moves, TRANSITION_MOVE_NAME)
-                await handler.apply_personality(personality)
+                applied = False
+
+                def landed() -> None:
+                    nonlocal applied
+                    applied = True
+
+                await handler.apply_personality(personality, on_applied=landed)
+                if not applied:
+                    raise RuntimeError("the personality could not be loaded")
                 self._announce_personality(personality)
                 logger.info("[RFID] >>> delayed personality switch to %r done", personality)
             except asyncio.CancelledError:
@@ -640,6 +663,8 @@ class RfidController:
                 self._current_personality = None
             except Exception as exc:
                 logger.warning("[RFID] >>> delayed personality switch FAILED: %s", exc)
+                if self._current_personality == personality:
+                    self._current_personality = previous
             finally:
                 handler._nfc_transition = False
                 handler._nfc_speech_done_event.set()

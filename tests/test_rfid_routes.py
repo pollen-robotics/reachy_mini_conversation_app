@@ -148,11 +148,21 @@ def test_nothing_to_start_from_leaves_the_saved_personality_alone(monkeypatch, t
     assert rfid_routes.accessory_personality_on_reader() is None
 
 
-def test_a_robot_without_the_nfc_driver_is_not_asked_for_a_tag(monkeypatch):
-    """No driver means no reader on this robot, so the launch never waits on one."""
-    monkeypatch.setattr(NfcDaemonClient, "get_status", lambda self: {"driver_available": False})
+def test_a_robot_without_a_connected_reader_is_not_asked_for_a_tag(monkeypatch):
+    """No reader connected means no tag to read, so the launch never waits on one."""
+    monkeypatch.setattr(NfcDaemonClient, "get_status", lambda self: {"connected": False, "driver_available": True})
     monkeypatch.setattr(NfcDaemonClient, "get_tag", lambda self: pytest.fail("the tag must not be read"))
     assert rfid_routes.accessory_personality_on_reader() is None
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_the_first_session_opens_knowing_whether_the_reader_is_there(monkeypatch, connected):
+    """Read before the first handler is built, so its session is given the creation tool."""
+    seen = []
+    monkeypatch.setattr(rfid_routes, "set_accessory_personality_tool_available", seen.append)
+    fake_reader(monkeypatch, connected=connected)
+    rfid_routes.accessory_personality_on_reader()
+    assert seen == [connected]
 
 
 class _StubHandler:
@@ -478,7 +488,7 @@ class _FakeResponse:
     "response, expected",
     [
         (_FakeResponse(503, {"detail": "NFC reader disabled"}), (False, "DISABLED")),
-        (_FakeResponse(200, {"success": False, "error": "UNCERTAIN"}), (False, "UNCERTAIN")),
+        (_FakeResponse(200, {"success": False, "error": "LOCKED"}), (False, "LOCKED")),
         (_FakeResponse(200, {"success": True}), (True, "WRITE_OK")),
     ],
 )
@@ -488,7 +498,7 @@ def test_a_write_outcome_is_a_code_whatever_the_wording(monkeypatch, response, e
     assert NfcDaemonClient().write_tag("abc") == expected
 
 
-@pytest.mark.parametrize("code", ["DISABLED", "UNCERTAIN", "BUSY"])
+@pytest.mark.parametrize("code", ["DISABLED", "LOCKED", "BUSY"])
 def test_every_daemon_code_has_a_message(code):
     """Codes the daemon added for the NFC API reach a user as a sentence."""
     from reachy_mini_conversation_app.nfc_daemon_client import describe_write_error
@@ -515,6 +525,26 @@ def test_the_creation_tool_is_offered_only_with_the_add_on_plugged_in(controller
     fake_reader(monkeypatch, connected=connected, error_code=None if connected else "NO_BOARD")
     controller.connection_status()
     assert seen == [offered]
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_a_reader_coming_or_going_updates_the_live_session_tools(monkeypatch, conversation_loop, changed):
+    """The session got its tools when it opened: the reader changing must reach it."""
+    refreshed = threading.Event()
+
+    class Handler:
+        async def refresh_tools(self):
+            refreshed.set()
+            return True
+
+    monkeypatch.setattr(rfid_routes, "_load_move_dataset", lambda repo_id: None)
+    monkeypatch.setattr(rfid_routes, "set_accessory_personality_tool_available", lambda available: changed)
+    controller = rfid_routes.RfidController(get_handler=Handler, get_loop=lambda: conversation_loop, robot=None)
+    fake_reader(monkeypatch, connected=True)
+
+    controller.connection_status()
+
+    assert refreshed.wait(timeout=1.0) is changed
 
 
 def test_a_new_transition_replaces_the_ones_still_queued(controller, monkeypatch):
@@ -614,3 +644,36 @@ def test_the_same_hat_put_back_during_the_transition_changes_nothing(monkeypatch
     end_transition(controller, handler, _tag(to_tag_token("pirate")))
     assert announced == []
     assert handler.applied == []
+
+
+@pytest.mark.parametrize("loads", [True, False], ids=["applied", "failed to load"])
+def test_a_delayed_switch_is_announced_only_once_in_effect(monkeypatch, conversation_loop, loads):
+    """apply_personality reports a failure in its result: announcing it anyway shows a personality not running."""
+    controller, announced = removal_controller(monkeypatch, conversation_loop, initial_personality="pirate")
+
+    async def no_wait(handler):
+        return None
+
+    monkeypatch.setattr(controller, "_wait_for_welcome_speech", no_wait)
+
+    class Handler(_StubHandler):
+        async def apply_personality(self, profile, on_applied=None):
+            self.applied.append(profile)
+            if loads and on_applied is not None:
+                on_applied()
+            return "ok" if loads else "Failed to apply personality: broken"
+
+    handler = Handler()
+    handler._nfc_speech_done_event = asyncio.Event()
+    handler._nfc_speech_done_event.set()
+    handler._nfc_transition = True
+    controller._current_personality = "user_personalities/chef"
+
+    controller._schedule_delayed_switch(handler, "user_personalities/chef", previous="pirate")
+    future = controller._delayed_switch_future
+    future.result(timeout=2.0)
+
+    assert handler.applied == ["user_personalities/chef"]
+    assert announced == (["user_personalities/chef"] if loads else [])
+    assert controller._current_personality == ("user_personalities/chef" if loads else "pirate")
+    assert handler._nfc_transition is False

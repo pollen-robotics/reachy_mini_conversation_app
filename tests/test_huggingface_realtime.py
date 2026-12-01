@@ -22,6 +22,13 @@ from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtim
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolState, ToolNotification
 
 
+@pytest.fixture(autouse=True)
+def _restore_selected_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the profile selected by apply_personality from leaking into other tests."""
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", config.REACHY_MINI_CUSTOM_PROFILE)
+    monkeypatch.delenv("REACHY_MINI_CUSTOM_PROFILE", raising=False)
+
+
 HF_DEFAULT_VOICE = get_default_voice()
 
 
@@ -1801,3 +1808,20 @@ async def test_a_second_tag_write_restarts_the_transition_watchdog(monkeypatch: 
     assert first is not None and first.cancelled()
     assert handler._nfc_watchdog_task is not first
     handler._nfc_watchdog_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(monkeypatch: Any) -> None:
+    """A reader plugged in after the session opened must reach the model as a new tool."""
+    spec = {"type": "function", "name": "create_accessory_personality", "description": "d", "parameters": {}}
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [spec])
+    handler = _plain_handler()
+    assert await handler.refresh_tools() is False
+
+    handler.connection = MagicMock()
+    handler.connection.session.update = AsyncMock()
+    assert await handler.refresh_tools() is True
+
+    session = handler.connection.session.update.await_args.kwargs["session"]
+    assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
+    assert "instructions" not in session

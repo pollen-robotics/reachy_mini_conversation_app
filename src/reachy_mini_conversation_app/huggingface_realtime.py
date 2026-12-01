@@ -571,6 +571,21 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         logger.info("Refreshed session instructions")
         return True
 
+    async def refresh_tools(self) -> bool:
+        """Push the current tool list to the live session, if there is one."""
+        if self.connection is None:
+            return False
+        tool_specs = get_tool_specs()
+        await self.connection.session.update(
+            session=RealtimeSessionCreateRequestParam(
+                type="realtime",
+                tools=to_realtime_tools_config(tool_specs),
+                tool_choice="auto",
+            ),
+        )
+        logger.info("Refreshed session tools: %s", [tool["name"] for tool in tool_specs])
+        return True
+
     async def apply_personality(self, profile: str | None, on_applied: Callable[[], None] | None = None) -> str:
         """Apply a personality to the active or next realtime connection.
 

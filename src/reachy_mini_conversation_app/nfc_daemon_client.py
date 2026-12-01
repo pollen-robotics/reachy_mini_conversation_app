@@ -28,8 +28,6 @@ WRITE_ERROR_MESSAGES = {
     "COLLISION": "Several tags on the reader — present only one",
     "NOT_CONNECTED": "NFC reader not connected",
     "LINK_LOST": "Lost the link to the NFC reader",
-    "TIMEOUT": "Tag was not presented in time",
-    "UNCERTAIN": "The write may not have finished: check the tag",
     "BUSY": "The NFC reader is busy, try again",
     "DRIVER_MISSING": "NFC driver not installed on the robot",
     # Not from a write result: the daemon answers 503 while the reader is off.
@@ -67,8 +65,6 @@ class NfcDaemonClient:
         self.base = base_url.rstrip("/")
         self.timeout = timeout
         self._write_results: queue.SimpleQueue[tuple[bool, str]] = queue.SimpleQueue()
-        # Pooled connection for the frequent reads only: writes run on their own
-        # threads, and requests.Session is not documented as thread-safe.
         self._session = requests.Session()
 
     def get_tag(self) -> NfcTagSnapshot:
