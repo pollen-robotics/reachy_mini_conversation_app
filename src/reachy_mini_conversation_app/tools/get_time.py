@@ -100,7 +100,7 @@ class GetTime(Tool):
         else:
             async with self._lookup_lock:
                 if monotonic() >= self._next_lookup_at:
-                    self._located_timezone = None
+                    located_zone: ZoneInfo | None = None
                     try:
                         async with httpx.AsyncClient(timeout=_IP_LOOKUP_TIMEOUT_S) as client:
                             response = await client.get(_IP_TIMEZONE_URL)
@@ -114,12 +114,13 @@ class GetTime(Tool):
                         )
                         located_name = timezone.get("id") if isinstance(timezone, dict) else None
                         if isinstance(located_name, str):
-                            self._located_timezone = _load_timezone(located_name)
-                        if self._located_timezone is None:
+                            located_zone = _load_timezone(located_name)
+                        if located_zone is None:
                             logger.warning("IP timezone lookup returned no valid IANA timezone")
-                    cache_duration = (
-                        _TIMEZONE_CACHE_TTL_S if self._located_timezone is not None else _TIMEZONE_RETRY_DELAY_S
-                    )
+                    # A failed refresh keeps the last located timezone and retries soon.
+                    if located_zone is not None:
+                        self._located_timezone = located_zone
+                    cache_duration = _TIMEZONE_CACHE_TTL_S if located_zone is not None else _TIMEZONE_RETRY_DELAY_S
                     self._next_lookup_at = monotonic() + cache_duration
                 zone = self._located_timezone
             if zone is not None:

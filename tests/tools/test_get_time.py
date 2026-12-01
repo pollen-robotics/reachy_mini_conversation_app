@@ -274,6 +274,31 @@ async def test_get_time_recovers_after_a_failed_lookup(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
+async def test_get_time_keeps_the_located_timezone_when_a_refresh_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An expired location should stay in use while its refresh fails, and the refresh should retry soon."""
+    _host_timezone(monkeypatch, "UTC")
+    clock = MagicMock(return_value=1000.0)
+    monkeypatch.setattr(get_time_module, "monotonic", clock)
+    _ip_lookup(
+        monkeypatch,
+        lambda request: httpx.Response(200, json={"success": True, "timezone": {"id": "Europe/Zurich"}}),
+    )
+    tool = get_time_module.GetTime()
+    assert (await tool(_deps()))["timezone"] == "Europe/Zurich"
+
+    failed_requests = _ip_lookup(monkeypatch, _unreachable)
+    clock.return_value = 4601.0
+    stale = await tool(_deps())
+    assert stale["timezone"] == "Europe/Zurich"
+    assert "public IP" in stale["note"]
+    assert len(failed_requests) == 1
+
+    clock.return_value = 4662.0
+    await tool(_deps())
+    assert len(failed_requests) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("timezone", ["UTC", "Europe/London"])
 async def test_get_time_does_not_qualify_explicit_timezones(timezone: str) -> None:
     """An explicitly requested timezone should not be treated as an uncertain host default."""
