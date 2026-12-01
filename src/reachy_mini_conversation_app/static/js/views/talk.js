@@ -4,8 +4,17 @@
  * Robot stays live, tapping the orb only mutes or unmutes the user's mic.
  */
 
-import { applyPersonality, getMicState, listPersonalities, setMicMuted, subscribe } from "../api.js";
+import {
+  applyPersonality,
+  getMicState,
+  listPersonalities,
+  setMicMuted,
+  subscribe,
+  untilReady,
+} from "../api.js";
+import { createAccessoryToast } from "../components/accessory-toast.js";
 import { createConversationPanel } from "../components/conversation-panel.js";
+import { createLanguagePicker } from "../components/language-picker.js";
 import { ORB_STATES } from "../constants.js";
 import { createOrb, mapActivityToState } from "../orb.js";
 import { consumePendingApply } from "../pending-apply.js";
@@ -44,6 +53,17 @@ export async function mountTalkView({ outlet, signal }) {
     defaultAction.hidden = true;
     defaultAction.addEventListener("click", onSetDefault);
   }
+  const accessoryToast = createAccessoryToast({ signal });
+  const languageRoot = document.querySelector('[data-component="language-picker"]');
+  const languagePicker = languageRoot
+    ? createLanguagePicker({
+        root: languageRoot,
+        signal,
+        onStatus: (message) => {
+          caption.textContent = message;
+        },
+      })
+    : null;
   const orb = createOrb({
     initialState: ORB_STATES.CONNECTING,
     onStateChange: (state) => {
@@ -55,6 +75,11 @@ export async function mountTalkView({ outlet, signal }) {
   syncMicAria();
   const conversationPanel = createConversationPanel({
     toggle: document.querySelector('[data-component="conversation-toggle"]'),
+    signal,
+  });
+
+  const stopWatchingPersonality = subscribe("conversation.personality", () => {
+    void refreshPersonalityState();
   });
 
   signal.addEventListener("abort", cleanup, { once: true });
@@ -62,7 +87,13 @@ export async function mountTalkView({ outlet, signal }) {
   const view = h(
     "section",
     { class: "view view--talk" },
-    h("div", { class: "talk__stage" }, h("div", { class: "talk__orb-wrap" }, orb.root), caption),
+    h(
+      "div",
+      { class: "talk__stage" },
+      h("div", { class: "talk__orb-wrap" }, orb.root),
+      caption,
+      accessoryToast
+    ),
     conversationPanel.root
   );
   outlet.replaceChildren(view);
@@ -124,6 +155,7 @@ export async function mountTalkView({ outlet, signal }) {
       defaultAction.hidden = true;
       defaultAction.removeEventListener("click", onSetDefault);
     }
+    stopWatchingPersonality();
   }
 
   function restingState() {
@@ -152,7 +184,9 @@ export async function mountTalkView({ outlet, signal }) {
   }
 
   async function refreshPersonalityState() {
-    const personalityState = await fetchPersonalityState();
+    // The language can be saved per personality, so it follows the active one.
+    void languagePicker?.refresh();
+    const personalityState = await fetchPersonalityState(signal);
     if (signal.aborted || personalityState == null) return;
     activePersonality = personalityState.current;
     setPersonality(personalityState.current);
@@ -191,9 +225,9 @@ export async function mountTalkView({ outlet, signal }) {
   }
 }
 
-async function fetchPersonalityState() {
+async function fetchPersonalityState(signal) {
   try {
-    const data = await listPersonalities();
+    const data = await untilReady(listPersonalities, signal);
     const current = data?.current;
     if (!current) return null;
     return {

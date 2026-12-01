@@ -43,8 +43,9 @@ function connect() {
       }
       pending.clear();
       if (!opened) reject(new RpcError("cannot reach /rpc", "disconnected"));
-      // Keep the event stream alive across drops while anyone is listening.
-      else if (subscribers.size > 0) setTimeout(() => connect().catch(() => {}), 1000);
+      // Keep the event stream alive while anyone is listening, across drops and
+      // when the page loads before the app has mounted /rpc.
+      if (subscribers.size > 0) setTimeout(() => connect().catch(() => {}), 1000);
     };
   });
   return connecting;
@@ -99,12 +100,16 @@ export function subscribe(method, cb) {
   set.add(cb);
   connect().catch(() => {});
   return () => {
-    subscribers.get(method)?.delete(cb);
+    const current = subscribers.get(method);
+    current?.delete(cb);
+    if (current?.size === 0) subscribers.delete(method);
   };
 }
 
 const STARTUP_POLL_MS = 2000;
 const STARTUP_DEADLINE_MS = 90000;
+// Errors a backend still coming up returns; anything else is real and surfaces at once.
+const STARTUP_REASONS = new Set(["disconnected", "timeout", "loop_unavailable"]);
 
 /** Retry a request while the backend is still coming up at startup. */
 export async function untilReady(requestFn, signal, onRetry) {
@@ -114,7 +119,7 @@ export async function untilReady(requestFn, signal, onRetry) {
     try {
       return await requestFn();
     } catch (error) {
-      if (signal.aborted || Date.now() >= deadline) throw error;
+      if (!STARTUP_REASONS.has(error?.reason) || signal.aborted || Date.now() >= deadline) throw error;
       if (!notified) {
         notified = true;
         onRetry?.();
@@ -141,9 +146,17 @@ export const setMicMuted = (muted) => rpcCall("conversation.mic", { muted });
 export const listVoices = () => rpcCall("voices.list");
 export const getCurrentVoice = () => rpcCall("voices.current");
 export const applyVoice = (voice) => rpcCall("voices.apply", { voice });
+export const saveVoice = (voice) => rpcCall("voices.save", { voice });
+
+export const getLanguage = () => rpcCall("language.get");
+/** scope: "profile" saves for the active personality only, "all" for every personality. */
+export const setLanguage = (language, scope) => rpcCall("language.set", { language, scope });
 
 export const saveBackendConfig = (payload) => rpcCall("backend.config", payload);
 export const saveSpeechConfig = (payload) => rpcCall("speech.config", payload);
+export const setGesturesEnabled = (enabled) => rpcCall("gestures.set_enabled", { enabled });
+/** level: "when_necessary", "when_sure", "when_unsure" or "every_sentence", calmest first. */
+export const setGesturesLevel = (level) => rpcCall("gestures.set_level", { level });
 
 export const listToolSpaces = () => rpcCall("tool_spaces.list");
 export const addToolSpace = (slug) =>
@@ -155,6 +168,13 @@ export const getProfileTools = (profile) =>
   rpcCall("profile_tools.get", profile ? { profile } : {});
 export const saveProfileTools = (profile, enabledTools) =>
   rpcCall("profile_tools.save", { profile, enabled_tools: enabledTools });
+export const getRfidStatus = () => rpcCall("rfid.status");
+export const linkRfidTag = (personality) =>
+  rpcCall("rfid.link_tag", { personality }, { timeoutMs: TOOL_SPACE_TIMEOUT_MS });
+export const eraseRfidTag = (full = false) =>
+  rpcCall("rfid.erase", { full }, { timeoutMs: TOOL_SPACE_TIMEOUT_MS });
+export const openAddOnStore = () => rpcCall("rfid.open_add_on_store");
+
 export const resetProfileTools = (profile) =>
   rpcCall("profile_tools.reset", { profile });
 
@@ -174,6 +194,7 @@ const ERROR_MESSAGES = Object.freeze({
   invalid_tool_selection: "One or more selected tools are no longer available.",
   unknown_profile: "That personality is no longer available.",
   missing_voice: "Choose a voice first.",
+  voice_save_unavailable: "Saving a voice isn't available right now.",
   profile_locked: "Profile switching is locked by the administrator.",
   profile_in_use: "This personality is active or set to load at startup. Switch to another one first.",
   not_deletable: "This personality can't be deleted.",

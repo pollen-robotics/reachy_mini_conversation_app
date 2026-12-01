@@ -18,6 +18,7 @@ from dataclasses import asdict, replace, dataclass
 
 from reachy_mini_conversation_app.config import (
     config,
+    normalize_gestures_level,
     normalize_hf_connection_mode,
     normalize_transcription_language,
 )
@@ -38,10 +39,13 @@ class AppSettings:
     hf_connection_mode: str | None = None
     hf_ws_url: str | None = None
     language: str | None = None
+    profile_languages: dict[str, str] | None = None
     memory_enabled: bool | None = None
     camera_enabled: bool | None = None
     local_vad_enabled: bool | None = None
     local_barge_in_enabled: bool | None = None
+    gestures_enabled: bool | None = None
+    gestures_level: str | None = None
 
 
 def _settings_path(instance_path: str | Path | None) -> Path | None:
@@ -63,6 +67,24 @@ def _flag(payload: dict[str, Any], name: str) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _profile_languages(payload: dict[str, Any], path: Path) -> dict[str, str] | None:
+    """Return the stored per-profile languages, dropping unusable entries."""
+    value = payload.get("profile_languages")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        logger.warning("Ignoring malformed profile_languages in %s", path)
+        return None
+    languages = {
+        profile: language.strip()
+        for profile, language in value.items()
+        if isinstance(profile, str) and isinstance(language, str) and language.strip()
+    }
+    if len(languages) != len(value):
+        logger.warning("Ignoring malformed profile_languages entries in %s", path)
+    return languages
+
+
 def _read_unlocked(path: Path | None) -> AppSettings:
     if path is None or not path.exists():
         return AppSettings()
@@ -79,10 +101,13 @@ def _read_unlocked(path: Path | None) -> AppSettings:
         hf_connection_mode=_text(payload, "hf_connection_mode"),
         hf_ws_url=_text(payload, "hf_ws_url"),
         language=_text(payload, "language"),
+        profile_languages=_profile_languages(payload, path),
         memory_enabled=_flag(payload, "memory_enabled"),
         camera_enabled=_flag(payload, "camera_enabled"),
         local_vad_enabled=_flag(payload, "local_vad_enabled"),
         local_barge_in_enabled=_flag(payload, "local_barge_in_enabled"),
+        gestures_enabled=_flag(payload, "gestures_enabled"),
+        gestures_level=normalize_gestures_level(payload.get("gestures_level")),
     )
 
 
@@ -121,6 +146,8 @@ def apply_settings_to_runtime(settings: AppSettings) -> None:
         config.HF_REALTIME_WS_URL = settings.hf_ws_url
     if settings.language is not None:
         config.REALTIME_TRANSCRIPTION_LANGUAGE = normalize_transcription_language(settings.language)
+    if settings.profile_languages is not None:
+        config.PROFILE_LANGUAGES = dict(settings.profile_languages)
     if settings.memory_enabled is not None:
         config.MEMORY_ENABLED = settings.memory_enabled
     if settings.camera_enabled is not None:
@@ -129,6 +156,10 @@ def apply_settings_to_runtime(settings: AppSettings) -> None:
         config.LOCAL_VAD_ENABLED = settings.local_vad_enabled
     if settings.local_barge_in_enabled is not None:
         config.LOCAL_BARGE_IN_ENABLED = settings.local_barge_in_enabled
+    if settings.gestures_enabled is not None:
+        config.GESTURES_ENABLED = settings.gestures_enabled
+    if settings.gestures_level is not None:
+        config.GESTURES_LEVEL = settings.gestures_level
 
 
 def load_settings_into_runtime(instance_path: str | Path | None) -> AppSettings:

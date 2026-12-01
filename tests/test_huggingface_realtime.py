@@ -5,6 +5,7 @@ import asyncio
 import logging
 from types import SimpleNamespace
 from typing import Any
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call
 
 import numpy as np
@@ -14,10 +15,18 @@ import reachy_mini_conversation_app.conversation_handler as conv_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 from reachy_mini_conversation_app.config import config, get_default_voice, refresh_runtime_config_from_env
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
+from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.conversation_handler import VADStatus
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolState, ToolNotification
+
+
+@pytest.fixture(autouse=True)
+def _restore_selected_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the profile selected by apply_personality from leaking into other tests."""
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", config.REACHY_MINI_CUSTOM_PROFILE)
+    monkeypatch.delenv("REACHY_MINI_CUSTOM_PROFILE", raising=False)
 
 
 HF_DEFAULT_VOICE = get_default_voice()
@@ -138,6 +147,25 @@ async def test_receive_sends_audio_before_local_vad() -> None:
     await handler.receive((16000, np.zeros(512, dtype=np.int16)))
     assert handler._local_speech
     handler._local_speech_timeout.cancel()
+
+
+@pytest.mark.asyncio
+async def test_stuck_audio_send_drops_the_dead_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A send that cannot drain aborts the socket instead of hanging the mic loop."""
+    monkeypatch.setattr(hf_mod, "AUDIO_SEND_TIMEOUT_S", 0.01)
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+
+    async def never_drains(**_kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    connection = MagicMock()
+    connection.input_audio_buffer.append = never_drains
+    handler.connection = connection
+
+    # Bounded here too, so a regression fails instead of hanging the suite.
+    await asyncio.wait_for(handler.receive((16000, np.zeros(512, dtype=np.int16))), timeout=2.0)
+
+    connection._connection.transport.abort.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -446,16 +474,6 @@ async def test_parallel_tool_calls_trigger_single_response(monkeypatch: Any) -> 
     assert create.await_count == 1
 
 
-def test_handler_uses_hf_startup_voice_at_startup(monkeypatch: Any) -> None:
-    """Hugging Face startup should restore persisted HF voices."""
-    handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
-        startup_voice="Aiden",
-    )
-
-    assert handler.get_current_voice() == "Aiden"
-
-
 def test_handler_ignores_unsupported_hf_profile_voice(monkeypatch: Any) -> None:
     """Unsupported profile voices should not be sent to the Hugging Face backend."""
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "cedar")
@@ -513,11 +531,38 @@ def test_huggingface_session_uses_configured_transcription_language(
 ) -> None:
     """Hugging Face realtime sessions should forward the configured transcription language."""
     monkeypatch.setattr(config, "REALTIME_TRANSCRIPTION_LANGUAGE", language)
+    monkeypatch.setattr(config, "PROFILE_LANGUAGES", {})
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
 
     session = handler._get_session_config([])
 
     assert session["audio"]["input"]["transcription"]["language"] == language
+
+
+@pytest.mark.parametrize(
+    "profile, expected_language, expected_rule",
+    [
+        ("mad_scientist_assistant", "fr", "Speak only French, starting with your first greeting"),
+        ("sorry_bro", "en", "Speak only English, starting with your first greeting"),
+        ("chess_coach", "auto", None),
+    ],
+)
+def test_huggingface_session_speaks_the_language_saved_for_its_profile(
+    monkeypatch: pytest.MonkeyPatch, profile: str, expected_language: str, expected_rule: str | None
+) -> None:
+    """The backend only forces speech in and out, so the instructions carry the language to the greeting."""
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", profile)
+    monkeypatch.setattr(config, "REALTIME_TRANSCRIPTION_LANGUAGE", "en")
+    monkeypatch.setattr(config, "PROFILE_LANGUAGES", {"mad_scientist_assistant": "fr", "chess_coach": "auto"})
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+
+    session = handler._get_session_config([])
+
+    assert session["audio"]["input"]["transcription"]["language"] == expected_language
+    if expected_rule is None:
+        assert "Speak only" not in session["instructions"]
+    else:
+        assert expected_rule in session["instructions"]
 
 
 @pytest.mark.asyncio
@@ -691,6 +736,38 @@ async def test_apply_personality_uses_selected_voice_for_lb_allocated_sessions(m
     session = captured_update["session"]
     assert session["instructions"] == "new instructions"
     assert session["audio"]["output"]["voice"] == "Serena"
+
+
+@pytest.mark.asyncio
+async def test_apply_personality_rearms_the_greeting_for_the_new_personality(monkeypatch: Any) -> None:
+    """An accessory swaps personality on a live handler, and the new one introduces itself."""
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "new instructions")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Serena")
+
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    monkeypatch.setattr(handler, "_restart_session", AsyncMock(return_value=None))
+    handler._startup_greeting_sent = True
+
+    await handler.apply_personality("mars_rover")
+
+    assert handler._startup_greeting_sent is False
+
+
+@pytest.mark.asyncio
+async def test_apply_personality_leaves_the_greeting_alone_when_it_fails(monkeypatch: Any) -> None:
+    """A personality that could not be resolved must not make the current one greet again."""
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "new instructions")
+
+    def fail_tool_reload(*, force: bool = False) -> None:
+        raise RuntimeError("tool reload failed")
+
+    monkeypatch.setattr(hf_mod.core_tools, "initialize_tools", fail_tool_reload)
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    handler._startup_greeting_sent = True
+
+    await handler.apply_personality("broken")
+
+    assert handler._startup_greeting_sent is True
 
 
 @pytest.mark.asyncio
@@ -1181,6 +1258,57 @@ async def test_run_session_response_lifecycle_toggles_done_event(monkeypatch: An
 
 
 @pytest.mark.asyncio
+async def test_applying_a_personality_drops_the_manual_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A voice picked from Settings must not follow you into the next personality."""
+    handler = _plain_handler()
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Serena")
+    monkeypatch.setattr(hf_mod.core_tools, "initialize_tools", lambda **_kwargs: None)
+    handler._voice_override = "Dylan"
+
+    await handler.apply_personality("sorry_bro")
+
+    assert handler._voice_override is None
+    assert handler.get_current_voice() == "Serena"
+
+
+@pytest.mark.asyncio
+async def test_swapping_personality_and_back_restores_the_picked_voice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Taking an accessory off must bring back the voice its personality was given."""
+    monkeypatch.setattr(config, "INSTANCE_PATH", tmp_path)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
+    monkeypatch.setattr(hf_mod.core_tools, "initialize_tools", lambda **_kwargs: None)
+    write_profile_voice_override("hype_bot", "Serena", tmp_path)
+    handler = _plain_handler()
+
+    await handler.apply_personality("captain_circuit")
+    assert handler.get_current_voice() == "Eric"
+
+    await handler.apply_personality("hype_bot")
+    assert handler.get_current_voice() == "Serena"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_personality_apply_keeps_the_manual_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing changed, so the voice the user picked is still in effect."""
+    handler = _plain_handler()
+
+    def _boom(_instance_path: Any = None) -> str:
+        raise RuntimeError("profile unreadable")
+
+    monkeypatch.setattr(hf_mod, "get_session_instructions", _boom)
+    handler._voice_override = "Dylan"
+
+    status = await handler.apply_personality("sorry_bro")
+
+    assert "Failed to apply personality" in status
+    assert handler._voice_override == "Dylan"
+
+
+@pytest.mark.asyncio
 async def test_local_barge_in_only_ducks_until_server_confirms(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sustained local speech ducks playback reversibly, never cancels on its own, and only ducks while playing."""
     monkeypatch.setattr(config, "LOCAL_BARGE_IN_ENABLED", True)
@@ -1319,3 +1447,429 @@ async def test_debug_vad_reports_probability_and_barge_in_without_extra_inferenc
     handler._set_listening(server=False)
     assert len(statuses) == previous_reports
     handler._reset_listening()
+
+
+@pytest.mark.asyncio
+async def test_finish_speaking_waits_for_the_response_and_its_audio_and_ignores_interruptions() -> None:
+    """A pending sleep lets the goodbye be generated and played, whatever the microphone hears."""
+    handler = _plain_handler()
+    handler._clear_queue = AsyncMock()
+    connection = MagicMock()
+    connection.response.cancel = AsyncMock()
+    connection.input_audio_buffer.append = AsyncMock()
+    handler.connection = connection
+    handler._audio_response_id = handler._active_response_id = "response"
+    handler._response_done_event.clear()  # the response calling go_to_sleep is still streaming
+    handler.playback_pending_frames = 1
+
+    waiting = asyncio.create_task(handler.finish_speaking(timeout=2))
+    await asyncio.sleep(0.02)
+    assert not waiting.done()
+
+    await handler.receive((16000, np.zeros(512, dtype=np.int16)))
+    connection.input_audio_buffer.append.assert_not_awaited()
+    await handler.interrupt()
+    connection.response.cancel.assert_not_awaited()
+    handler._clear_queue.assert_not_awaited()
+
+    handler._response_done_event.set()
+    await asyncio.sleep(0.1)
+    assert not waiting.done()  # generated, but the last frame is still queued
+
+    handler.playback_pending_frames = 0
+    handler.playback_until = time.monotonic() + 0.15
+    await asyncio.sleep(0.07)
+    assert not waiting.done()  # submitted, but still coming out of the speaker
+    await asyncio.wait_for(waiting, timeout=1)
+    assert time.monotonic() >= handler.playback_until
+    await handler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_finish_speaking_gives_up_after_the_timeout() -> None:
+    """A response that never completes must not keep the robot awake forever."""
+    handler = _plain_handler()
+    handler._response_done_event.clear()
+    await asyncio.wait_for(handler.finish_speaking(timeout=0.05), timeout=1)
+    handler._response_done_event.set()
+    handler.playback_pending_frames = 1
+    await asyncio.wait_for(handler.finish_speaking(timeout=0.1), timeout=1)
+    await handler.shutdown()
+
+
+async def _settle_gestures(handler: HuggingFaceRealtimeHandler) -> None:
+    """Let gesture matches finish and their due timers fire; a fixed short sleep is flaky on Windows' coarse clock."""
+    if handler._gesture_task is not None:
+        await asyncio.wait([handler._gesture_task], timeout=1.0)
+    await asyncio.sleep(0.05)
+
+
+def _gesture_handler(monkeypatch: Any, events: Any) -> tuple[HuggingFaceRealtimeHandler, SimpleNamespace]:
+    """Build a session handler whose gesture library matches every sentence to one two-second move."""
+    monkeypatch.setattr(hf_mod.config, "GESTURES_ENABLED", True)
+    monkeypatch.setattr(hf_mod.config, "GESTURES_LEVEL", "when_sure")
+    handler = _session_handler(monkeypatch, events)
+    handler._clear_queue = AsyncMock()
+    move = SimpleNamespace(duration=2.0, emotion_name="success1")
+    handler._gestures = MagicMock()
+    handler._gestures.match.return_value = move
+    return handler, move
+
+
+@pytest.mark.asyncio
+async def test_reply_sentence_plays_one_gesture_at_a_time(monkeypatch: Any) -> None:
+    """A reply sentence starts its gesture at once; the next sentence does not stack another on top."""
+    handler, move = _gesture_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created"),
+            _FakeEvent("response.output_audio_transcript.delta", delta="We did it!"),
+            _FakeEvent("response.output_audio_transcript.delta", delta="That's amazing."),
+        ),
+    )
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    handler._gestures.match.assert_called_once_with("We did it!", "say")
+    handler.deps.movement_manager.play_gesture.assert_called_once_with(move)
+
+
+@pytest.mark.asyncio
+async def test_gestures_switched_off_in_the_settings_stop_at_once(monkeypatch: Any) -> None:
+    """The settings switch is read for every sentence, so a loaded model plays nothing once it is turned off."""
+    handler, _move = _gesture_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created"),
+            _FakeEvent("response.output_audio_transcript.delta", delta="We did it!"),
+        ),
+    )
+    monkeypatch.setattr(hf_mod.config, "GESTURES_ENABLED", False)
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    handler._gestures.match.assert_not_called()
+    handler.deps.movement_manager.play_gesture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reply_gesture_waits_for_queued_audio_and_is_dropped_on_interrupt(monkeypatch: Any) -> None:
+    """A sentence's gesture is held until the audio ahead of it has played, and never plays once interrupted."""
+    one_second_of_audio = base64.b64encode(np.zeros(HuggingFaceRealtimeHandler.SAMPLE_RATE, dtype=np.int16).tobytes())
+    handler, _move = _gesture_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created"),
+            _FakeEvent("response.output_audio.delta", delta=one_second_of_audio.decode()),
+            _FakeEvent("response.output_audio_transcript.delta", delta="We did it!"),
+        ),
+    )
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+    delay = handler._pending_gesture.when() - asyncio.get_running_loop().time()
+    assert delay == pytest.approx(1.0, abs=0.2)
+
+    await handler.interrupt()
+    await asyncio.sleep(0.01)
+
+    assert handler._pending_gesture.cancelled()
+    handler.deps.movement_manager.cancel_gesture.assert_called_once()
+    handler.deps.movement_manager.play_gesture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reply_that_calls_a_tool_gets_no_gesture(monkeypatch: Any) -> None:
+    """A tool call stops the reply's gesture and keeps its later sentences from starting another."""
+    handler, _move = _gesture_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created"),
+            _FakeEvent("response.output_audio_transcript.delta", delta="Sure, watch this!"),
+            _FakeEvent(
+                "response.function_call_arguments.done",
+                name="dance",
+                arguments="{}",
+                call_id="call-1",
+                response_id="response-1",
+            ),
+            _FakeEvent("response.output_audio_transcript.delta", delta="Here we go!"),
+        ),
+    )
+    monkeypatch.setattr(type(handler.tool_manager), "start_tool", AsyncMock())
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    handler._gestures.match.assert_not_called()
+    handler.deps.movement_manager.cancel_gesture.assert_called_once()
+    handler.deps.movement_manager.play_gesture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_user_transcript_plays_a_reaction(monkeypatch: Any) -> None:
+    """The finished user transcript is matched against reactions and its move is queued."""
+    handler, move = _gesture_handler(
+        monkeypatch,
+        (_FakeEvent("conversation.item.input_audio_transcription.completed", transcript="My dog died yesterday."),),
+    )
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    handler._gestures.match.assert_called_once_with("My dog died yesterday.", "react")
+    handler.deps.movement_manager.play_gesture.assert_called_once_with(move)
+
+
+@pytest.mark.asyncio
+async def test_reply_sentence_waits_for_the_users_sentence_to_be_matched(monkeypatch: Any) -> None:
+    """The reply's text arrives while the user's sentence is still being matched; it is matched next, not dropped."""
+    handler, move = _gesture_handler(
+        monkeypatch,
+        (
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="I'm playing chess."),
+            _FakeEvent("response.created"),
+            _FakeEvent("response.output_audio_transcript.delta", delta="Good luck, I hope you win!"),
+        ),
+    )
+    handler._gestures.match.side_effect = lambda _text, kind: None if kind == "react" else move
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    assert handler._gestures.match.call_args_list == [
+        call("I'm playing chess.", "react"),
+        call("Good luck, I hope you win!", "say"),
+    ]
+    handler.deps.movement_manager.play_gesture.assert_called_once_with(move)
+
+
+def _user_turn_then_reply() -> tuple[_FakeEvent, ...]:
+    return (
+        _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="I won my chess game!"),
+        _FakeEvent("response.created"),
+        _FakeEvent("response.output_audio_transcript.delta", delta="Congratulations, that's wonderful!"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level, reply_follows", [("when_sure", False), ("every_sentence", True)])
+async def test_confident_reply_gesture_follows_the_reaction_only_at_every_sentence(
+    monkeypatch: Any, level: str, reply_follows: bool
+) -> None:
+    """When both the user's turn and the reply call for a gesture, "every_sentence" plays both, one after the other."""
+    handler, reaction = _gesture_handler(monkeypatch, _user_turn_then_reply())
+    monkeypatch.setattr(hf_mod.config, "GESTURES_LEVEL", level)
+    reply_move = SimpleNamespace(duration=2.0, emotion_name="success2")
+    handler._gestures.match.side_effect = lambda _text, kind: reaction if kind == "react" else reply_move
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    handler.deps.movement_manager.play_gesture.assert_called_once_with(reaction)
+    assert handler._gestures.match.call_count == (2 if reply_follows else 1)
+    pending_in = handler._pending_gesture.when() - asyncio.get_running_loop().time()
+    if reply_follows:
+        assert pending_in == pytest.approx(reaction.duration + hf_mod._GESTURE_GAP_S, abs=0.2)
+    else:
+        assert pending_in <= 0
+    handler._gestures.calm_move.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_got_a_reaction", [False, True])
+async def test_every_sentence_fills_plain_sentences_with_a_calm_move_unless_the_user_got_one(
+    monkeypatch: Any, user_got_a_reaction: bool
+) -> None:
+    """A reply sentence the model gives no gesture gets a calm move, but not when the user's turn already got one."""
+    handler, reaction = _gesture_handler(monkeypatch, _user_turn_then_reply())
+    monkeypatch.setattr(hf_mod.config, "GESTURES_LEVEL", "every_sentence")
+    calm = SimpleNamespace(duration=2.0, emotion_name="understanding2")
+    handler._gestures.calm_move.return_value = calm
+    handler._gestures.match.side_effect = lambda _text, kind: (
+        reaction if kind == "react" and user_got_a_reaction else None
+    )
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    played = [args.args[0] for args in handler.deps.movement_manager.play_gesture.call_args_list]
+    assert played == ([reaction] if user_got_a_reaction else [calm])
+
+
+@pytest.mark.asyncio
+async def test_user_turns_never_get_a_calm_move(monkeypatch: Any) -> None:
+    """Calm moves are for the robot's own sentences; a plain user turn still gets nothing."""
+    handler, _move = _gesture_handler(
+        monkeypatch,
+        (_FakeEvent("conversation.item.input_audio_transcription.completed", transcript="What time is it?"),),
+    )
+    monkeypatch.setattr(hf_mod.config, "GESTURES_LEVEL", "every_sentence")
+    handler._gestures.match.return_value = None
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    handler._gestures.calm_move.assert_not_called()
+    handler.deps.movement_manager.play_gesture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gestures_resume_after_a_tool_call_cancels_one(monkeypatch: Any) -> None:
+    """A tool call drops the gesture being matched, and the next user sentence still gets its reaction."""
+    handler, move = _gesture_handler(
+        monkeypatch,
+        (
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="Show me a dance."),
+            _FakeEvent(
+                "response.function_call_arguments.done",
+                name="dance",
+                arguments="{}",
+                call_id="call-1",
+                response_id="response-1",
+            ),
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="My dog died yesterday."),
+        ),
+    )
+    monkeypatch.setattr(type(handler.tool_manager), "start_tool", AsyncMock())
+
+    await handler._run_realtime_session()
+    await _settle_gestures(handler)
+
+    handler._gestures.match.assert_called_with("My dog died yesterday.", "react")
+    handler.deps.movement_manager.play_gesture.assert_called_once_with(move)
+
+
+@pytest.mark.asyncio
+async def test_gesture_model_loads_after_the_first_reply_has_played(monkeypatch: Any) -> None:
+    """Loading waits until the greeting's audio has played, so its pause in Python threads cannot cut that audio."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created"),
+            _FakeEvent("response.done", response=SimpleNamespace(id="response-1", metadata=None)),
+        ),
+    )
+    handler._clear_queue = AsyncMock()
+    monkeypatch.setattr(hf_mod.config, "GESTURES_ENABLED", True)
+    monkeypatch.setattr(hf_mod, "_GESTURE_LOAD_POLL_S", 0.01)
+    monkeypatch.setattr(hf_mod, "_GESTURE_LOAD_MARGIN_S", 0.0)
+    loaded = MagicMock()
+    monkeypatch.setattr(hf_mod, "GestureLibrary", loaded)
+    handler.playback_pending_frames = 1  # the greeting is still queued for the speaker
+
+    await handler._run_realtime_session()
+    await asyncio.sleep(0.05)
+    loaded.assert_not_called()
+
+    handler.playback_pending_frames = 0
+    await asyncio.wait_for(handler._gestures_loading, 1.0)
+
+    loaded.assert_called_once_with()
+    assert handler._gestures is loaded.return_value
+
+
+@pytest.mark.asyncio
+async def test_unavailable_gesture_model_leaves_the_conversation_without_gestures(
+    monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model that cannot be downloaded or loaded is reported once; the conversation carries on with no gestures."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created"),
+            _FakeEvent("response.done", response=SimpleNamespace(id="response-1", metadata=None)),
+            _FakeEvent("response.created"),
+            _FakeEvent("response.output_audio_transcript.delta", delta="We did it!"),
+        ),
+    )
+    handler._clear_queue = AsyncMock()
+    monkeypatch.setattr(hf_mod.config, "GESTURES_ENABLED", True)
+    monkeypatch.setattr(hf_mod, "_GESTURE_LOAD_MARGIN_S", 0.0)
+    monkeypatch.setattr(hf_mod, "GestureLibrary", MagicMock(side_effect=OSError("offline and not cached")))
+    caplog.set_level(logging.WARNING, logger=hf_mod.__name__)
+
+    await handler._run_realtime_session()
+    await asyncio.wait_for(handler._gestures_loading, 1.0)
+    await _settle_gestures(handler)
+
+    assert "Gestures unavailable: offline and not cached" in caplog.text
+    assert handler._gestures is None
+    handler.deps.movement_manager.play_gesture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_session_is_reopened_by_start_up_alone(monkeypatch: Any) -> None:
+    """A personality switch closes the session; start_up reopens it, so only one ever runs."""
+    handler = _plain_handler()
+    monkeypatch.setattr(handler, "_build_realtime_client", AsyncMock(return_value=MagicMock()))
+    runs: list[int] = []
+
+    async def run_session() -> None:
+        runs.append(len(runs))
+        if len(runs) == 1:
+            handler._session_restart_requested = True
+
+    monkeypatch.setattr(handler, "_run_realtime_session", run_session)
+
+    await handler.start_up()
+
+    assert runs == [0, 1]
+    assert handler._session_restart_requested is False
+
+
+@pytest.mark.asyncio
+async def test_restart_session_opens_no_session_of_its_own(monkeypatch: Any) -> None:
+    """Opening one here as well is what ran two sessions side by side."""
+    handler = _plain_handler()
+    connection = MagicMock()
+    connection.close = AsyncMock()
+    connection.response.cancel = AsyncMock()
+    handler.connection = connection
+    handler._clear_queue = AsyncMock()
+    run = AsyncMock()
+    monkeypatch.setattr(handler, "_run_realtime_session", run)
+    handler._connected_event = MagicMock(wait=AsyncMock())
+
+    await handler._restart_session()
+
+    connection.close.assert_awaited_once()
+    run.assert_not_called()
+    assert handler._session_restart_requested is True
+
+
+@pytest.mark.asyncio
+async def test_a_second_tag_write_restarts_the_transition_watchdog(monkeypatch: Any) -> None:
+    """The first write's watchdog would otherwise cut the second pause short."""
+    handler = _plain_handler()
+    handler.connection = MagicMock()
+    monkeypatch.setattr(handler, "_cancel_responses", AsyncMock())
+    monkeypatch.setattr(handler, "_inject_system_event", AsyncMock())
+
+    await handler.inject_nfc_write_result(True)
+    first = handler._nfc_watchdog_task
+    await handler.inject_nfc_write_result(True)
+    await asyncio.sleep(0)
+
+    assert first is not None and first.cancelled()
+    assert handler._nfc_watchdog_task is not first
+    handler._nfc_watchdog_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(monkeypatch: Any) -> None:
+    """A reader plugged in after the session opened must reach the model as a new tool."""
+    spec = {"type": "function", "name": "create_accessory_personality", "description": "d", "parameters": {}}
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [spec])
+    handler = _plain_handler()
+    assert await handler.refresh_tools() is False
+
+    handler.connection = MagicMock()
+    handler.connection.session.update = AsyncMock()
+    assert await handler.refresh_tools() is True
+
+    session = handler.connection.session.update.await_args.kwargs["session"]
+    assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
+    assert "instructions" not in session

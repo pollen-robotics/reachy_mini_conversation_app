@@ -7,17 +7,20 @@ from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from reachy_mini.io.jsonrpc import JsonRpcError
 import reachy_mini_conversation_app.console as console_mod
 from reachy_mini_conversation_app.config import HF_AVAILABLE_VOICES, config
 from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
+from reachy_mini_conversation_app.rfid_routes import RfidController
+from reachy_mini_conversation_app.profile_voices import read_profile_voice_override
 from reachy_mini_conversation_app.settings_store import read_settings
 from reachy_mini_conversation_app.startup_settings import (
     StartupSettings,
@@ -29,6 +32,27 @@ from reachy_mini_conversation_app.personality_routes import (
     build_personality_ops,
 )
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+
+
+@pytest.fixture(autouse=True)
+def _serializable_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Status payloads carry the handler's voice: a bare MagicMock handler's would not serialize."""
+    original = LocalStream.get_current_voice
+
+    def voice(self: LocalStream) -> str:
+        value = original(self)
+        return value if isinstance(value, str) else "Dylan"
+
+    monkeypatch.setattr(LocalStream, "get_current_voice", voice)
+
+
+@pytest.fixture(autouse=True)
+def _no_nfc_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the NFC reader thread off: its rfid.tag broadcasts would race the /rpc replies these tests read.
+
+    The reader itself is tested in test_rfid_routes.py.
+    """
+    monkeypatch.setattr(RfidController, "start", lambda self: None)
 
 
 def _rpc_call(app: FastAPI, method: str, params: Any = None) -> dict[str, Any]:
@@ -156,7 +180,7 @@ async def test_activity_from_rebuilt_handler_reaches_rpc_clients() -> None:
     rebuilt = FakeHandler()
     app = FastAPI()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(FakeHandler(), robot, settings_app=app, handler_factory=lambda voice: rebuilt)
+    stream = LocalStream(FakeHandler(), robot, settings_app=app, handler_factory=lambda: rebuilt)
     stream._init_settings_ui_if_needed()
     stream._build_handler_for_current_backend()  # rebuild re-wires the observer
 
@@ -187,7 +211,7 @@ def test_backend_config_requests_in_process_restart_with_handler_factory(
         robot,
         settings_app=app,
         instance_path=str(tmp_path),
-        handler_factory=lambda _voice: handler,
+        handler_factory=lambda: handler,
     )
     stream._init_settings_ui_if_needed()
 
@@ -232,6 +256,30 @@ def test_backend_config_persists_local_hf_selection_and_status(
     stored = read_settings(tmp_path)
     assert stored.hf_connection_mode == "local"
     assert stored.hf_ws_url == "ws://localhost:8765/v1/realtime"
+
+
+def test_language_saved_for_one_profile_then_for_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A profile language overrides the shared one until a language is saved for all personalities."""
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "sorry_bro")
+    monkeypatch.setattr(config, "REALTIME_TRANSCRIPTION_LANGUAGE", "en")
+    monkeypatch.setattr(config, "PROFILE_LANGUAGES", {"chess_coach": "de"})
+    app = FastAPI()
+    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
+    stream = LocalStream(MagicMock(), robot, settings_app=app, instance_path=str(tmp_path))
+    stream._init_settings_ui_if_needed()
+
+    result = _rpc_call(app, "language.set", {"language": "fr", "scope": "profile"})["result"]
+
+    assert (result["language"], result["default_language"], result["profile_language"]) == ("fr", "en", "fr")
+    assert read_settings(tmp_path).profile_languages == {"chess_coach": "de", "sorry_bro": "fr"}
+    assert _rpc_call(app, "conversation.status")["result"]["language"] == "fr"
+
+    result = _rpc_call(app, "language.set", {"language": "es", "scope": "all"})["result"]
+
+    assert (result["language"], result["default_language"], result["profile_language"]) == ("es", "es", None)
+    stored = read_settings(tmp_path)
+    assert (stored.language, stored.profile_languages) == ("es", {})
+    assert config.PROFILE_LANGUAGES == {}
 
 
 def test_backend_config_persists_deployed_mode_without_clearing_local_hf_ws_url(
@@ -559,13 +607,13 @@ async def test_startup_loop_rebuilds_handler_on_restart_request(monkeypatch: pyt
 
     handlers: list[FakeHandler] = []
 
-    def handler_factory(_voice: str | None) -> FakeHandler:
+    def handler_factory() -> FakeHandler:
         handler = FakeHandler()
         handlers.append(handler)
         return handler
 
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    initial_handler = handler_factory(None)
+    initial_handler = handler_factory()
     stream = LocalStream(initial_handler, robot, handler_factory=handler_factory)
     stream._backend_retry_delay = 0.01
 
@@ -629,11 +677,37 @@ async def test_personality_ops_apply_voice() -> None:
 
 
 @pytest.mark.asyncio
-async def test_personality_ops_persist_startup_with_voice_override() -> None:
-    """Applying with persist=True saves the active manual voice override."""
+async def test_personality_ops_save_voice() -> None:
+    """save_voice delegates to the save callback, not the session-only change."""
+    handler = MagicMock()
+    handler.change_voice = AsyncMock()
+    save_voice = AsyncMock(return_value="Voice changed to cedar.")
+    ops = build_personality_ops(handler, lambda: asyncio.get_running_loop(), save_voice=save_voice)
+
+    result = await ops.save_voice("cedar")
+
+    assert result == {"ok": True, "status": "Voice changed to cedar."}
+    save_voice.assert_awaited_once_with("cedar")
+    handler.change_voice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_personality_ops_save_voice_reports_persist_failure() -> None:
+    """A voice that could not be saved is surfaced as a route error."""
+    save_voice = AsyncMock(side_effect=RuntimeError("disk full"))
+    ops = build_personality_ops(MagicMock(), lambda: asyncio.get_running_loop(), save_voice=save_voice)
+
+    with pytest.raises(RouteError) as excinfo:
+        await ops.save_voice("cedar")
+
+    assert excinfo.value.reason == "voice_save_failed"
+
+
+@pytest.mark.asyncio
+async def test_personality_ops_persist_startup_personality() -> None:
+    """Applying with persist=True saves the personality to start as."""
     handler = MagicMock()
     handler.apply_personality = AsyncMock(return_value="Applied personality and restarted realtime session.")
-    handler.get_current_voice = MagicMock(return_value="shimmer")
     persist_personality = MagicMock()
     ops = build_personality_ops(handler, lambda: asyncio.get_running_loop(), persist_personality=persist_personality)
 
@@ -641,7 +715,7 @@ async def test_personality_ops_persist_startup_with_voice_override() -> None:
 
     assert result["ok"] is True
     handler.apply_personality.assert_awaited_once_with("sorry_bro")
-    persist_personality.assert_called_once_with("sorry_bro", "shimmer")
+    persist_personality.assert_called_once_with("sorry_bro")
 
 
 @pytest.mark.asyncio
@@ -740,30 +814,74 @@ async def test_apply_personality_restores_profile_when_tool_initialization_fails
 
 
 @pytest.mark.asyncio
-async def test_local_stream_change_voice_delegates_without_backend_restart() -> None:
-    """LocalStream voice changes should update the active handler without rebuilding it."""
+async def test_local_stream_change_voice_lasts_only_for_the_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Applying a voice changes the live session without touching the personality."""
+    monkeypatch.setattr(config, "INSTANCE_PATH", tmp_path)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
     handler = MagicMock()
     handler.change_voice = AsyncMock(return_value="Voice changed to Serena.")
     handler.get_current_voice = MagicMock(return_value="Serena")
-    stream = LocalStream(handler, MagicMock())
+    stream = LocalStream(handler, MagicMock(), instance_path=str(tmp_path))
 
     status = await stream.change_voice("Serena")
 
     assert status == "Voice changed to Serena."
     handler.change_voice.assert_awaited_once_with("Serena")
-    assert stream._voice_override == "Serena"
+    assert read_profile_voice_override("hype_bot", tmp_path) is None
     assert not stream._restart_requested.is_set()
 
 
-def test_local_stream_persist_personality_stores_voice_override(tmp_path) -> None:
-    """Persisting startup settings should write both profile and voice override."""
+@pytest.mark.asyncio
+async def test_local_stream_save_voice_gives_it_to_the_active_personality(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A saved voice belongs to the personality that is speaking."""
+    monkeypatch.setattr(config, "INSTANCE_PATH", tmp_path)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
+    handler = MagicMock()
+    handler.change_voice = AsyncMock(return_value="Voice changed to Serena.")
+    handler.get_current_voice = MagicMock(return_value="Serena")
+    stream = LocalStream(handler, MagicMock(), instance_path=str(tmp_path))
+
+    status = await stream.save_voice("Serena")
+
+    assert status == "Voice changed to Serena."
+    handler.change_voice.assert_awaited_once_with("Serena")
+    assert read_profile_voice_override("hype_bot", tmp_path) == "Serena"
+    assert not stream._restart_requested.is_set()
+
+
+@pytest.mark.asyncio
+async def test_local_stream_save_voice_gives_it_to_the_default_personality(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no personality selected, the saved voice becomes the built-in default's voice."""
+    monkeypatch.setattr(config, "INSTANCE_PATH", tmp_path)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", None)
+    handler = MagicMock()
+    handler.change_voice = AsyncMock(return_value="Voice changed to Serena.")
+    handler.get_current_voice = MagicMock(return_value="Serena")
+    stream = LocalStream(handler, MagicMock(), instance_path=str(tmp_path))
+
+    await stream.save_voice("Serena")
+
+    assert read_profile_voice_override(None, tmp_path) == "Serena"
+
+
+def test_local_stream_persist_personality_stores_the_startup_profile(tmp_path) -> None:
+    """Persisting startup settings should write the personality to start as."""
     stream = LocalStream(MagicMock(), MagicMock(), instance_path=str(tmp_path))
 
-    stream._persist_personality("sorry_bro", "shimmer")
+    stream._persist_personality("sorry_bro")
 
     settings_path = tmp_path / "startup_settings.json"
     assert settings_path.exists()
-    assert settings_path.read_text(encoding="utf-8") == '{\n  "profile": "sorry_bro",\n  "voice": "shimmer"\n}\n'
+    assert settings_path.read_text(encoding="utf-8") == '{\n  "profile": "sorry_bro"\n}\n'
     assert stream._read_persisted_personality() == "sorry_bro"
 
 
@@ -778,7 +896,7 @@ def test_local_stream_persist_personality_clears_legacy_startup_env_overrides(tm
     )
     stream = LocalStream(MagicMock(), MagicMock(), instance_path=str(tmp_path))
 
-    stream._persist_personality(None, "Aiden")
+    stream._persist_personality(None)
 
     env_text = env_path.read_text(encoding="utf-8")
     assert "HF_TOKEN=test-token" in env_text
@@ -794,7 +912,7 @@ def test_local_stream_persist_personality_clears_legacy_startup_env_overrides(tm
 
     settings = load_startup_settings_into_runtime(tmp_path)
 
-    assert settings == StartupSettings(voice="Aiden")
+    assert settings == StartupSettings()
     assert applied_profiles == [None]
 
 
@@ -839,10 +957,10 @@ def test_seconds_since_activity_reads_handler() -> None:
     assert stream.seconds_since_activity() >= 5.0
 
 
-def test_get_current_voice_prefers_override() -> None:
-    """A manual voice override wins over the profile voice."""
+def test_get_current_voice_reads_the_live_handler() -> None:
+    """The voice always comes from the handler that is speaking, rebuilt or not."""
     stream = _bare_stream()
-    stream._voice_override = "Serena"
+    stream.handler.get_current_voice = MagicMock(return_value="Serena")
 
     assert stream.get_current_voice() == "Serena"
 
@@ -944,15 +1062,21 @@ async def test_play_loop_pushes_mono_audio_as_float32() -> None:
     handler.playback_ready = asyncio.Event()
     handler.playback_ready.set()
     stream = LocalStream(handler, robot)
+    handler.paced_playback = False
+    handler.playback_pending_frames = 1
     handler.playback_frame_epochs = {}
-    handler.emit = AsyncMock(side_effect=_stop_after(stream, (24000, np.zeros(4, dtype=np.int16))))
+    handler.emit = AsyncMock(side_effect=_stop_after(stream, (24000, np.zeros(2400, dtype=np.int16))))
 
+    started = time.monotonic()
     await stream.play_loop()
 
     robot.media.push_audio_sample.assert_called_once()
     pushed = robot.media.push_audio_sample.call_args.args[0]
     assert pushed.ndim == 1
     assert pushed.dtype == np.float32
+    # Without pacing the SDK still needs the frame's duration to play it: a pending sleep waits on this.
+    assert handler.playback_pending_frames == 0
+    assert handler.playback_until >= started + 0.1
 
 
 @pytest.mark.asyncio
@@ -965,6 +1089,8 @@ async def test_play_loop_downmixes_stereo_before_pushing() -> None:
     stream = LocalStream(handler, robot)
     stereo = np.zeros((4, 2), dtype=np.int16)
     handler.playback_frame_epochs = {}
+    handler.paced_playback = False
+    handler.playback_pending_frames = 1
     handler.emit = AsyncMock(side_effect=_stop_after(stream, (24000, stereo)))
 
     await stream.play_loop()
@@ -980,6 +1106,7 @@ async def test_play_loop_skips_empty_audio() -> None:
     handler = MagicMock()
     stream = LocalStream(handler, robot)
     handler.playback_frame_epochs = {}
+    handler.playback_pending_frames = 1
     handler.emit = AsyncMock(side_effect=_stop_after(stream, (24000, np.array([], dtype=np.int16))))
 
     await stream.play_loop()
@@ -1048,7 +1175,21 @@ def test_rpc_status_and_mic_over_websocket() -> None:
     assert stream._mic_muted is True
 
 
-def test_rpc_interrupt_broadcasts_turn_listening() -> None:
+@pytest.fixture
+def stream_loop() -> Iterator[asyncio.AbstractEventLoop]:
+    """Run an event loop in its own thread, like the stream loop in launch()."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, name="stream-loop", daemon=True)
+    thread.start()
+    try:
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+
+def test_rpc_interrupt_broadcasts_turn_listening(stream_loop: asyncio.AbstractEventLoop) -> None:
     """conversation.interrupt cancels the response and pushes a turn:listening event."""
     handler = MagicMock()
     handler.output_queue = asyncio.Queue()
@@ -1056,6 +1197,7 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
     handler.interrupt = AsyncMock()
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
     stream._init_settings_ui_if_needed()
     with TestClient(app).websocket_connect("/rpc") as ws:
         ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "conversation.interrupt"})
@@ -1065,6 +1207,76 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
     assert results and results[0]["result"] == {"ok": True}
     assert notes and notes[0]["params"] == {"state": "listening", "reason": "interrupted"}
     handler.interrupt.assert_awaited_once()
+
+
+def test_rpc_say_and_interrupt_run_on_the_stream_loop(stream_loop: asyncio.AbstractEventLoop) -> None:
+    """The realtime socket belongs to the stream loop: /rpc must not touch it from its own thread."""
+    calls: list[tuple[str, asyncio.AbstractEventLoop]] = []
+
+    async def interrupt() -> None:
+        calls.append(("interrupt", asyncio.get_running_loop()))
+
+    async def say(text: str) -> None:
+        calls.append((f"say:{text}", asyncio.get_running_loop()))
+
+    handler = MagicMock()
+    handler._is_connected.return_value = True
+    handler.interrupt = interrupt
+    handler.say = say
+    app = FastAPI()
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app)
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
+    stream._init_settings_ui_if_needed()
+    with TestClient(app).websocket_connect("/rpc") as ws:
+        ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "conversation.say", "params": {"text": "hi"}})
+        assert ws.receive_json()["result"] == {"ok": True}
+        ws.send_json({"jsonrpc": "2.0", "id": "2", "method": "conversation.interrupt"})
+        msgs = [ws.receive_json(), ws.receive_json()]
+    assert any(m.get("result") == {"ok": True} for m in msgs)
+    assert [name for name, _ in calls] == ["interrupt", "say:hi", "interrupt"]
+    assert all(loop is stream_loop for _, loop in calls)
+
+
+def test_rpc_say_without_stream_loop_is_not_running() -> None:
+    """Without a running stream loop there is no session to speak on."""
+    handler = MagicMock()
+    handler._is_connected.return_value = True
+    handler.interrupt = AsyncMock()
+    handler.say = AsyncMock()
+    app = FastAPI()
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app)
+    stream._init_settings_ui_if_needed()
+    with TestClient(app).websocket_connect("/rpc") as ws:
+        ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "conversation.say", "params": {"text": "hi"}})
+        resp = ws.receive_json()
+    assert resp["error"]["data"]["reason"] == "not_running"
+    handler.interrupt.assert_not_awaited()
+    handler.say.assert_not_awaited()
+
+
+def test_refresh_instructions_runs_on_the_stream_loop(stream_loop: asyncio.AbstractEventLoop) -> None:
+    """memory.* refreshes send session.update, so they must run on the stream loop too."""
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    async def refresh_instructions() -> bool:
+        loops.append(asyncio.get_running_loop())
+        return True
+
+    handler = MagicMock()
+    handler.refresh_instructions = refresh_instructions
+    stream = LocalStream(handler, _rpc_robot())
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
+    assert asyncio.run(stream._refresh_instructions()) is True
+    assert loops == [stream_loop]
+
+
+def test_run_on_stream_loop_timeout_is_a_json_rpc_error(stream_loop: asyncio.AbstractEventLoop) -> None:
+    """A stuck stream loop gives clients a 'timeout' reason, not an empty error."""
+    stream = LocalStream(MagicMock(), _rpc_robot())
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
+    with pytest.raises(JsonRpcError) as exc_info:
+        asyncio.run(stream._run_on_stream_loop(asyncio.sleep(1), timeout=0.05))
+    assert exc_info.value.reason == "timeout"
 
 
 def test_rpc_say_requires_active_session() -> None:
@@ -1163,6 +1375,27 @@ def test_rpc_settings_methods() -> None:
     assert isinstance(r2["result"], list)
     assert "spaces" in r3["result"]
     assert "enabled_tools" in r4["result"]
+
+
+@pytest.mark.asyncio
+async def test_a_personality_applied_by_the_reader_reaches_rpc_clients() -> None:
+    """An accessory swaps the personality with no client asking, so clients must be told."""
+
+    class FakeHandler:
+        def set_vad_observer(self, _observer: Any) -> None:
+            pass
+
+    app = FastAPI()
+    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
+    stream = LocalStream(FakeHandler(), robot, settings_app=app)
+    stream._init_settings_ui_if_needed()
+
+    with TestClient(app).websocket_connect("/rpc") as ws:
+        stream.notify_personality("user_personalities/bard")
+        msg = ws.receive_json()
+
+    assert msg["method"] == "conversation.personality"
+    assert msg["params"] == {"profile": "user_personalities/bard"}
 
 
 @pytest.mark.asyncio
@@ -1423,7 +1656,7 @@ def test_unchanged_speech_setting_keeps_the_conversation(tmp_path: Path, monkeyp
     monkeypatch.setattr(config, "LOCAL_VAD_ENABLED", True)
     app = FastAPI()
     stream = LocalStream(
-        MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path, handler_factory=lambda _voice: MagicMock()
+        MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path, handler_factory=lambda: MagicMock()
     )
     stream._init_settings_ui_if_needed()
     assert _rpc_call(app, "speech.config", {"local_vad_enabled": True})["result"]["local_vad_enabled"] is True
@@ -1440,7 +1673,7 @@ def test_saved_speech_switches_reconnect_and_control_new_handler(
     monkeypatch.setattr(config, "LOCAL_BARGE_IN_ENABLED", not barge_in)
     app = FastAPI()
     stream = LocalStream(
-        MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path, handler_factory=lambda _voice: MagicMock()
+        MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path, handler_factory=lambda: MagicMock()
     )
     stream._init_settings_ui_if_needed()
     result = _rpc_call(app, "speech.config", {"local_vad_enabled": local_vad, "local_barge_in_enabled": barge_in})[
@@ -1457,6 +1690,80 @@ def test_saved_speech_switches_reconnect_and_control_new_handler(
     assert config.LOCAL_BARGE_IN_ENABLED is barge_in
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
     assert handler.paced_playback is (local_vad and barge_in)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_gesture_switch_applies_live_and_survives_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """Switching gestures saves the choice and applies it without reconnecting the conversation."""
+    monkeypatch.setattr(config, "GESTURES_ENABLED", not enabled)
+    app = FastAPI()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path)
+    stream._init_settings_ui_if_needed()
+
+    assert _rpc_call(app, "gestures.set_enabled", {"enabled": enabled})["result"] == {"enabled": enabled}
+
+    assert config.GESTURES_ENABLED is enabled
+    assert not stream._restart_requested.is_set()
+    assert _rpc_call(app, "conversation.status")["result"]["gestures_enabled"] is enabled
+    config.GESTURES_ENABLED = not enabled
+    console_mod.load_settings_into_runtime(tmp_path)
+    assert config.GESTURES_ENABLED is enabled
+
+
+@pytest.mark.parametrize("level", ["when_necessary", "every_sentence"])
+def test_gestures_level_applies_live_and_survives_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str
+) -> None:
+    """The expressiveness control saves the level and applies it without reconnecting."""
+    monkeypatch.setattr(config, "GESTURES_LEVEL", "when_sure")
+    app = FastAPI()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path)
+    stream._init_settings_ui_if_needed()
+
+    assert _rpc_call(app, "gestures.set_level", {"level": level})["result"] == {"level": level}
+
+    assert config.GESTURES_LEVEL == level
+    assert not stream._restart_requested.is_set()
+    assert _rpc_call(app, "conversation.status")["result"]["gestures_level"] == level
+    config.GESTURES_LEVEL = "when_sure"
+    console_mod.load_settings_into_runtime(tmp_path)
+    assert config.GESTURES_LEVEL == level
+
+
+@pytest.mark.parametrize("invalid", ["always", 0.4, None])
+def test_invalid_gestures_level_saves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: object
+) -> None:
+    """Anything but one of the four levels is refused."""
+    monkeypatch.setattr(config, "GESTURES_LEVEL", "when_sure")
+    app = FastAPI()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path)
+    stream._init_settings_ui_if_needed()
+
+    error = _rpc_call(app, "gestures.set_level", {"level": invalid})["error"]
+
+    assert error["data"]["reason"] == "invalid_params"
+    assert config.GESTURES_LEVEL == "when_sure"
+    assert read_settings(tmp_path).gestures_level is None
+
+
+@pytest.mark.parametrize("invalid", ["true", 1, None])
+def test_invalid_gesture_switch_saves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: object
+) -> None:
+    """A malformed value is refused instead of being read as on or off."""
+    monkeypatch.setattr(config, "GESTURES_ENABLED", False)
+    app = FastAPI()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=tmp_path)
+    stream._init_settings_ui_if_needed()
+
+    error = _rpc_call(app, "gestures.set_enabled", {"enabled": invalid})["error"]
+
+    assert error["data"]["reason"] == "invalid_params"
+    assert config.GESTURES_ENABLED is False
+    assert read_settings(tmp_path).gestures_enabled is None
 
 
 @pytest.mark.parametrize("invalid", ["false", 0, None, []])
@@ -1477,3 +1784,52 @@ def test_invalid_speech_switch_saves_nothing(
     assert read_settings(tmp_path).local_vad_enabled is None
     assert read_settings(tmp_path).local_barge_in_enabled is None
     assert not stream._restart_requested.is_set()
+
+
+@pytest.mark.parametrize(
+    "error_code, error, shown",
+    [
+        ("NO_BOARD", "no NFC reader board found", None),  # no add-on: the usual state
+        ("LINK_ERROR", "permission denied", "permission denied"),
+    ],
+)
+def test_nfc_status_hides_only_the_missing_board(error_code: str, error: str, shown: str | None) -> None:
+    """The panel tells a missing add-on from a fault by the daemon's code, not its wording."""
+    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
+    stream = LocalStream(MagicMock(), robot)
+    status = {
+        "enabled": True,
+        "connected": False,
+        "driver_available": True,
+        "error": error,
+        "error_code": error_code,
+    }
+    stream._rfid_controller = SimpleNamespace(last_status=lambda: status)  # type: ignore[assignment]
+    assert stream._nfc_status()["nfc_error"] == shown
+
+
+def test_finish_speaking_blocks_the_caller_until_the_handler_is_done() -> None:
+    """The sleep thread waits on the stream loop, where playback state lives."""
+    handler = MagicMock()
+    finished = threading.Event()
+
+    async def finish_speaking(timeout: float) -> None:
+        await asyncio.sleep(0.05)
+        finished.set()
+
+    handler.finish_speaking = finish_speaking
+    stream = LocalStream(handler, _audio_robot())
+    stream.finish_speaking()  # no loop yet: nothing can be playing
+    assert not finished.is_set()
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        stream._asyncio_loop = loop  # type: ignore[assignment]
+        stream.finish_speaking()
+        assert finished.is_set()
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2)
+        loop.close()

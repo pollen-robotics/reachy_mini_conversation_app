@@ -62,6 +62,31 @@ HF_AVAILABLE_VOICES: list[str] = [
     "Vivian",
 ]
 
+
+@dataclass(frozen=True)
+class SpeechLanguage:
+    """A conversation language offered by the UI."""
+
+    code: str
+    name: str
+    native_name: str
+    flag: str
+
+
+# Languages Qwen3-TTS speaks on the deployed Hugging Face backend; Qwen3-ASR hears these and more.
+HF_SPEECH_LANGUAGES: tuple[SpeechLanguage, ...] = (
+    SpeechLanguage("en", "English", "English", "🇬🇧"),
+    SpeechLanguage("fr", "French", "Français", "🇫🇷"),
+    SpeechLanguage("es", "Spanish", "Español", "🇪🇸"),
+    SpeechLanguage("de", "German", "Deutsch", "🇩🇪"),
+    SpeechLanguage("it", "Italian", "Italiano", "🇮🇹"),
+    SpeechLanguage("pt", "Portuguese", "Português", "🇵🇹"),
+    SpeechLanguage("ru", "Russian", "Русский", "🇷🇺"),
+    SpeechLanguage("zh", "Chinese", "中文", "🇨🇳"),
+    SpeechLanguage("ja", "Japanese", "日本語", "🇯🇵"),
+    SpeechLanguage("ko", "Korean", "한국어", "🇰🇷"),
+)
+
 HF_BACKEND = "huggingface"
 HF_REALTIME_CONNECTION_MODE_ENV = "HF_REALTIME_CONNECTION_MODE"
 HF_REALTIME_WS_URL_ENV = "HF_REALTIME_WS_URL"
@@ -124,6 +149,32 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
     logger.warning("Invalid boolean value for %s=%r, using default=%s", name, raw, default)
     return default
+
+
+# How readily the robot gestures, calmest first. Each level sets how sure the gesture model must be (see
+# gestures.py); "every_sentence" also fills sentences the model leaves without a gesture with a calm move.
+GESTURES_LEVELS = ("when_necessary", "when_sure", "when_unsure", "every_sentence")
+DEFAULT_GESTURES_LEVEL = "when_sure"
+
+
+def normalize_gestures_level(value: object) -> str | None:
+    """Return a known gestures level, accepting dashes, spaces and any case, or None."""
+    if not isinstance(value, str):
+        return None
+    level = value.strip().lower().replace("-", "_").replace(" ", "_")
+    return level if level in GESTURES_LEVELS else None
+
+
+def _env_gestures_level() -> str:
+    """Read GESTURES_LEVEL, falling back to the default when absent or unknown."""
+    raw = os.getenv("GESTURES_LEVEL")
+    if raw is None or not raw.strip():
+        return DEFAULT_GESTURES_LEVEL
+    level = normalize_gestures_level(raw)
+    if level is None:
+        logger.warning("Unknown GESTURES_LEVEL=%r, using %s", raw, DEFAULT_GESTURES_LEVEL)
+        return DEFAULT_GESTURES_LEVEL
+    return level
 
 
 APP_TIMEOUT_MINUTES_ENV = "REACHY_MINI_APP_TIMEOUT_MINUTES"
@@ -322,10 +373,14 @@ class Config:
     HF_REALTIME_SESSION_URL = HF_DEFAULTS.session_url
     HF_REALTIME_WS_URL = os.getenv(HF_REALTIME_WS_URL_ENV)
     REALTIME_TRANSCRIPTION_LANGUAGE = normalize_transcription_language(os.getenv(REALTIME_TRANSCRIPTION_LANGUAGE_ENV))
+    # Languages saved for one personality, keyed by canonical profile name; they win over the one above.
+    PROFILE_LANGUAGES: dict[str, str] = {}
     MEMORY_ENABLED = _env_flag(MEMORY_ENABLED_ENV, default=True)
     CAMERA_ENABLED = _env_flag(CAMERA_ENABLED_ENV, default=True)
     LOCAL_VAD_ENABLED = _env_flag("LOCAL_VAD_ENABLED", default=True)
     LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
+    GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
+    GESTURES_LEVEL = _env_gestures_level()
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
 
     logger.debug(
@@ -444,6 +499,8 @@ def refresh_runtime_config_from_env() -> None:
     config.CAMERA_ENABLED = _env_flag(CAMERA_ENABLED_ENV, default=True)
     config.LOCAL_VAD_ENABLED = _env_flag("LOCAL_VAD_ENABLED", default=True)
     config.LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
+    config.GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
+    config.GESTURES_LEVEL = _env_gestures_level()
 
 
 # Files the app writes into its instance directory, migrated once when the

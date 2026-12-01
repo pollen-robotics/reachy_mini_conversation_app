@@ -27,6 +27,7 @@ from reachy_mini_conversation_app.profile_store import (
     normalize_tool_names,
     canonical_profile_name,
 )
+from reachy_mini_conversation_app.profile_voices import read_profile_voice_override
 from reachy_mini_conversation_app.profile_toolsets import (
     read_profile_tool_override,
 )
@@ -62,22 +63,26 @@ class PersonalityOps:
         handler: ConversationHandler,
         get_loop: Callable[[], asyncio.AbstractEventLoop | None],
         *,
-        persist_personality: Callable[[str | None, str | None], None] | None = None,
+        persist_personality: Callable[[str | None], None] | None = None,
+        persist_default_personality: Callable[[str | None], None] | None = None,
         get_persisted_personality: Callable[[], str | None] | None = None,
         apply_personality: Callable[[str | None], Awaitable[str]] | None = None,
         get_voices: Callable[[], Awaitable[list[str]]] | None = None,
         get_current_voice: Callable[[], str] | None = None,
         change_voice: Callable[[str], Awaitable[str]] | None = None,
+        save_voice: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
         """Initialize operations with runtime callbacks."""
         self._handler = handler
         self._get_loop = get_loop
         self._persist_personality = persist_personality
+        self._persist_default_personality = persist_default_personality
         self._get_persisted_personality = get_persisted_personality
         self._apply_personality = apply_personality
         self._get_voices = get_voices
         self._get_current_voice = get_current_voice
         self._change_voice = change_voice
+        self._save_voice = save_voice
         self._startup_choice = self._configured_startup_choice()
 
     def _configured_startup_choice(self) -> str:
@@ -106,14 +111,6 @@ class PersonalityOps:
 
     def _current_choice(self) -> str:
         return canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE)
-
-    def _voice_override(self) -> str | None:
-        try:
-            callback = self._get_current_voice or self._handler.get_current_voice
-            return callback()
-        except Exception as exc:
-            logger.warning("Failed to read current voice override: %s", exc)
-            return None
 
     async def _run_on_loop(
         self,
@@ -149,12 +146,13 @@ class PersonalityOps:
             logger.warning("Failed to load tools for profile %r: %s", name, exc)
             raise RouteError("profile_tools_unavailable", message=str(exc)) from exc
         enabled_tools = list(override) if override is not None else list(profile.default_tools)
+        effective_voice = read_profile_voice_override(name, config.INSTANCE_PATH) or profile.voice
         return {
             "instructions": profile.instructions,
             "greeting": profile.greeting or "",
             "tools_text": "".join(f"{tool_name}\n" for tool_name in enabled_tools),
-            "voice": profile.voice or get_default_voice(),
-            "uses_default_voice": profile.voice is None,
+            "voice": effective_voice or get_default_voice(),
+            "uses_default_voice": effective_voice is None,
             "available_tools": available_tools,
             "enabled_tools": enabled_tools,
         }
@@ -197,6 +195,8 @@ class PersonalityOps:
         instructions = str(payload.get("instructions", ""))
         if not instructions.strip():
             raise RouteError("invalid_instructions")
+        # "" is meaningful here — it clears the profile's voice — so it is passed
+        # through rather than collapsed to None, which means "caller said nothing".
         voice = str(payload["voice"]) if payload.get("voice") is not None else None
         greeting = str(payload["greeting"]) if payload.get("greeting") is not None else None
         has_tools_text = "tools_text" in payload
@@ -242,6 +242,27 @@ class PersonalityOps:
             raise RouteError("not_deletable", extra={"choices": choices})
         return {"ok": True, "choices": list_personalities()}
 
+    def set_default(self, name: str) -> dict[str, Any]:
+        """Save the personality to start with and to fall back to when an accessory comes off, without applying it.
+
+        For a client that follows an accessory on the reader while the app is stopped:
+        the accessory's personality is the one to run, the one from before it the default.
+        """
+        if LOCKED_PROFILE is not None:
+            raise RouteError("profile_locked", extra={"locked_to": LOCKED_PROFILE})
+        selected_name = canonical_profile_name(name)
+        choices = list_personalities()
+        if selected_name != DEFAULT_PROFILE_NAME and selected_name not in choices:
+            raise RouteError("unknown_personality", extra={"choices": choices})
+        if self._persist_default_personality is None:
+            raise RouteError("default_unavailable")
+        try:
+            self._persist_default_personality(None if selected_name == DEFAULT_PROFILE_NAME else selected_name)
+        except Exception as exc:
+            raise RouteError("default_save_failed", message=str(exc)) from exc
+        self._set_startup_choice(selected_name)
+        return {"ok": True, "startup": self._startup_choice_value()}
+
     async def apply(self, name: str, persist: bool = False, *, force: bool = False) -> dict[str, Any]:
         """Apply or reload a personality and optionally persist it for startup."""
         if LOCKED_PROFILE is not None:
@@ -254,10 +275,7 @@ class PersonalityOps:
             if not persist or self._persist_personality is None:
                 return
             try:
-                self._persist_personality(
-                    None if selected_name == DEFAULT_PROFILE_NAME else selected_name,
-                    self._voice_override(),
-                )
+                self._persist_personality(None if selected_name == DEFAULT_PROFILE_NAME else selected_name)
                 self._set_startup_choice(selected_name)
                 persisted_choice = self._startup_choice_value()
             except Exception as exc:
@@ -308,7 +326,7 @@ class PersonalityOps:
             return {"voice": get_default_voice()}
 
     async def apply_voice(self, voice: str) -> dict[str, Any]:
-        """Change the current voice without rebuilding the backend."""
+        """Change the voice for this session and personality only."""
         selected_voice = voice.strip()
         if not selected_voice:
             raise RouteError("missing_voice")
@@ -326,28 +344,52 @@ class PersonalityOps:
             raise RouteError("voice_apply_failed", message=str(exc)) from exc
         return {"ok": True, "status": status}
 
+    async def save_voice(self, voice: str) -> dict[str, Any]:
+        """Change the voice and keep it as the active personality's own voice."""
+        selected_voice = voice.strip()
+        if not selected_voice:
+            raise RouteError("missing_voice")
+        save = self._save_voice
+        if save is None:
+            raise RouteError("voice_save_unavailable")
+
+        async def _save() -> str:
+            return await save(selected_voice)
+
+        try:
+            status = await self._run_on_loop(_save())
+        except RouteError:
+            raise
+        except Exception as exc:
+            raise RouteError("voice_save_failed", message=str(exc)) from exc
+        return {"ok": True, "status": status}
+
 
 def build_personality_ops(
     handler: ConversationHandler,
     get_loop: Callable[[], asyncio.AbstractEventLoop | None],
     *,
-    persist_personality: Callable[[str | None, str | None], None] | None = None,
+    persist_personality: Callable[[str | None], None] | None = None,
+    persist_default_personality: Callable[[str | None], None] | None = None,
     get_persisted_personality: Callable[[], str | None] | None = None,
     apply_personality: Callable[[str | None], Awaitable[str]] | None = None,
     get_voices: Callable[[], Awaitable[list[str]]] | None = None,
     get_current_voice: Callable[[], str] | None = None,
     change_voice: Callable[[str], Awaitable[str]] | None = None,
+    save_voice: Callable[[str], Awaitable[str]] | None = None,
 ) -> PersonalityOps:
     """Build personality operations for a control transport."""
     return PersonalityOps(
         handler,
         get_loop,
         persist_personality=persist_personality,
+        persist_default_personality=persist_default_personality,
         get_persisted_personality=get_persisted_personality,
         apply_personality=apply_personality,
         get_voices=get_voices,
         get_current_voice=get_current_voice,
         change_voice=change_voice,
+        save_voice=save_voice,
     )
 
 
@@ -387,6 +429,8 @@ def register_personality_methods(rpc: JsonRpcServer, ops: PersonalityOps) -> Non
             )
         ),
     )
+    rpc.register("personalities.set_default", _wrap(lambda params: ops.set_default(str(params.get("name", "")))))
     rpc.register("voices.list", _wrap(lambda params: ops.voices()))
     rpc.register("voices.current", _wrap(lambda params: ops.current_voice()))
     rpc.register("voices.apply", _wrap(lambda params: ops.apply_voice(str(params.get("voice", "")))))
+    rpc.register("voices.save", _wrap(lambda params: ops.save_voice(str(params.get("voice", "")))))

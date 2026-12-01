@@ -9,10 +9,10 @@ import asyncio
 import logging
 import itertools
 import threading
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, TypeVar, Optional, cast
 from pathlib import Path
 from collections import deque
-from collections.abc import Mapping, Callable
+from collections.abc import Mapping, Callable, Coroutine
 
 import numpy as np
 
@@ -23,6 +23,7 @@ from reachy_mini.media.media_manager import MediaBackend
 from reachy_mini_conversation_app.config import (
     HF_BACKEND,
     LOCKED_PROFILE,
+    GESTURES_LEVELS,
     HF_REALTIME_WS_URL_ENV,
     HF_LOCAL_CONNECTION_MODE,
     HF_DEPLOYED_CONNECTION_MODE,
@@ -35,22 +36,27 @@ from reachy_mini_conversation_app.config import (
     build_hf_direct_ws_url,
     has_hf_realtime_target,
     parse_hf_direct_target,
+    normalize_gestures_level,
     get_hf_connection_selection,
     refresh_runtime_config_from_env,
 )
-from reachy_mini_conversation_app.prompts import get_session_voice, get_session_instructions
+from reachy_mini_conversation_app.prompts import get_session_voice, get_session_language, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32
+from reachy_mini_conversation_app.rfid_routes import RfidController, register_rfid_methods
 from reachy_mini_conversation_app.memory_routes import register_memory_methods
+from reachy_mini_conversation_app.profile_store import canonical_profile_name
 from reachy_mini_conversation_app.vision_routes import register_vision_methods
+from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.settings_store import (
     AppSettings,
     update_settings,
     apply_settings_to_runtime,
     load_settings_into_runtime,
 )
-from reachy_mini_conversation_app.language_routes import register_language_methods
+from reachy_mini_conversation_app.language_routes import LanguageScope, register_language_methods
 from reachy_mini_conversation_app.startup_settings import read_startup_settings, write_startup_settings
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies, initialize_tools
+from reachy_mini_conversation_app.nfc_daemon_client import NO_BOARD
 from reachy_mini_conversation_app.tool_space_routes import register_tool_space_methods
 from reachy_mini_conversation_app.personality_routes import (
     build_personality_ops,
@@ -58,7 +64,12 @@ from reachy_mini_conversation_app.personality_routes import (
 )
 from reachy_mini_conversation_app.profile_tool_routes import register_profile_tool_methods
 from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
-from reachy_mini_conversation_app.conversation_handler import VADStatus, AudioFrame, ConversationHandler
+from reachy_mini_conversation_app.conversation_handler import (
+    FINISH_SPEAKING_TIMEOUT_S,
+    VADStatus,
+    AudioFrame,
+    ConversationHandler,
+)
 
 
 try:
@@ -73,7 +84,12 @@ except Exception:  # pragma: no cover - only loaded when settings_app is used
     StaticFiles = object  # type: ignore
     BaseModel = object  # type: ignore
 
+if TYPE_CHECKING:
+    from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+
+
 logger = logging.getLogger(__name__)
+ResultT = TypeVar("ResultT")
 
 
 def _detach_framework_root_routes(app: "FastAPI") -> None:
@@ -99,7 +115,7 @@ LOCAL_PLAYER_BACKEND = (
     or getattr(MediaBackend, "DEFAULT", None)
 )
 
-HandlerFactory = Callable[[Optional[str]], ConversationHandler]
+HandlerFactory = Callable[[], ConversationHandler]
 
 LEGACY_STARTUP_ENV_NAMES = (
     "REACHY_MINI_CUSTOM_PROFILE",
@@ -121,7 +137,7 @@ class LocalStream:
         settings_app: Optional[FastAPI] = None,
         instance_path: Optional[str] = None,
         handler_factory: HandlerFactory | None = None,
-        startup_voice: Optional[str] = None,
+        startup_accessory_personality: Optional[str] = None,
         tool_deps: ToolDependencies | None = None,
         camera_forced_off: bool = False,
     ):
@@ -130,6 +146,8 @@ class LocalStream:
         - ``settings_app``: the Reachy Mini Apps FastAPI to attach settings endpoints.
         - ``instance_path``: directory where per-instance ``.env`` should be stored.
         - ``handler_factory``: builds a fresh handler for the currently selected backend.
+        - ``startup_accessory_personality``: the personality the app started as
+          because an accessory was already on the reader.
         - ``tool_deps``: live tool dependencies, so vision.* can toggle the camera.
         """
         self._robot = robot
@@ -139,7 +157,6 @@ class LocalStream:
         self._restart_requested = asyncio.Event()
         self._tasks: List[asyncio.Task[None]] = []
         self._handler_factory = handler_factory
-        self._voice_override = startup_voice
         self._settings_app: Optional[FastAPI] = settings_app
         self._instance_path: Optional[str] = instance_path
         self._tool_deps = tool_deps
@@ -163,13 +180,24 @@ class LocalStream:
         self._conversation_seq = itertools.count(int(time.time() * 1000))
         # Per-role throttle timestamps for conversation.level (orb audio meter).
         self._last_level_emit: dict[str, float] = {}
+        # NFC accessory reader, started with the JSON-RPC surface. Set before
+        # _install_handler so the first install can inject it like any later one.
+        self._rfid_controller: Optional[RfidController] = None
+        self._startup_accessory_personality = startup_accessory_personality
         self._install_handler(handler)
 
     def _install_handler(self, handler: ConversationHandler) -> None:
         """Set the active handler and wire LocalStream-owned helpers into it."""
         self.handler = handler
         self.handler._clear_queue = self.clear_audio_queue
+        self._inject_rfid_into_handler()
         self._attach_observers_to_handler()
+
+    def _inject_rfid_into_handler(self) -> None:
+        """Hand the NFC reader to the active handler's tool dependencies."""
+        deps = getattr(self.handler, "deps", None)
+        if self._rfid_controller is not None and deps is not None:
+            deps.nfc_client = self._rfid_controller.client
 
     def _attach_observers_to_handler(self) -> None:
         """Wire the handler's activity, transcript and latency observers to JSON-RPC pushes."""
@@ -256,7 +284,15 @@ class LocalStream:
                 self._last_turn_state = state
                 self._rpc.broadcast_threadsafe("conversation.turn", {"state": state})
 
-    def _emit_phase(self, phase: str, reason: Optional[str] = None) -> None:
+    def notify_personality(self, profile: Optional[str]) -> None:
+        """Push a conversation.personality notification to JSON-RPC clients."""
+        if self._rpc is not None:
+            self._rpc.broadcast_threadsafe(
+                "conversation.personality",
+                {"profile": canonical_profile_name(profile)},
+            )
+
+    def emit_phase(self, phase: str, reason: Optional[str] = None) -> None:
         """Push a conversation.phase notification to JSON-RPC clients."""
         if self._rpc is not None:
             self._rpc.broadcast_threadsafe("conversation.phase", {"phase": phase, "reason": reason})
@@ -281,7 +317,7 @@ class LocalStream:
         """Create and install a fresh handler for the current runtime backend config."""
         if self._handler_factory is None:
             return self.handler
-        handler = self._handler_factory(self._voice_override)
+        handler = self._handler_factory()
         self._install_handler(handler)
         return handler
 
@@ -303,6 +339,23 @@ class LocalStream:
             asyncio.run_coroutine_threadsafe(self.request_backend_restart(reason), loop)
             return
         self._restart_requested.set()
+
+    async def _run_on_stream_loop(self, coroutine: Coroutine[Any, Any, ResultT], timeout: float = 10.0) -> ResultT:
+        """Run a handler coroutine on the stream loop, which owns the realtime socket.
+
+        /rpc handlers run on the settings server's thread and loop. Awaiting the
+        handler there writes to the websocket from a second thread while the
+        stream loop sends microphone frames, which corrupts the connection.
+        """
+        loop = self._asyncio_loop
+        if loop is None or not loop.is_running():
+            coroutine.close()
+            raise JsonRpcError("no active session", reason="not_running")
+        future = asyncio.run_coroutine_threadsafe(coroutine, loop)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout)
+        except TimeoutError as exc:
+            raise JsonRpcError("the conversation did not answer in time", reason="timeout") from exc
 
     async def request_backend_restart(self, reason: str) -> None:
         """Ask the startup loop to rebuild the backend and stop the current handler."""
@@ -406,7 +459,7 @@ class LocalStream:
 
     async def _refresh_instructions(self) -> bool:
         """Push rebuilt instructions to the live session (see memory.clear)."""
-        return await self.handler.refresh_instructions()
+        return await self._run_on_stream_loop(self.handler.refresh_instructions())
 
     def _set_memory_enabled(self, enabled: bool) -> None:
         """Turn long-term memory on or off, for this run and the next ones.
@@ -416,30 +469,50 @@ class LocalStream:
         """
         self._save_settings(AppSettings(memory_enabled=enabled))
 
-    def _set_transcription_language(self, language: str) -> str:
-        """Change the speech transcription language, for this run and the next ones."""
-        return self._apply_setting_with_restart(AppSettings(language=language), "language_changed")
+    def _set_gestures_enabled(self, enabled: bool) -> None:
+        """Turn speech-driven gestures on or off, for this run and the next ones.
+
+        The handler reads the flag for every sentence and loads the model after the next reply, so nothing reconnects.
+        """
+        self._save_settings(AppSettings(gestures_enabled=enabled))
+
+    def _set_gestures_level(self, level: str) -> None:
+        """Set how readily the robot gestures, for this run and the next ones; the next sentence uses it."""
+        self._save_settings(AppSettings(gestures_level=level))
+
+    def _set_language(self, language: str, scope: LanguageScope) -> str:
+        """Save the conversation language for the active personality or all of them, then reconnect."""
+        if scope == "profile":
+            profile = canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE)
+            changes = AppSettings(profile_languages={**config.PROFILE_LANGUAGES, profile: language})
+        else:
+            changes = AppSettings(language=language, profile_languages={})
+        return self._apply_setting_with_restart(changes, "language_changed")
 
     def _persist_camera_enabled(self, enabled: bool) -> None:
         """Remember the camera switch across restarts."""
         self._save_settings(AppSettings(camera_enabled=enabled))
 
-    def _persist_personality(self, profile: Optional[str], voice_override: Optional[str] = None) -> None:
-        """Persist startup profile and voice in instance-local UI settings."""
+    def _persist_personality(self, profile: Optional[str]) -> None:
+        """Persist the startup personality in instance-local UI settings."""
         if LOCKED_PROFILE is not None:
             return
         selection = (profile or "").strip() or None
-        normalized_voice_override = (voice_override or "").strip() or None
         set_custom_profile(selection)
+        self._write_startup_personality(selection)
 
+    def _persist_default_personality(self, profile: Optional[str]) -> None:
+        """Save the startup personality without making it the running one."""
+        if LOCKED_PROFILE is not None:
+            return
+        self._write_startup_personality((profile or "").strip() or None)
+
+    def _write_startup_personality(self, selection: Optional[str]) -> None:
+        """Write the startup personality to instance-local UI settings."""
         if not self._instance_path:
             return
         try:
-            write_startup_settings(
-                self._instance_path,
-                profile=selection,
-                voice=normalized_voice_override,
-            )
+            write_startup_settings(self._instance_path, profile=selection)
             self._remove_persisted_env_values(LEGACY_STARTUP_ENV_NAMES)
             logger.info("Persisted startup personality settings to %s", Path(self._instance_path))
         except Exception as e:
@@ -461,25 +534,55 @@ class LocalStream:
             set_custom_profile(previous_profile)
             raise
 
+        self.notify_personality(profile)
         await self.request_backend_restart("personality_changed")
         return "Applied personality and restarting backend."
+
+    def _nfc_status(self) -> dict[str, object]:
+        """Summarise the NFC accessory reader for the settings panel.
+
+        Kept cheap: the polling thread already holds a fresh reading, so this
+        never waits on the daemon.
+        """
+        controller = self._rfid_controller
+        if controller is None:
+            return {"nfc_supported": False, "nfc_connected": False, "nfc_enabled": True, "nfc_error": None}
+        status = controller.last_status()
+        enabled = status.get("enabled") is not False
+        error = status.get("error")
+        no_board = status.get("error_code") == NO_BOARD
+        return {
+            "nfc_supported": bool(status.get("driver_available")),
+            "nfc_connected": bool(status.get("connected")),
+            "nfc_enabled": enabled,
+            # Switched off, the daemon's error only restates that: not a fault.
+            "nfc_error": None if no_board or not enabled else error,
+        }
 
     async def get_available_voices(self) -> list[str]:
         """Return the voices available for the Hugging Face backend."""
         return get_available_voices()
 
     def get_current_voice(self) -> str:
-        """Return the currently selected voice override or profile voice."""
-        if self._voice_override:
-            return self._voice_override
-        try:
-            return get_session_voice(default=get_default_voice())
-        except Exception as exc:
-            logger.warning("Failed to resolve the current profile voice: %s", exc)
-            return get_default_voice()
+        """Return the active personality's voice, read from the live handler."""
+        return self.handler.get_current_voice()
 
     async def change_voice(self, voice: str) -> str:
-        """Change the voice through the active handler without rebuilding the backend."""
+        """Change the voice for this session only, without rebuilding the backend.
+
+        The handler drops the pick on the next personality swap, so the
+        personality speaks with its own voice again the next time it starts.
+        """
+        try:
+            return await self.handler.change_voice(voice)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error("Error changing voice to %r: %s", voice, e)
+            return f"Failed to change voice: {e}"
+
+    async def save_voice(self, voice: str) -> str:
+        """Change the voice and make it the active personality's own voice."""
         try:
             status = await self.handler.change_voice(voice)
         except asyncio.CancelledError:
@@ -488,25 +591,41 @@ class LocalStream:
             logger.error("Error changing voice to %r: %s", voice, e)
             return f"Failed to change voice: {e}"
 
+        # The pick belongs to the personality it was made for, so it survives
+        # a swap to an accessory and back, and the next launch.
         try:
-            current_voice = self.handler.get_current_voice()
-            if isinstance(current_voice, str) and current_voice.strip():
-                self._voice_override = current_voice
-        except Exception as e:
-            logger.debug("Could not sync LocalStream voice override after voice change: %s", e)
-        if self._voice_override:
-            self._persist_voice_override(self._voice_override)
+            write_profile_voice_override(
+                config.REACHY_MINI_CUSTOM_PROFILE,
+                self.handler.get_current_voice(),
+                config.INSTANCE_PATH,
+            )
+        except (OSError, RuntimeError, ValueError) as e:
+            logger.warning("Failed to persist the voice of the active personality: %s", e)
+            raise RuntimeError(f"Voice changed for this session, but could not be saved: {e}") from e
         return status
 
-    def _persist_voice_override(self, voice: str) -> None:
-        """Persist the chosen voice as the startup voice, keeping the startup profile."""
-        if not self._instance_path:
-            return
-        try:
-            existing = read_startup_settings(self._instance_path)
-            write_startup_settings(self._instance_path, profile=existing.profile, voice=voice)
-        except Exception as e:
-            logger.warning("Failed to persist startup voice: %s", e)
+    def _init_rfid_controller(self, rpc: JsonRpcServer) -> None:
+        """Start the NFC accessory reader and expose its rfid.* JSON-RPC methods.
+
+        Placing an accessory on the reader applies the personality its token
+        names; the state machine and the polling thread live in rfid_routes.
+        """
+        controller = RfidController(
+            # The app runs one backend, so the live handler always carries the
+            # NFC injection methods the controller drives.
+            get_handler=lambda: cast("HuggingFaceRealtimeHandler", self.handler),
+            get_loop=lambda: self._asyncio_loop,
+            robot=self._robot,
+            rpc=rpc,
+            on_personality_applied=self.notify_personality,
+            get_default_personality=self._read_persisted_personality,
+            initial_personality=self._startup_accessory_personality,
+        )
+        register_rfid_methods(rpc, controller)
+        self._rfid_controller = controller
+        self._inject_rfid_into_handler()
+        controller.start()
+        logger.info("RFID controller initialized.")
 
     def _init_settings_ui_if_needed(self) -> None:
         """Attach minimal settings UI to the settings app.
@@ -556,12 +675,15 @@ class LocalStream:
                 # What the mobile client would otherwise need four more calls for.
                 "personality": config.REACHY_MINI_CUSTOM_PROFILE,
                 "voice": self.get_current_voice(),
-                "language": config.REALTIME_TRANSCRIPTION_LANGUAGE,
+                "language": get_session_language(),
                 "memory_enabled": config.MEMORY_ENABLED,
                 "local_vad_enabled": config.LOCAL_VAD_ENABLED,
                 "local_barge_in_enabled": config.LOCAL_BARGE_IN_ENABLED,
+                "gestures_enabled": config.GESTURES_ENABLED,
+                "gestures_level": config.GESTURES_LEVEL,
                 "vision_enabled": bool(self._tool_deps and self._tool_deps.camera_enabled),
                 **backend_connection,
+                **self._nfc_status(),
             }
 
         # GET / -> index.html
@@ -592,15 +714,19 @@ class LocalStream:
                 raise JsonRpcError("say requires 'text'", reason="invalid_params", code=-32602)
             if not self.handler._is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
-            await self.handler.interrupt()
-            await self.handler.say(text)
+
+            async def _interrupt_then_say() -> None:
+                await self.handler.interrupt()
+                await self.handler.say(text)
+
+            await self._run_on_stream_loop(_interrupt_then_say())
             return {"ok": True}
 
         @rpc.method("conversation.interrupt")  # type: ignore[untyped-decorator]
         async def _rpc_interrupt(_params: dict[str, object]) -> dict[str, object]:
             if not self.handler._is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
-            await self.handler.interrupt()
+            await self._run_on_stream_loop(self.handler.interrupt())
             self._last_turn_state = "listening"
             rpc.broadcast_threadsafe("conversation.turn", {"state": "listening", "reason": "interrupted"})
             return {"ok": True}
@@ -673,7 +799,25 @@ class LocalStream:
                 "requires_restart": not self._can_rebuild_handler(),
             }
 
+        def _rpc_gestures_set_enabled(params: dict[str, object]) -> dict[str, object]:
+            enabled = params.get("enabled")
+            if not isinstance(enabled, bool):
+                raise JsonRpcError("enabled must be a boolean", reason="invalid_params", code=-32602)
+            self._set_gestures_enabled(enabled)
+            return {"enabled": config.GESTURES_ENABLED}
+
+        def _rpc_gestures_set_level(params: dict[str, object]) -> dict[str, object]:
+            level = normalize_gestures_level(params.get("level"))
+            if level is None:
+                raise JsonRpcError(
+                    f"level must be one of {', '.join(GESTURES_LEVELS)}", reason="invalid_params", code=-32602
+                )
+            self._set_gestures_level(level)
+            return {"level": config.GESTURES_LEVEL}
+
         rpc.register("speech.config", _rpc_speech_config)
+        rpc.register("gestures.set_enabled", _rpc_gestures_set_enabled)
+        rpc.register("gestures.set_level", _rpc_gestures_set_level)
         rpc.mount(settings_app)
         self._rpc = rpc
 
@@ -682,11 +826,13 @@ class LocalStream:
                 self.handler,
                 lambda: self._asyncio_loop,
                 persist_personality=self._persist_personality,
+                persist_default_personality=self._persist_default_personality,
                 get_persisted_personality=self._read_persisted_personality,
                 apply_personality=self.apply_personality,
                 get_voices=self.get_available_voices,
                 get_current_voice=self.get_current_voice,
                 change_voice=self.change_voice,
+                save_voice=self.save_voice,
             )
             # personalities.* / voices.* over JSON-RPC — the local UI and remote
             # clients drive personalities the same way, one control surface.
@@ -727,7 +873,7 @@ class LocalStream:
             logger.exception("Failed to register memory methods; memory settings will be unavailable")
 
         try:
-            register_language_methods(rpc, set_language=self._set_transcription_language)
+            register_language_methods(rpc, set_language=self._set_language)
         except Exception:
             logger.exception("Failed to register language methods; the language setting will be unavailable")
 
@@ -741,6 +887,11 @@ class LocalStream:
                 )
             except Exception:
                 logger.exception("Failed to register vision methods; the camera switch will be unavailable")
+
+        try:
+            self._init_rfid_controller(rpc)
+        except Exception:
+            logger.exception("Failed to start the NFC reader; accessory personalities will be unavailable")
 
         self._settings_initialized = True
 
@@ -914,6 +1065,22 @@ class LocalStream:
             if not task.done():
                 loop.call_soon_threadsafe(task.cancel)
 
+    def finish_speaking(self, timeout: float = FINISH_SPEAKING_TIMEOUT_S) -> None:
+        """Block the calling thread until the robot has finished what it is saying.
+
+        Called before going to sleep, from the tool's worker thread or a
+        watcher thread, never from the stream loop itself.
+        """
+        loop = self._asyncio_loop
+        if loop is None or not loop.is_running():
+            return
+        future = asyncio.run_coroutine_threadsafe(self.handler.finish_speaking(timeout), loop)
+        try:
+            future.result(timeout + 1.0)
+        except Exception as e:
+            future.cancel()
+            logger.warning("Could not wait for speech to finish: %s: %s", type(e).__name__, e)
+
     async def clear_audio_queue(self) -> None:
         """Invalidate pending chunks and flush SDK playback without blocking microphone capture."""
         async with self._playback_flush_lock:
@@ -989,6 +1156,62 @@ class LocalStream:
             stop_reading.set()
             await asyncio.to_thread(reader.join)
 
+    async def _play_audio_frame(
+        self,
+        handler: ConversationHandler,
+        sample_rate: int,
+        audio_data: Any,
+        playback_epoch: int,
+    ) -> None:
+        """Submit one assistant audio frame to the SDK player."""
+        # Skip empty audio frames
+        if audio_data.size == 0:
+            return
+
+        # Reshape if needed
+        if audio_data.ndim == 2:
+            # channels-last convention
+            if audio_data.shape[1] > audio_data.shape[0]:
+                audio_data = audio_data.T
+            # Multiple channels -> Mono channel
+            if audio_data.shape[1] > 1:
+                audio_data = audio_data[:, 0]
+
+        # Cast if needed
+        audio_frame = audio_to_float32(audio_data)
+
+        if handler.paced_playback is True:
+            chunk_samples = max(1, sample_rate // 50)
+            for offset in range(0, audio_frame.size, chunk_samples):
+                # One schedule across frames: the SDK lays follow-up buffers back to back and
+                # only re-anchors after a 200 ms gap, so restarting per frame accumulated lateness.
+                now = time.monotonic()
+                if now > self._playback_clock + 0.2:
+                    self._playback_clock = now
+                await asyncio.sleep(max(0.0, self._playback_clock - PLAYBACK_LEAD_SECONDS - now))
+                await handler.playback_ready.wait()
+                if (
+                    self._stop_event.is_set()
+                    or handler is not self.handler
+                    or playback_epoch != handler.playback_epoch
+                ):
+                    break
+                chunk = audio_frame[offset : offset + chunk_samples] * handler.playback_gain
+                self._robot.media.push_audio_sample(chunk)
+                self._emit_level("assistant", chunk)
+                self._playback_clock += chunk.size / sample_rate
+                handler.playback_until = self._playback_clock + 0.1
+        else:
+            # A flush in progress would drop or misplace this push.
+            await handler.playback_ready.wait()
+            if handler is not self.handler or playback_epoch != handler.playback_epoch:
+                return
+            self._robot.media.push_audio_sample(audio_frame)
+            self._emit_level("assistant", audio_frame)
+            # Frames arrive faster than they play and the SDK queues them back to back.
+            self._playback_clock = max(self._playback_clock, time.monotonic()) + audio_frame.size / sample_rate
+            handler.playback_until = self._playback_clock + 0.1
+
     async def play_loop(self) -> None:
         """Fetch outputs from the handler: log text and play audio frames."""
         while not self._stop_event.is_set():
@@ -1014,53 +1237,11 @@ class LocalStream:
                 playback_epoch = handler.playback_frame_epochs.pop(id(audio_data), playback_epoch)
                 if handler is not self.handler or playback_epoch != handler.playback_epoch:
                     continue
-                if handler.paced_playback is True:
+                await self._play_audio_frame(handler, sample_rate, audio_data, playback_epoch)
+                # Counted until submitted, so a frame in hand still reads as speech in progress.
+                # A flush has already zeroed the count; the frames counted since are not this one.
+                if playback_epoch == handler.playback_epoch:
                     handler.playback_pending_frames = max(0, handler.playback_pending_frames - 1)
-
-                # Skip empty audio frames
-                if audio_data.size == 0:
-                    continue
-
-                # Reshape if needed
-                if audio_data.ndim == 2:
-                    # channels-last convention
-                    if audio_data.shape[1] > audio_data.shape[0]:
-                        audio_data = audio_data.T
-                    # Multiple channels -> Mono channel
-                    if audio_data.shape[1] > 1:
-                        audio_data = audio_data[:, 0]
-
-                # Cast if needed
-                audio_frame = audio_to_float32(audio_data)
-
-                if handler.paced_playback is True:
-                    chunk_samples = max(1, sample_rate // 50)
-                    for offset in range(0, audio_frame.size, chunk_samples):
-                        # One schedule across frames: the SDK lays follow-up buffers back to back and
-                        # only re-anchors after a 200 ms gap, so restarting per frame accumulated lateness.
-                        now = time.monotonic()
-                        if now > self._playback_clock + 0.2:
-                            self._playback_clock = now
-                        await asyncio.sleep(max(0.0, self._playback_clock - PLAYBACK_LEAD_SECONDS - now))
-                        await handler.playback_ready.wait()
-                        if (
-                            self._stop_event.is_set()
-                            or handler is not self.handler
-                            or playback_epoch != handler.playback_epoch
-                        ):
-                            break
-                        chunk = audio_frame[offset : offset + chunk_samples] * handler.playback_gain
-                        self._robot.media.push_audio_sample(chunk)
-                        self._emit_level("assistant", chunk)
-                        self._playback_clock += chunk.size / sample_rate
-                        handler.playback_until = self._playback_clock + 0.1
-                else:
-                    # A flush in progress would drop or misplace this push.
-                    await handler.playback_ready.wait()
-                    if handler is not self.handler or playback_epoch != handler.playback_epoch:
-                        continue
-                    self._robot.media.push_audio_sample(audio_frame)
-                    self._emit_level("assistant", audio_frame)
 
             else:
                 logger.debug("Ignoring output type=%s", type(handler_output).__name__)
