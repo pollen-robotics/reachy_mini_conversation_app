@@ -3,6 +3,7 @@
 import asyncio
 import threading
 import webbrowser
+from types import SimpleNamespace
 
 import pytest
 
@@ -207,7 +208,7 @@ def removal_controller(monkeypatch, conversation_loop, *, initial_personality=No
         get_default_personality=lambda: default_personality,
         initial_personality=initial_personality,
     )
-    monkeypatch.setattr(controller, "_queue_move", lambda *args, **kwargs: None)
+    monkeypatch.setattr(controller, "_queue_move", lambda *args, **kwargs: 0.0)
     monkeypatch.setattr(controller, "_run_on_loop", lambda coro, description, **kw: True)
     return controller, announced
 
@@ -531,7 +532,7 @@ def test_a_new_transition_replaces_the_ones_still_queued(controller, monkeypatch
         class deps:
             movement_manager = Manager()
 
-    monkeypatch.setattr(rfid_routes, "EmotionQueueMove", lambda name, moves: object())
+    monkeypatch.setattr(rfid_routes, "EmotionQueueMove", lambda name, moves: SimpleNamespace(duration=3.0))
     controller._queue_move(Handler(), object(), "switch")
     assert calls == ["clear", "queue"]
 
@@ -552,3 +553,64 @@ def test_an_unreachable_daemon_is_not_shown_as_a_raw_error(monkeypatch):
     client = NfcDaemonClient()
     monkeypatch.setattr(client._session, "get", boom)
     assert "HTTPConnectionPool" not in client.get_status()["error"]
+
+
+def transition_controller(monkeypatch, conversation_loop, **kwargs):
+    """Build a controller with an endless transition."""
+    controller, announced = removal_controller(monkeypatch, conversation_loop, **kwargs)
+    moves = []
+
+    def queue_move(*args, **kw):
+        moves.append(args[-1])
+        controller._transition_ends_at = float("inf")
+        return 3.0
+
+    monkeypatch.setattr(controller, "_queue_move", queue_move)
+    monkeypatch.setattr(rfid_routes, "list_personalities", lambda: ["default", "pirate", "chef"])
+    return controller, announced, moves
+
+
+def end_transition(controller, handler, tag):
+    """End the transition, then poll."""
+    controller._transition_ends_at = 0.0
+    controller._get_handler = lambda: handler
+    controller._process([], tag, tag)
+
+
+def test_the_switch_waits_for_the_end_of_its_transition(monkeypatch, conversation_loop):
+    """Switch at the end of the move."""
+    controller, announced, moves = transition_controller(monkeypatch, conversation_loop)
+    handler = _StubHandler()
+
+    controller._on_tag_read(handler, to_tag_token("pirate"))
+    assert announced == [] and len(moves) == 1
+
+    end_transition(controller, handler, _tag(to_tag_token("pirate")))
+    assert announced == ["pirate"]
+
+
+def test_a_swap_during_the_transition_plays_no_second_move(monkeypatch, conversation_loop):
+    """A swap mid-transition plays one move."""
+    controller, announced, moves = transition_controller(monkeypatch, conversation_loop, initial_personality="pirate")
+    handler = _StubHandler()
+
+    controller._on_tag_removed(handler)
+    controller._on_tag_read(handler, to_tag_token("chef"))
+    assert len(moves) == 1 and announced == []
+
+    end_transition(controller, handler, _tag(to_tag_token("chef")))
+    assert announced == ["chef"]
+    assert len(moves) == 1
+
+
+def test_the_same_hat_put_back_during_the_transition_changes_nothing(monkeypatch, conversation_loop):
+    """Same hat put back: no restart."""
+    controller, announced, moves = transition_controller(monkeypatch, conversation_loop, initial_personality="pirate")
+    handler = _StubHandler()
+
+    controller._on_tag_removed(handler)
+    controller._on_tag_read(handler, to_tag_token("pirate"))
+
+    end_transition(controller, handler, _tag(to_tag_token("pirate")))
+    assert announced == []
+    assert handler.applied == []

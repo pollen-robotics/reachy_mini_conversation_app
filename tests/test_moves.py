@@ -10,6 +10,7 @@ from reachy_mini.utils import create_head_pose
 from reachy_mini.utils.interpolation import compose_world_offset
 from reachy_mini_conversation_app.moves import (
     REST_ANTENNAS,
+    MOVE_BLEND_SECONDS,
     SETTLE_MAX_SECONDS,
     SETTLE_MIN_SECONDS,
     SettleMove,
@@ -303,3 +304,27 @@ def test_settle_waits_for_listening_and_gives_way_to_any_move() -> None:
     manager._handle_command("play_gesture", gesture, now)
     manager._update_primary_motion(now + 0.1)
     assert manager.state.current_move is gesture
+
+
+def test_a_new_move_starts_from_the_pose_the_robot_holds() -> None:
+    """The head blends into a new move."""
+    manager = MovementManager(MagicMock())
+    held = create_head_pose(0, 0, 0, 0, 0, 30, degrees=True)
+    manager.state.last_primary_pose = (held, (0.5, -0.5), 0.2)
+    target = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+    manager.move_queue.append(_FakeMove(target))
+
+    start = manager._now()
+    manager._manage_move_queue(start)
+    head, antennas, body_yaw = manager._get_primary_pose(start)
+    assert np.allclose(head, held)
+    assert antennas == pytest.approx((0.5, -0.5))
+    assert body_yaw == pytest.approx(0.2)
+
+    head, _, body_yaw = manager._get_primary_pose(start + MOVE_BLEND_SECONDS / 2)
+    assert not np.allclose(head, held) and not np.allclose(head, target)
+
+    head, antennas, body_yaw = manager._get_primary_pose(start + MOVE_BLEND_SECONDS)
+    assert np.allclose(head, target)
+    assert antennas == pytest.approx((0.0, 0.0))
+    assert body_yaw == pytest.approx(0.0)
