@@ -36,7 +36,7 @@ from reachy_mini_conversation_app.nfc_daemon_client import (
     NfcDaemonClient,
     describe_write_error,
 )
-from reachy_mini_conversation_app.dance_emotion_moves import EmotionQueueMove
+from reachy_mini_conversation_app.dance_emotion_moves import EMOTIONS_DATASET, EmotionQueueMove, emotions_library
 
 
 if TYPE_CHECKING:
@@ -59,10 +59,8 @@ BLANK_TAG_COOLDOWN_S = 3.0
 # the voice session allocates a new one and gives it 5 s more to connect, so a
 # switch can take longer: it is then announced once it lands.
 PERSONALITY_APPLY_WAIT_S = 10.0
-TRANSITION_MOVE_DATASET = "cdeplanne/local-dataset"
-TRANSITION_MOVE_NAME = "switch-personnality-5"
-WRITE_MOVE_DATASET = "glannuzel/local-dataset"
-WRITE_MOVE_NAME = "write-tag-6"
+TRANSITION_MOVE_NAME = "switch-personality"
+WRITE_MOVE_NAME = "write-tag"
 # The sound is started slightly before the movement is queued so the two line up.
 WRITE_SOUND_LEAD_S = 0.15
 ADD_ON_STORE_URL = "https://store.pollen-robotics.com/products/reachy-mini-accessory-pack"
@@ -121,12 +119,12 @@ def _settled(tag: NfcTagSnapshot, previous: NfcTagSnapshot | None) -> NfcTagSnap
     return _NO_TAG
 
 
-def _load_move_dataset(repo_id: str) -> RecordedMoves | None:
-    """Load a recorded-move dataset, or None when it cannot be fetched."""
+def _load_move_dataset() -> RecordedMoves | None:
+    """Load the shared emotions library, or None when it cannot be fetched."""
     try:
-        return RecordedMoves(repo_id)
+        return emotions_library()
     except (OSError, ValueError, RuntimeError) as exc:
-        logger.warning("[RFID] move dataset %s unavailable: %s", repo_id, exc)
+        logger.warning("[RFID] move dataset %s unavailable: %s", EMOTIONS_DATASET, exc)
         return None
 
 
@@ -160,8 +158,7 @@ class RfidController:
         self._on_personality_applied = on_personality_applied
         self._get_default_personality = get_default_personality
 
-        self._transition_moves: RecordedMoves | None = None
-        self._write_moves: RecordedMoves | None = None
+        self._moves: RecordedMoves | None = None
 
         self._current_personality: str | None = initial_personality
         # Bumped by every personality switch, so one that lands after a newer
@@ -190,8 +187,7 @@ class RfidController:
         logger.info("[RFID] polling thread started")
 
     def _run(self) -> None:
-        self._transition_moves = _load_move_dataset(TRANSITION_MOVE_DATASET)
-        self._write_moves = _load_move_dataset(WRITE_MOVE_DATASET)
+        self._moves = _load_move_dataset()
         while self._get_loop() is None:
             time.sleep(POLL_INTERVAL_S)
         self._poll_loop()
@@ -434,7 +430,7 @@ class RfidController:
             logger.info("[RFID] >>> transition already playing, deciding at its end")
             self._settle_pending = True
             return
-        if self._queue_move(handler, self._transition_moves, TRANSITION_MOVE_NAME) > 0:
+        if self._queue_move(handler, self._moves, TRANSITION_MOVE_NAME) > 0:
             self._settle_pending = True
             return
         self._apply_reader_personality(handler, wanted)
@@ -646,7 +642,7 @@ class RfidController:
                 except asyncio.TimeoutError:
                     logger.warning("[RFID] >>> NFC speech done event timed out, switching anyway")
                 await self._wait_for_welcome_speech(handler)
-                self._queue_move(handler, self._transition_moves, TRANSITION_MOVE_NAME)
+                self._queue_move(handler, self._moves, TRANSITION_MOVE_NAME)
                 applied = False
 
                 def landed() -> None:
@@ -739,10 +735,10 @@ class RfidController:
 
     def _play_write_move(self, handler: "HuggingFaceRealtimeHandler") -> float:
         """Start the write-tag sound and movement; return the movement duration."""
-        if self._write_moves is None or handler.deps.movement_manager is None:
+        if self._moves is None or handler.deps.movement_manager is None:
             return 0.0
         try:
-            move = EmotionQueueMove(WRITE_MOVE_NAME, self._write_moves)
+            move = EmotionQueueMove(WRITE_MOVE_NAME, self._moves)
             sound_path = getattr(getattr(move, "emotion_move", None), "sound_path", None)
             if sound_path is not None:
                 self._robot.media.play_sound(str(sound_path))

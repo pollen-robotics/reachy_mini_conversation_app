@@ -15,7 +15,7 @@ from reachy_mini_conversation_app.nfc_daemon_client import NfcTagSnapshot, NfcDa
 @pytest.fixture
 def controller(monkeypatch):
     """Build a controller whose move datasets and daemon calls never leave the machine."""
-    monkeypatch.setattr(rfid_routes, "_load_move_dataset", lambda repo_id: None)
+    monkeypatch.setattr(rfid_routes, "_load_move_dataset", lambda: None)
     return rfid_routes.RfidController(
         get_handler=lambda: pytest.fail("the handler must not be needed to report state"),
         get_loop=lambda: None,
@@ -208,7 +208,7 @@ def removal_controller(monkeypatch, conversation_loop, *, initial_personality=No
 
     Returns the controller and the list of personalities it announced.
     """
-    monkeypatch.setattr(rfid_routes, "_load_move_dataset", lambda repo_id: None)
+    monkeypatch.setattr(rfid_routes, "_load_move_dataset", lambda: None)
     announced = []
     controller = rfid_routes.RfidController(
         get_handler=lambda: pytest.fail("the handler is passed in, not fetched"),
@@ -537,7 +537,7 @@ def test_a_reader_coming_or_going_updates_the_live_session_tools(monkeypatch, co
             refreshed.set()
             return True
 
-    monkeypatch.setattr(rfid_routes, "_load_move_dataset", lambda repo_id: None)
+    monkeypatch.setattr(rfid_routes, "_load_move_dataset", lambda: None)
     monkeypatch.setattr(rfid_routes, "set_accessory_personality_tool_available", lambda available: changed)
     controller = rfid_routes.RfidController(get_handler=Handler, get_loop=lambda: conversation_loop, robot=None)
     fake_reader(monkeypatch, connected=True)
