@@ -158,8 +158,8 @@ class RfidController:
         self._on_personality_applied = on_personality_applied
         self._get_default_personality = get_default_personality
 
-        self._transition_moves = _load_move_dataset(TRANSITION_MOVE_DATASET)
-        self._write_moves = _load_move_dataset(WRITE_MOVE_DATASET)
+        self._transition_moves: RecordedMoves | None = None
+        self._write_moves: RecordedMoves | None = None
 
         self._apply_lock = threading.Lock()
 
@@ -184,8 +184,15 @@ class RfidController:
 
     def start(self) -> None:
         """Start the background polling thread, which lives as long as the app."""
-        threading.Thread(target=self._poll_loop, name="rfid-poll", daemon=True).start()
+        threading.Thread(target=self._run, name="rfid-poll", daemon=True).start()
         logger.info("[RFID] polling thread started")
+
+    def _run(self) -> None:
+        self._transition_moves = _load_move_dataset(TRANSITION_MOVE_DATASET)
+        self._write_moves = _load_move_dataset(WRITE_MOVE_DATASET)
+        while self._get_loop() is None:
+            time.sleep(POLL_INTERVAL_S)
+        self._poll_loop()
 
     def _poll_loop(self) -> None:
         while True:
@@ -206,7 +213,7 @@ class RfidController:
         Also offers or withdraws the accessory-personality tool as the reader comes and goes.
         """
         status = self._client.get_status()
-        set_accessory_personality_tool_available(bool(status.get("driver_available", False)))
+        set_accessory_personality_tool_available(bool(status.get("connected")) and LOCKED_PROFILE is None)
         summary = {
             "connected": status.get("connected", False),
             # False when switched off in the control app: "not connected" then says
@@ -236,8 +243,10 @@ class RfidController:
             return {"state": "unavailable", "personality": None, "content": None}
         if not tag.present:
             return {"state": "none", "personality": None, "content": None}
-        if tag.blank or not tag.content:
+        if tag.blank:
             return {"state": "blank", "personality": None, "content": None}
+        if not tag.content:
+            return {"state": "unknown", "personality": None, "content": None}
         personality = _tag_personality(tag)
         if personality is not None:
             return {"state": "known", "personality": personality, "content": tag.content}
@@ -288,6 +297,8 @@ class RfidController:
         personality = (personality or "").strip()
         if not personality:
             raise JsonRpcError("Choose a personality to link.", reason="no_personality")
+        if personality not in list_personalities():
+            raise JsonRpcError("This personality does not exist.", reason="unknown_personality")
         tag = self._client.get_tag()
         if not tag.present:
             raise JsonRpcError("Place an accessory on the reader first.", reason="no_tag")
@@ -365,25 +376,37 @@ class RfidController:
         handler = self._get_handler()
         for success, code in write_results:
             self._on_write_result(handler, success, code)
-        # No previous read (first poll, or the reader just came back): nothing to compare.
         if previous is None:
+            if tag.present:
+                self._on_tag_placed(handler, tag)
+            elif self._current_personality is not None or self._blank_tag_active:
+                self._on_tag_removed(handler)
             return
         if previous.present and not tag.present:
             self._on_tag_removed(handler)
         elif tag.present and not previous.present:
-            self._on_tag_read(handler, "" if tag.blank else tag.content or "")
+            self._on_tag_placed(handler, tag)
         elif tag.present:
             if tag.blank and not previous.blank:
                 self._on_tag_read(handler, "")
             elif not tag.blank and tag.content and tag.content != previous.content:
                 self._on_tag_read(handler, tag.content)
 
+    def _on_tag_placed(self, handler: "HuggingFaceRealtimeHandler", tag: NfcTagSnapshot) -> None:
+        """Act on a tag just placed: blank flow only for a really blank tag."""
+        if tag.blank:
+            self._on_tag_read(handler, "")
+        elif tag.content:
+            self._on_tag_read(handler, tag.content)
+
     def _queue_move(self, handler: "HuggingFaceRealtimeHandler", moves: RecordedMoves | None, name: str) -> None:
         """Queue a recorded emotion move, doing nothing when its dataset is missing."""
         if moves is None:
             return
         try:
-            handler.deps.movement_manager.queue_move(EmotionQueueMove(name, moves))
+            move = EmotionQueueMove(name, moves)
+            handler.deps.movement_manager.clear_move_queue()
+            handler.deps.movement_manager.queue_move(move)
         except (KeyError, ValueError, RuntimeError) as exc:
             logger.warning("[RFID] >>> move %r failed: %s", name, exc)
 
@@ -678,6 +701,7 @@ class RfidController:
                 time.sleep(WRITE_SOUND_LEAD_S)
             else:
                 logger.warning("[RFID] >>> %s: no sound_path found on emotion_move", WRITE_MOVE_NAME)
+            handler.deps.movement_manager.clear_move_queue()
             handler.deps.movement_manager.queue_move(move)
             duration = float(move.duration)
             logger.info("[RFID] >>> %s queued (%.2fs), speech delayed", WRITE_MOVE_NAME, duration)
@@ -702,6 +726,8 @@ def register_rfid_methods(rpc: JsonRpcServer, controller: RfidController) -> Non
         return await asyncio.to_thread(controller.link_tag, personality)
 
     async def _erase(params: dict[str, Any]) -> dict[str, Any]:
+        if LOCKED_PROFILE is not None:
+            raise JsonRpcError("Personality editing is locked.", reason="profile_locked")
         return await asyncio.to_thread(controller.erase_tag, bool(params.get("full", False)))
 
     async def _open_add_on_store(_params: dict[str, Any]) -> dict[str, Any]:

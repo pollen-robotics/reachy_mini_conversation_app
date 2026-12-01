@@ -98,11 +98,7 @@ class NfcDaemonClient:
             return status
         except Exception as exc:
             logger.debug("NFC get_status error: %s", exc)
-            return {"connected": False, "driver_available": False, "error": str(exc)}
-
-    def driver_available(self) -> bool:
-        """Whether the robot has the NFC driver installed; without it the reader is disabled."""
-        return bool(self.get_status().get("driver_available"))
+            return {"connected": False, "driver_available": False, "error": "The robot's daemon is not responding"}
 
     def _post(self, path: str, payload: dict[str, Any], ok_code: str, timeout: float) -> tuple[bool, str]:
         """POST to a write-like endpoint and normalise the outcome to (success, code)."""
@@ -112,7 +108,7 @@ class NfcDaemonClient:
                 # The daemon's only 503 on these routes: the reader is switched off.
                 return False, "DISABLED"
             if r.status_code == 422:
-                # The daemon's validator rejects text over its length limit.
+                # Only possible 422 here: this app always sends one non-empty text.
                 return False, "TOO_LONG"
             r.raise_for_status()
             d = r.json()

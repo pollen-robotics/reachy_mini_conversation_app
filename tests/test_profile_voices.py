@@ -103,3 +103,13 @@ def test_a_personality_without_a_voice_falls_back(
     monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "user_personalities/quiet_one")
 
     assert get_session_voice(default="fallback") == "fallback"
+
+
+def test_a_corrupt_voice_overrides_file_does_not_block_saving(instance: Path) -> None:
+    """The overrides file is only stale after a save: it must not stop one."""
+    get_profile_voices_path(instance).write_text("{not json", encoding="utf-8")
+
+    save_user_personality("bard", "Be lyrical.", voice="Serena")
+
+    profile = read_profile_from_directory("bard", instance / "user_personalities" / "bard")
+    assert profile.voice == "Serena"

@@ -180,7 +180,10 @@ def save_user_personality(
         if authored_tools is not None:
             clear_profile_tool_override(selection, config.INSTANCE_PATH)
         # The authored voice is now the source of truth for this profile.
-        clear_profile_voice_override(selection, config.INSTANCE_PATH)
+        try:
+            clear_profile_voice_override(selection, config.INSTANCE_PATH)
+        except RuntimeError as exc:
+            logger.warning("Could not clear the voice override of %s: %s", selection, exc)
 
         try:
             write_profile(

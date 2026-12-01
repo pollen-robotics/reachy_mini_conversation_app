@@ -64,6 +64,7 @@ def test_a_connected_reader_with_nothing_on_it_is_empty(controller, monkeypatch)
     [
         (NfcTagSnapshot(present=True, content=None, blank=True), "blank"),
         (NfcTagSnapshot(present=True, content="written-elsewhere", blank=False), "unknown"),
+        (NfcTagSnapshot(present=True, content=None, blank=False), "unknown"),
         (NfcTagSnapshot(present=True, content=to_tag_token("default"), blank=False), "known"),
     ],
 )
@@ -337,7 +338,10 @@ def events(controller, monkeypatch):
 @pytest.mark.parametrize(
     "previous, tag, expected",
     [
-        (None, _tag("hf_pirate"), []),
+        (None, _tag("hf_pirate"), [("read", "hf_pirate")]),
+        (None, ABSENT, []),
+        (ABSENT, _tag(), []),
+        (_tag("hf_pirate"), _tag(), []),
         (ABSENT, ABSENT, []),
         (_tag("hf_pirate"), ABSENT, [("removed",)]),
         (ABSENT, _tag("hf_pirate"), [("read", "hf_pirate")]),
@@ -350,6 +354,9 @@ def events(controller, monkeypatch):
     ],
     ids=[
         "first read",
+        "first read empty",
+        "foreign data placed",
+        "foreign data in place",
         "still nothing",
         "removed",
         "placed",
@@ -486,3 +493,62 @@ def test_every_daemon_code_has_a_message(code):
     from reachy_mini_conversation_app.nfc_daemon_client import describe_write_error
 
     assert describe_write_error(code) != code
+
+
+@pytest.mark.parametrize("was_on", ["personality", "blank"])
+def test_an_accessory_taken_off_while_the_reader_was_away_is_still_a_removal(controller, events, was_on):
+    """At startup or after an outage there is no previous reading to compare with."""
+    if was_on == "personality":
+        controller._current_personality = "pirate"
+    else:
+        controller._blank_tag_active = True
+    controller._process([], None, ABSENT)
+    assert events == [("removed",)]
+
+
+@pytest.mark.parametrize("connected, offered", [(True, True), (False, False)])
+def test_the_creation_tool_is_offered_only_with_the_add_on_plugged_in(controller, monkeypatch, connected, offered):
+    """Every robot gets the driver with the daemon: only a connected reader can program an accessory."""
+    seen = []
+    monkeypatch.setattr(rfid_routes, "set_accessory_personality_tool_available", seen.append)
+    fake_reader(monkeypatch, connected=connected, error_code=None if connected else "NO_BOARD")
+    controller.connection_status()
+    assert seen == [offered]
+
+
+def test_a_new_transition_replaces_the_ones_still_queued(controller, monkeypatch):
+    """Quick swaps must not play every transition back to back."""
+    calls = []
+
+    class Manager:
+        def clear_move_queue(self):
+            calls.append("clear")
+
+        def queue_move(self, move):
+            calls.append("queue")
+
+    class Handler:
+        class deps:
+            movement_manager = Manager()
+
+    monkeypatch.setattr(rfid_routes, "EmotionQueueMove", lambda name, moves: object())
+    controller._queue_move(Handler(), object(), "switch")
+    assert calls == ["clear", "queue"]
+
+
+def test_linking_a_personality_that_does_not_exist_is_refused(controller, monkeypatch):
+    """Reads filter unknown names out anyway: writing one would only make a dead accessory."""
+    monkeypatch.setattr(rfid_routes, "list_personalities", lambda: ["default"])
+    with pytest.raises(rfid_routes.JsonRpcError):
+        controller.link_tag("user_personalities/ghost")
+
+
+def test_an_unreachable_daemon_is_not_shown_as_a_raw_error(monkeypatch):
+    """The requests error text means nothing to a user: it stays in the log."""
+
+    def boom(*a, **k):
+        raise ConnectionError("HTTPConnectionPool(host='localhost', port=8000): Max retries exceeded")
+
+    client = NfcDaemonClient()
+    monkeypatch.setattr(client._session, "get", boom)
+    assert "HTTPConnectionPool" not in client.get_status()["error"]

@@ -619,11 +619,6 @@ class LocalStream:
         register_rfid_methods(rpc, controller)
         self._rfid_controller = controller
         self._inject_rfid_into_handler()
-        # No driver means no reader on this robot, now or later: the rfid.* methods
-        # stay registered so the UI can say so, but nothing is polled.
-        if not controller.client.driver_available():
-            logger.info("No NFC driver on this robot; accessory polling disabled.")
-            return
         controller.start()
         logger.info("RFID controller initialized.")
 

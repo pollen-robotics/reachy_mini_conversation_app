@@ -1743,3 +1743,61 @@ async def test_unavailable_gesture_model_leaves_the_conversation_without_gesture
     assert "Gestures unavailable: offline and not cached" in caplog.text
     assert handler._gestures is None
     handler.deps.movement_manager.play_gesture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_session_is_reopened_by_start_up_alone(monkeypatch: Any) -> None:
+    """A personality switch closes the session; start_up reopens it, so only one ever runs."""
+    handler = _plain_handler()
+    monkeypatch.setattr(handler, "_build_realtime_client", AsyncMock(return_value=MagicMock()))
+    runs: list[int] = []
+
+    async def run_session() -> None:
+        runs.append(len(runs))
+        if len(runs) == 1:
+            handler._session_restart_requested = True
+
+    monkeypatch.setattr(handler, "_run_realtime_session", run_session)
+
+    await handler.start_up()
+
+    assert runs == [0, 1]
+    assert handler._session_restart_requested is False
+
+
+@pytest.mark.asyncio
+async def test_restart_session_opens_no_session_of_its_own(monkeypatch: Any) -> None:
+    """Opening one here as well is what ran two sessions side by side."""
+    handler = _plain_handler()
+    connection = MagicMock()
+    connection.close = AsyncMock()
+    connection.response.cancel = AsyncMock()
+    handler.connection = connection
+    handler._clear_queue = AsyncMock()
+    run = AsyncMock()
+    monkeypatch.setattr(handler, "_run_realtime_session", run)
+    handler._connected_event = MagicMock(wait=AsyncMock())
+
+    await handler._restart_session()
+
+    connection.close.assert_awaited_once()
+    run.assert_not_called()
+    assert handler._session_restart_requested is True
+
+
+@pytest.mark.asyncio
+async def test_a_second_tag_write_restarts_the_transition_watchdog(monkeypatch: Any) -> None:
+    """The first write's watchdog would otherwise cut the second pause short."""
+    handler = _plain_handler()
+    handler.connection = MagicMock()
+    monkeypatch.setattr(handler, "_cancel_responses", AsyncMock())
+    monkeypatch.setattr(handler, "_inject_system_event", AsyncMock())
+
+    await handler.inject_nfc_write_result(True)
+    first = handler._nfc_watchdog_task
+    await handler.inject_nfc_write_result(True)
+    await asyncio.sleep(0)
+
+    assert first is not None and first.cancelled()
+    assert handler._nfc_watchdog_task is not first
+    handler._nfc_watchdog_task.cancel()
