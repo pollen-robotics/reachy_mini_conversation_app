@@ -113,8 +113,7 @@ async def test_get_time_resolves_local_time_without_configuring_the_host(
     assert result["time"] == "14:00"
     assert result["utc_offset_minutes"] == 120
     assert result["time_difference_minutes"] == 420
-    assert "public IP" in result["note"]
-    assert "VPN" in result["note"]
+    assert "note" not in result
     assert len(requests) == 1
     assert str(requests[0].url) == "https://ipwho.is/?fields=success,timezone"
     assert "authorization" not in requests[0].headers
@@ -149,8 +148,8 @@ async def test_get_time_argument_takes_precedence_over_the_process_timezone(monk
 
 
 @pytest.mark.asyncio
-async def test_get_time_reuses_and_refreshes_the_located_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Local queries should share cached location until its one-hour lifetime expires."""
+async def test_get_time_caches_the_located_timezone_for_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once resolved, local queries should keep using the located timezone without further lookups."""
     _host_timezone(monkeypatch, "Europe/London")
     clock = MagicMock(return_value=1000.0)
     monkeypatch.setattr(get_time_module, "monotonic", clock)
@@ -164,16 +163,15 @@ async def test_get_time_reuses_and_refreshes_the_located_timezone(monkeypatch: p
 
     first = await tool(_deps())
     get_time_module.datetime.now.return_value = datetime(2026, 7, 1, 12, 5, tzinfo=UTC)
+    clock.return_value = 9000.0
     cached = await tool(_deps())
+
     assert first["time"] == "14:00"
     assert cached["time"] == "14:05"
     assert first["timezone"] == cached["timezone"] == "Europe/Zurich"
+    assert "note" not in first
+    assert "note" not in cached
     assert len(requests) == 1
-
-    clock.return_value = 4601.0
-    refreshed = await tool(_deps())
-    assert refreshed["timezone"] == "Asia/Tokyo"
-    assert len(requests) == 2
 
 
 @pytest.mark.asyncio
@@ -270,32 +268,8 @@ async def test_get_time_recovers_after_a_failed_lookup(monkeypatch: pytest.Monke
     recovered = await tool(_deps())
     assert recovered["timezone"] == "Europe/Zurich"
     assert recovered["time"] == "14:00"
+    assert "note" not in recovered
     assert len(requests) == len(recovered_requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_get_time_keeps_the_located_timezone_when_a_refresh_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An expired location should stay in use while its refresh fails, and the refresh should retry soon."""
-    _host_timezone(monkeypatch, "UTC")
-    clock = MagicMock(return_value=1000.0)
-    monkeypatch.setattr(get_time_module, "monotonic", clock)
-    _ip_lookup(
-        monkeypatch,
-        lambda request: httpx.Response(200, json={"success": True, "timezone": {"id": "Europe/Zurich"}}),
-    )
-    tool = get_time_module.GetTime()
-    assert (await tool(_deps()))["timezone"] == "Europe/Zurich"
-
-    failed_requests = _ip_lookup(monkeypatch, _unreachable)
-    clock.return_value = 4601.0
-    stale = await tool(_deps())
-    assert stale["timezone"] == "Europe/Zurich"
-    assert "public IP" in stale["note"]
-    assert len(failed_requests) == 1
-
-    clock.return_value = 4662.0
-    await tool(_deps())
-    assert len(failed_requests) == 2
 
 
 @pytest.mark.asyncio

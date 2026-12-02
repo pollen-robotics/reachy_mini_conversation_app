@@ -14,7 +14,6 @@ logger = logging.getLogger(__name__)
 
 _IP_TIMEZONE_URL = "https://ipwho.is/?fields=success,timezone"
 _IP_LOOKUP_TIMEOUT_S = 3.0
-_TIMEZONE_CACHE_TTL_S = 3600.0
 _TIMEZONE_RETRY_DELAY_S = 60.0
 
 
@@ -73,9 +72,9 @@ class GetTime(Tool):
     }
 
     def __init__(self) -> None:
-        """Keep timezone lookups cached and serialize concurrent requests."""
+        """Keep the resolved timezone cached and serialize concurrent requests."""
         self._located_timezone: ZoneInfo | None = None
-        self._next_lookup_at = 0.0
+        self._retry_after = 0.0
         self._lookup_lock = asyncio.Lock()
 
     async def __call__(self, deps: ToolDependencies, **kwargs: object) -> dict[str, object]:
@@ -98,34 +97,36 @@ class GetTime(Tool):
             zone = _load_timezone(process_timezone.removeprefix(":"))
             timezone_name = zone.key if zone is not None else ""
         else:
-            async with self._lookup_lock:
-                if monotonic() >= self._next_lookup_at:
-                    located_zone: ZoneInfo | None = None
-                    try:
-                        async with httpx.AsyncClient(timeout=_IP_LOOKUP_TIMEOUT_S) as client:
-                            response = await client.get(_IP_TIMEZONE_URL)
-                            response.raise_for_status()
-                            payload: object = response.json()
-                    except (httpx.HTTPError, ValueError) as exc:
-                        logger.warning("Could not resolve local timezone from the public IP: %s", exc)
-                    else:
-                        timezone = (
-                            payload.get("timezone") if isinstance(payload, dict) and payload.get("success") else None
-                        )
-                        located_name = timezone.get("id") if isinstance(timezone, dict) else None
-                        if isinstance(located_name, str):
-                            located_zone = _load_timezone(located_name)
-                        if located_zone is None:
-                            logger.warning("IP timezone lookup returned no valid IANA timezone")
-                    # A failed refresh keeps the last located timezone and retries soon.
-                    if located_zone is not None:
-                        self._located_timezone = located_zone
-                    cache_duration = _TIMEZONE_CACHE_TTL_S if located_zone is not None else _TIMEZONE_RETRY_DELAY_S
-                    self._next_lookup_at = monotonic() + cache_duration
-                zone = self._located_timezone
+            zone = self._located_timezone
+            if zone is None:
+                async with self._lookup_lock:
+                    if self._located_timezone is None and monotonic() >= self._retry_after:
+                        located_zone: ZoneInfo | None = None
+                        try:
+                            async with httpx.AsyncClient(timeout=_IP_LOOKUP_TIMEOUT_S) as client:
+                                response = await client.get(_IP_TIMEZONE_URL)
+                                response.raise_for_status()
+                                payload: object = response.json()
+                        except (httpx.HTTPError, ValueError) as exc:
+                            logger.warning("Could not resolve local timezone from the public IP: %s", exc)
+                        else:
+                            timezone = (
+                                payload.get("timezone")
+                                if isinstance(payload, dict) and payload.get("success")
+                                else None
+                            )
+                            located_name = timezone.get("id") if isinstance(timezone, dict) else None
+                            if isinstance(located_name, str):
+                                located_zone = _load_timezone(located_name)
+                            if located_zone is None:
+                                logger.warning("IP timezone lookup returned no valid IANA timezone")
+                        if located_zone is not None:
+                            self._located_timezone = located_zone
+                        else:
+                            self._retry_after = monotonic() + _TIMEZONE_RETRY_DELAY_S
+                    zone = self._located_timezone
             if zone is not None:
                 timezone_name = zone.key
-                note = "Timezone estimated from the app host's public IP; a VPN or proxy may place it elsewhere."
             else:
                 note = (
                     "Could not determine the local timezone from the public IP. This is the app host's time, "
