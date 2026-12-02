@@ -12,8 +12,9 @@ from pathlib import Path
 from collections import Counter
 from dataclasses import field, asdict, replace, dataclass
 from urllib.parse import urlsplit
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
+from dotenv import set_key, unset_key, dotenv_values
 from huggingface_hub import HfApi, SpaceInfo, get_token
 from huggingface_hub.errors import RepositoryNotFoundError
 
@@ -23,6 +24,7 @@ from reachy_mini_conversation_app.mcp_client import (
     RemoteToolSpec,
     RemoteMcpToolClient,
     RemoteMcpServerConfig,
+    redact_mcp_url,
     validate_http_mcp_url,
     apply_name_normalization,
     build_namespaced_tool_name,
@@ -176,6 +178,11 @@ class InstalledToolSpace:
     def is_custom_server(self) -> bool:
         """Whether this is an MCP server added by URL, not a Hugging Face Space."""
         return self.slug == self.mcp_url
+
+    @property
+    def name(self) -> str:
+        """Name to show and log: a Space's slug, or a custom server's alias, since its URL can hold a secret."""
+        return self.alias if self.is_custom_server else self.slug
 
 
 @dataclass(frozen=True)
@@ -343,10 +350,11 @@ def read_installed_tool_spaces(instance_path: str | Path | None) -> InstalledToo
                 )
             slug = validate_space_slug(raw_space["slug"])
             alias = normalize_space_alias(slug)
+        name = raw_space["alias"] if custom_server else slug
         if raw_space["alias"] != alias:
-            raise RuntimeError(f"Invalid installed tool space '{slug}' in {manifest_path}: alias must be '{alias}'.")
+            raise RuntimeError(f"Invalid installed tool space '{name}' in {manifest_path}: alias must be '{alias}'.")
         if slug in seen_slugs:
-            raise RuntimeError(f"Duplicate installed tool space '{slug}' found in {manifest_path}.")
+            raise RuntimeError(f"Duplicate installed tool space '{name}' found in {manifest_path}.")
         if alias in seen_aliases:
             raise RuntimeError(
                 f"Installed tool spaces manifest contains alias collision '{alias}' in {manifest_path}. "
@@ -359,7 +367,7 @@ def read_installed_tool_spaces(instance_path: str | Path | None) -> InstalledToo
         for raw_tool in raw_space["tools"]:
             if not isinstance(raw_tool, dict):
                 raise RuntimeError(
-                    f"Invalid cached tool for installed Space '{slug}' in {manifest_path}: expected an object."
+                    f"Invalid cached tool for installed Space '{name}' in {manifest_path}: expected an object."
                 )
             expected_tool_fields = {
                 "local_name",
@@ -371,7 +379,7 @@ def read_installed_tool_spaces(instance_path: str | Path | None) -> InstalledToo
             if set(raw_tool) != expected_tool_fields:
                 invalid_fields = sorted(set(raw_tool) ^ expected_tool_fields)
                 raise RuntimeError(
-                    f"Invalid cached tool for installed Space '{slug}' in {manifest_path}: missing or unknown "
+                    f"Invalid cached tool for installed Space '{name}' in {manifest_path}: missing or unknown "
                     f"fields: {', '.join(invalid_fields)}."
                 )
             if not all(
@@ -379,12 +387,12 @@ def read_installed_tool_spaces(instance_path: str | Path | None) -> InstalledToo
                 for field_name in ("local_name", "client_tool_name", "remote_name", "description")
             ):
                 raise RuntimeError(
-                    f"Invalid cached tool for installed Space '{slug}' in {manifest_path}: tool names and "
+                    f"Invalid cached tool for installed Space '{name}' in {manifest_path}: tool names and "
                     "descriptions must be strings."
                 )
             if not isinstance(raw_tool["parameters_schema"], dict):
                 raise RuntimeError(
-                    f"Invalid cached tool for installed Space '{slug}' in {manifest_path}: "
+                    f"Invalid cached tool for installed Space '{name}' in {manifest_path}: "
                     "'parameters_schema' must be an object."
                 )
 
@@ -393,15 +401,15 @@ def read_installed_tool_spaces(instance_path: str | Path | None) -> InstalledToo
             remote_name = raw_tool["remote_name"].strip()
             if not local_name.startswith(f"{alias}__") or not client_tool_name.startswith(f"{alias}__"):
                 raise RuntimeError(
-                    f"Invalid cached tool for installed Space '{slug}' in {manifest_path}: tool names must use "
+                    f"Invalid cached tool for installed Space '{name}' in {manifest_path}: tool names must use "
                     f"the '{alias}__' prefix."
                 )
             if not remote_name:
                 raise RuntimeError(
-                    f"Invalid cached tool for installed Space '{slug}' in {manifest_path}: remote_name is empty."
+                    f"Invalid cached tool for installed Space '{name}' in {manifest_path}: remote_name is empty."
                 )
             if local_name in seen_local_names or client_tool_name in seen_client_tool_names:
-                raise RuntimeError(f"Duplicate cached tool found for installed Space '{slug}' in {manifest_path}.")
+                raise RuntimeError(f"Duplicate cached tool found for installed Space '{name}' in {manifest_path}.")
             seen_local_names.add(local_name)
             seen_client_tool_names.add(client_tool_name)
             cached_tools.append(
@@ -529,6 +537,58 @@ def _is_custom_server_url(source: str) -> bool:
     return source.strip().lower().startswith(("http://", "https://"))
 
 
+def server_token_env_name(alias: str) -> str:
+    """Name the instance `.env` variable that holds a token entered on the Tools page."""
+    return f"MCP_TOKEN_{alias.upper()}"
+
+
+def _validate_server_token(token: str) -> str:
+    # The token is written to the instance .env, where a line break would start another assignment (#532).
+    if not token or any(character.isspace() or not character.isprintable() for character in token):
+        raise ValueError("A token cannot be empty or contain spaces or line breaks.")
+    return token
+
+
+def _set_instance_env_value(instance_path: str | Path, env_name: str, value: str | None) -> None:
+    env_path = Path(instance_path) / ".env"
+    if value is None:
+        if env_path.exists():
+            unset_key(env_path, env_name)
+        return
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.touch(mode=0o600, exist_ok=True)
+    set_key(env_path, env_name, value, quote_mode="always")
+
+
+def _set_process_env_value(env_name: str, value: str | None) -> None:
+    if value is None:
+        os.environ.pop(env_name, None)
+    else:
+        os.environ[env_name] = value
+
+
+def _stage_server_token(instance_path: str | Path, env_name: str, token: str) -> Callable[[], None]:
+    """Save a token for discovery and later runs, and return a function that puts back the previous value."""
+    previous_process_value = os.environ.get(env_name)
+    env_path = Path(instance_path) / ".env"
+    previous_file_value = dotenv_values(env_path).get(env_name) if env_path.exists() else None
+    _set_process_env_value(env_name, token)
+    try:
+        _set_instance_env_value(instance_path, env_name, token)
+    except OSError as exc:
+        _set_process_env_value(env_name, previous_process_value)
+        raise RuntimeError(f"Could not save the token to {env_path}: {exc}") from exc
+
+    def restore() -> None:
+        _set_process_env_value(env_name, previous_process_value)
+        try:
+            _set_instance_env_value(instance_path, env_name, previous_file_value)
+        except OSError as exc:
+            logger.warning("Could not restore %s in %s: %s", env_name, env_path, exc)
+
+    return restore
+
+
 def validate_space_slug(slug: str) -> str:
     """Validate a public HF Space slug."""
     candidate = slug.strip()
@@ -646,7 +706,7 @@ def build_remote_client(space: InstalledToolSpace) -> RemoteMcpToolClient:
         token = os.environ.get(space.token_env) if space.token_env else None
         if space.token_env and not token:
             raise ValueError(
-                f"Environment variable '{space.token_env}' holding the token for {space.slug} is not set."
+                f"Environment variable '{space.token_env}' holding the token for '{space.name}' is not set."
             )
     else:
         validate_space_mcp_url(space.mcp_url)
@@ -694,7 +754,7 @@ async def resolve_custom_server(
     try:
         remote_specs = await build_remote_client(server).list_tool_specs()
     except McpClientError as exc:
-        raise RuntimeError(f"Failed to discover MCP tools for '{validated_url}': {exc}") from exc
+        raise RuntimeError(str(exc)) from exc
     return replace(
         server,
         tools=_build_installed_tool_space_tools(slug=validated_url, alias=server.alias, remote_specs=remote_specs),
@@ -736,7 +796,7 @@ async def resolve_tool_space(slug: str) -> InstalledToolSpace:
     try:
         remote_specs = await client.list_tool_specs()
     except McpClientError as exc:
-        raise RuntimeError(f"Failed to discover MCP tools for '{validated_slug}': {exc}") from exc
+        raise RuntimeError(str(exc)) from exc
 
     return replace(
         space,
@@ -758,8 +818,13 @@ def install_tool_space(
     alias: str | None = None,
     token_env: str | None = None,
     allow_insecure_http: bool = False,
+    token: str | None = None,
 ) -> ToolSpaceInstallResult:
-    """Install or refresh one Space or custom MCP server and optionally enable its tools in a profile."""
+    """Install or refresh one Space or custom MCP server and optionally enable its tools in a profile.
+
+    A custom server's ``token`` is saved to the instance `.env` under :func:`server_token_env_name`,
+    and the manifest keeps only that variable's name.
+    """
     target_profile = profile or config.REACHY_MINI_CUSTOM_PROFILE or "default"
     if not install_only:
         try:
@@ -769,22 +834,61 @@ def install_tool_space(
                 f"Cannot enable Space tools in profile '{target_profile}': {exc}"
             ) from exc
 
+    restore_token: Callable[[], None] | None = None
     if _is_custom_server_url(slug):
+        validated_url = validate_http_mcp_url(slug.strip())
+        if token is not None:
+            if token_env:
+                raise ValueError("Give the server a token or the name of a variable holding one, not both.")
+            if instance_path is None:
+                raise ValueError(
+                    "Terminal mode has no instance .env to save a token in. Put the token in your .env and "
+                    "run 'tool-spaces add <url> --token-env <variable>'."
+                )
+            token = _validate_server_token(token)
         installed_server = next(
-            (space for space in read_installed_tool_spaces(instance_path).spaces if space.slug == slug.strip()), None
+            (space for space in read_installed_tool_spaces(instance_path).spaces if space.slug == validated_url), None
         )
         if installed_server is not None:
             # A refresh by URL alone, as the Tools page does, keeps the alias its tool IDs are built from.
             alias = alias or installed_server.alias
             token_env = token_env or installed_server.token_env
             allow_insecure_http = allow_insecure_http or installed_server.allow_insecure_http
-        resolved_space = asyncio.run(
-            resolve_custom_server(slug, alias=alias, token_env=token_env, allow_insecure_http=allow_insecure_http)
-        )
-    elif alias or token_env or allow_insecure_http:
-        raise ValueError("--alias, --token-env and --allow-insecure-http only apply to a custom MCP server URL.")
+        alias = normalize_space_alias(alias or urlsplit(validated_url).hostname or "")
+        if token is not None and instance_path is not None:
+            token_env = server_token_env_name(alias)
+            restore_token = _stage_server_token(instance_path, token_env, token)
+        try:
+            resolved_space = asyncio.run(
+                resolve_custom_server(
+                    validated_url, alias=alias, token_env=token_env, allow_insecure_http=allow_insecure_http
+                )
+            )
+        except BaseException:
+            if restore_token is not None:
+                restore_token()
+            raise
+    elif alias or token_env or allow_insecure_http or token is not None:
+        raise ValueError("An alias, a token and insecure HTTP only apply to a custom MCP server URL.")
     else:
         resolved_space = resolve_tool_space_sync(slug)
+    try:
+        return _record_installed_tool_space(
+            resolved_space, instance_path, install_only=install_only, target_profile=target_profile
+        )
+    except BaseException:
+        if restore_token is not None:
+            restore_token()
+        raise
+
+
+def _record_installed_tool_space(
+    resolved_space: InstalledToolSpace,
+    instance_path: str | Path | None,
+    *,
+    install_only: bool,
+    target_profile: str,
+) -> ToolSpaceInstallResult:
     with _MANIFEST_LOCK, profile_toolsets_transaction():
         manifest = read_installed_tool_spaces(instance_path)
         alias_conflict = next(
@@ -797,9 +901,9 @@ def install_tool_space(
         )
         if alias_conflict is not None:
             raise ToolSpaceAliasConflictError(
-                f"Cannot install '{resolved_space.slug}': its local alias '{resolved_space.alias}' conflicts with "
-                f"already-installed '{alias_conflict.slug}'. Rename one Space on Hugging Face to get a distinct alias, "
-                "or give a custom MCP server another one with --alias."
+                f"Cannot install '{resolved_space.name}': its local alias '{resolved_space.alias}' conflicts with "
+                f"already-installed '{alias_conflict.name}'. Rename one Space on Hugging Face to get a distinct alias, "
+                "or give a custom MCP server another alias."
             )
 
         refreshed = any(installed_space.slug == resolved_space.slug for installed_space in manifest.spaces)
@@ -823,7 +927,7 @@ def install_tool_space(
                 added_tool_ids = enable_profile_tools(target_profile, tool_ids, instance_path)
             except (OSError, RuntimeError, UnicodeError, ValueError) as exc:
                 raise ToolSpaceProfileUpdateError(
-                    f"Could not enable '{resolved_space.slug}' in profile '{target_profile}': {exc}"
+                    f"Could not enable '{resolved_space.name}' in profile '{target_profile}': {exc}"
                 ) from exc
             enabled_profile = target_profile
 
@@ -835,10 +939,10 @@ def install_tool_space(
                     _restore_profile_toolsets(instance_path, profile_toolsets, profile_settings_existed)
                 except (OSError, RuntimeError, UnicodeError, ValueError) as rollback_exc:
                     raise ToolSpaceProfileUpdateError(
-                        f"Could not persist '{resolved_space.slug}', and restoring the previous profile tool "
+                        f"Could not persist '{resolved_space.name}', and restoring the previous profile tool "
                         f"settings also failed: {rollback_exc}"
                     ) from rollback_exc
-            raise RuntimeError(f"Could not persist installed Tool Space '{resolved_space.slug}': {exc}") from exc
+            raise RuntimeError(f"Could not persist installed Tool Space '{resolved_space.name}': {exc}") from exc
 
     return ToolSpaceInstallResult(
         resolved_space=resolved_space,
@@ -854,17 +958,27 @@ def remove_tool_space(
     slug: str,
     instance_path: str | Path | None,
 ) -> ToolSpaceRemovalResult:
-    """Remove one installed Space or custom MCP server and disable its tools in all profiles."""
-    validated_slug = slug.strip() if _is_custom_server_url(slug) else validate_space_slug(slug)
+    """Remove one installed Space, or a custom MCP server given by URL or alias, and disable its tools."""
+    source = slug.strip()
     with _MANIFEST_LOCK, profile_toolsets_transaction():
         manifest = read_installed_tool_spaces(instance_path)
-        removed_space = next((space for space in manifest.spaces if space.slug == validated_slug), None)
+        if _is_custom_server_url(source):
+            removed_space = next((space for space in manifest.spaces if space.slug == source), None)
+            source = redact_mcp_url(source)
+        else:
+            removed_space = next(
+                (space for space in manifest.spaces if space.is_custom_server and space.alias == source), None
+            )
+            if removed_space is None:
+                source = validate_space_slug(source)
+                removed_space = next((space for space in manifest.spaces if space.slug == source), None)
         if removed_space is None:
-            raise ToolSpaceNotInstalledError(f"Space not installed: {validated_slug}")
+            raise ToolSpaceNotInstalledError(f"Space not installed: {source}")
+        validated_slug = removed_space.name
 
         updated_manifest = InstalledToolSpacesManifest(
             version=INSTALLED_TOOL_SPACES_VERSION,
-            spaces=[space for space in manifest.spaces if space.slug != validated_slug],
+            spaces=[space for space in manifest.spaces if space.slug != removed_space.slug],
             bundled_space_slugs=manifest.bundled_space_slugs,
         )
         profile_toolsets = read_profile_toolsets(instance_path)
@@ -896,6 +1010,15 @@ def remove_tool_space(
                 ) from rollback_exc
             raise RuntimeError(f"Could not persist removal of Tool Space '{validated_slug}': {exc}") from exc
 
+    page_token_env = server_token_env_name(removed_space.alias)
+    if removed_space.token_env == page_token_env:
+        _set_process_env_value(page_token_env, None)
+        if instance_path is not None:
+            try:
+                _set_instance_env_value(instance_path, page_token_env, None)
+            except OSError as exc:
+                logger.warning("Could not remove %s from the instance .env: %s", page_token_env, exc)
+
     return ToolSpaceRemovalResult(
         removed_space=removed_space,
         manifest=updated_manifest,
@@ -906,8 +1029,8 @@ def remove_tool_space(
 def format_space_tool_listing(space: InstalledToolSpace) -> str:
     """Format one installed or resolved Space for terminal output."""
     lines = [
-        f"{space.slug} ({space.alias})",
-        f"  MCP endpoint: {space.mcp_url}",
+        f"{space.name} (custom MCP server)" if space.is_custom_server else f"{space.slug} ({space.alias})",
+        f"  MCP endpoint: {redact_mcp_url(space.mcp_url)}",
     ]
     if space.tools:
         lines.append("  Tools:")
@@ -939,7 +1062,7 @@ def handle_tool_spaces_command(args: argparse.Namespace, *, instance_path: str |
             return 1
 
         action = "Refreshed" if install_result.refreshed else "Installed"
-        logger.info("%s tool source: %s", action, install_result.resolved_space.slug)
+        logger.info("%s tool source: %s", action, install_result.resolved_space.name)
         logger.info("Manifest: %s", install_result.manifest_path)
         logger.info("%s", format_space_tool_listing(install_result.resolved_space))
 
@@ -963,7 +1086,7 @@ def handle_tool_spaces_command(args: argparse.Namespace, *, instance_path: str |
             logger.error("%s", exc)
             return 1
 
-        logger.info("Removed tool source: %s", removal_result.removed_space.slug)
+        logger.info("Removed tool source: %s", removal_result.removed_space.name)
         for profile_name, disabled_tool_ids in removal_result.disabled_profiles:
             logger.info("Disabled in profile '%s': %s", profile_name, disabled_tool_ids)
         return 0

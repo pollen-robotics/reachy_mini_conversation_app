@@ -1,4 +1,5 @@
 from __future__ import annotations
+import logging
 
 import pytest
 
@@ -12,6 +13,7 @@ from reachy_mini_conversation_app.mcp_client import (
     RemoteMcpToolClient,
     RemoteMcpServerConfig,
     RemoteToolCallResponse,
+    redact_mcp_url,
     validate_http_mcp_url,
     build_namespaced_tool_name,
 )
@@ -46,6 +48,37 @@ def test_validate_http_mcp_url_rejects_plain_http_to_a_mapped_public_address() -
     """An IPv4-mapped IPv6 address is judged by the IPv4 address it carries."""
     with pytest.raises(ValueError, match="must use HTTPS"):
         validate_http_mcp_url("http://[::ffff:8.8.8.8]/mcp")
+
+
+def test_validate_http_mcp_url_rejects_a_user_name_and_password() -> None:
+    """Credentials in the URL would be shown and logged with it; a token is kept apart."""
+    with pytest.raises(ValueError, match="user name or password") as error:
+        validate_http_mcp_url("https://alice:hunter2@mcp.example.com/mcp")
+    assert "hunter2" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "redacted"),
+    [
+        ("https://mcp.example.com/mcp?key=SECRET#frag", "https://mcp.example.com/mcp"),
+        ("http://homeassistant.local:8123/api/mcp/assist", "http://homeassistant.local:8123/api/mcp/assist"),
+        ("http://[::1]:8000/mcp?token=SECRET", "http://[::1]:8000/mcp"),
+    ],
+)
+def test_redact_mcp_url_drops_the_query_and_fragment(url: str, redacted: str) -> None:
+    """Logs and messages name the server without a secret its URL may carry."""
+    assert redact_mcp_url(url) == redacted
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_setup_logger_keeps_mcp_request_urls_out_of_the_log(monkeypatch: pytest.MonkeyPatch, debug: bool) -> None:
+    """httpx2 logs each request URL at INFO, and the journal is readable on the LAN."""
+    from reachy_mini_conversation_app.utils import setup_logger
+
+    monkeypatch.setattr(logging, "basicConfig", lambda **_kwargs: None)
+    setup_logger(debug)
+
+    assert logging.getLogger("httpx2").level == logging.WARNING
 
 
 def test_server_config_sends_a_token_over_plain_http_only_when_allowed() -> None:

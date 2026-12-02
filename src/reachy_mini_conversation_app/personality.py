@@ -102,7 +102,7 @@ def available_tool_catalog() -> list[AvailableTool]:
                 catalog[tool.local_name] = {
                     "id": tool.local_name,
                     "kind": "tool_space",
-                    "source": space.slug,
+                    "source": space.name,
                     "description": tool.description,
                 }
     except (RuntimeError, ValueError) as exc:

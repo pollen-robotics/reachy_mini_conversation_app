@@ -8,10 +8,11 @@ downloading third-party Python code.
 from __future__ import annotations
 import re
 import ipaddress
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Mapping, Sequence, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import field, dataclass
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 
 if TYPE_CHECKING:
@@ -100,6 +101,8 @@ def validate_http_mcp_url(url: str) -> str:
         raise ValueError(f"Unsupported MCP URL scheme '{parsed.scheme}'. Use http:// or https://.")
     if not parsed.netloc:
         raise ValueError(f"Invalid MCP URL '{url}'. Missing host.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("An MCP URL cannot hold a user name or password. Give the server a token instead.")
 
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "http" and not _is_local_network_host(host):
@@ -142,6 +145,33 @@ def _is_timeout_mcp_error(exc: BaseException) -> bool:
     except ImportError:
         return False
     return isinstance(exc, MCPError) and getattr(exc, "code", None) == REQUEST_TIMEOUT
+
+
+def redact_mcp_url(url: str) -> str:
+    """Return the URL without user info, query or fragment, which can hold secrets, for logs and messages."""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        return "<invalid URL>"
+    if ":" in host:
+        host = f"[{host}]"
+    return urlunsplit((parsed.scheme, f"{host}:{port}" if port else host, parsed.path, "", ""))
+
+
+def _describe_failure(exc: BaseException, http_errors: Sequence[int], url: str) -> str:
+    if http_errors:
+        status = http_errors[-1]
+        try:
+            phrase = HTTPStatus(status).phrase
+        except ValueError:
+            phrase = ""
+        hint = " Check the server's token." if status in {401, 403} else ""
+        return f"the server answered HTTP {status} {phrase}".rstrip() + f".{hint}"
+    message = _describe_exception(exc)
+    # httpx error messages can quote the request URL.
+    return message.replace(url, redact_mcp_url(url))
 
 
 def _describe_exception(exc: BaseException) -> str:
@@ -335,15 +365,16 @@ class RemoteMcpToolClient:
 
     async def list_tool_specs(self) -> list[RemoteToolSpec]:
         """Discover remote tools and translate them into app-facing specs."""
+        http_errors: list[int] = []
         try:
-            async with self._connected_client() as client:
+            async with self._connected_client(http_errors) as client:
                 discovered = await self._list_all_tools(client)
         except McpDependencyError:
             raise
         except Exception as exc:
             raise McpTransportError(
-                f"Failed to discover MCP tools from '{self.server.alias}' at {self.server.url}: "
-                f"{_describe_exception(exc)}"
+                f"Failed to discover MCP tools from '{self.server.alias}' at {redact_mcp_url(self.server.url)}: "
+                f"{_describe_failure(exc, http_errors, self.server.url)}"
             ) from exc
 
         specs = [RemoteToolSpec.from_mcp_tool(self.server.alias, tool) for tool in discovered]
@@ -359,8 +390,9 @@ class RemoteMcpToolClient:
         spec = await self._resolve_tool_spec(namespaced_tool_name)
         timeout_exception = _httpx_timeout_exception_type()
 
+        http_errors: list[int] = []
         try:
-            async with self._connected_client() as client:
+            async with self._connected_client(http_errors) as client:
                 result = await client.call_tool(
                     spec.remote_name,
                     arguments=dict(arguments or {}),
@@ -379,7 +411,7 @@ class RemoteMcpToolClient:
                 ) from exc
             raise McpToolInvocationError(
                 f"Failed to call MCP tool '{namespaced_tool_name}' from '{self.server.alias}': "
-                f"{_describe_exception(exc)}"
+                f"{_describe_failure(exc, http_errors, self.server.url)}"
             ) from exc
 
         return RemoteToolCallResponse.from_call_tool_result(
@@ -410,15 +442,21 @@ class RemoteMcpToolClient:
                 return tools
 
     @asynccontextmanager
-    async def _connected_client(self) -> AsyncIterator["Client"]:
+    async def _connected_client(self, http_errors: list[int] | None = None) -> AsyncIterator["Client"]:
         client_cls, streamable_http_client = _load_mcp_sdk()
         httpx2 = _load_httpx2()
         client_timeout = max(self.server.request_timeout_s, self.server.tool_timeout_s)
+
+        # The MCP SDK reports most HTTP errors as "Server returned an error response", without the status.
+        async def _record_http_error(response: Any) -> None:
+            if http_errors is not None and response.status_code >= 400:
+                http_errors.append(response.status_code)
 
         async with httpx2.AsyncClient(
             headers=self.server.headers,
             follow_redirects=False,
             timeout=client_timeout,
+            event_hooks={"response": [_record_http_error]},
         ) as http_client:
             transport = streamable_http_client(self.server.url, http_client=http_client)
             # The default mode='auto' probes `server/discover` and falls back to the

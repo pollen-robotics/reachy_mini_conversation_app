@@ -132,10 +132,10 @@ export function buildProfileToolsSection({ signal, initialProfile = null, onProf
     for (const tool of payload.available_tools || []) {
       const key = tool.kind === "tool_space" ? `space:${tool.source}` : tool.kind;
       if (!groups.has(key)) {
-        const sourceName = /^https?:\/\//.test(tool.source)
-          ? tool.source
-          : prettifyProfileName(tool.source.split("/").at(-1));
-        let title = `Tool Space · ${sourceName}`;
+        // A Space's source is its owner/name slug; a custom MCP server's is its alias.
+        let title = tool.source.includes("/")
+          ? `Tool Space · ${prettifyProfileName(tool.source.split("/").at(-1))}`
+          : `MCP server · ${tool.source}`;
         if (tool.kind === "shared") title = "Built-in tools";
         if (tool.kind === "external") title = "External tools";
         groups.set(key, {

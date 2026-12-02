@@ -94,6 +94,8 @@ def setup_logger(debug: bool) -> logging.Logger:
     else:
         logging.getLogger("aiortc").setLevel(logging.ERROR)
         logging.getLogger("aioice").setLevel(logging.WARNING)
+    # httpx2 logs each MCP request URL at INFO, and a custom server's URL can hold a secret.
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
     return logger
 
 

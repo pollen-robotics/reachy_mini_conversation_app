@@ -193,6 +193,8 @@ async def test_remote_mcp_tool_client_discovers_calls_and_handles_timeout(
     with pytest.raises(McpTransportError, match="Failed to discover MCP tools") as discovery_error:
         await unauthorized_client.list_tool_specs()
     assert "TaskGroup" not in str(discovery_error.value)
+    assert "HTTP 401 Unauthorized. Check the server's token." in str(discovery_error.value)
+    assert "Server returned an error response" not in str(discovery_error.value)
 
 
 @pytest.mark.asyncio
@@ -221,3 +223,4 @@ async def test_remote_mcp_tool_client_call_error_names_its_cause(local_mcp_serve
     with pytest.raises(McpToolInvocationError, match="from 'gradio_docs'") as call_error:
         await client.call_tool("gradio_docs__echo_text", {"message": "hello"})
     assert "TaskGroup" not in str(call_error.value)
+    assert "HTTP 401 Unauthorized" in str(call_error.value)

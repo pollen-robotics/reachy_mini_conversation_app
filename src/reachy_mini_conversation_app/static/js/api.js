@@ -159,8 +159,9 @@ export const setGesturesEnabled = (enabled) => rpcCall("gestures.set_enabled", {
 export const setGesturesLevel = (level) => rpcCall("gestures.set_level", { level });
 
 export const listToolSpaces = () => rpcCall("tool_spaces.list");
-export const addToolSpace = (slug) =>
-  rpcCall("tool_spaces.add", { slug }, { timeoutMs: TOOL_SPACE_TIMEOUT_MS });
+/** options, for a custom MCP server only: alias, token, allow_insecure_http. */
+export const addToolSpace = (slug, options = {}) =>
+  rpcCall("tool_spaces.add", { slug, ...options }, { timeoutMs: TOOL_SPACE_TIMEOUT_MS });
 export const removeToolSpace = (slug) =>
   rpcCall("tool_spaces.remove", { slug }, { timeoutMs: TOOL_SPACE_TIMEOUT_MS });
 

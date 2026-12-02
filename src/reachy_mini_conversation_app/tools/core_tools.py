@@ -380,15 +380,15 @@ def _resolve_remote_tools(tool_names: list[str], instance_path: str | Path | Non
             logger.warning(
                 "Tools enabled from '%s' are missing from the install manifest and will be skipped: %s. "
                 "Re-run 'tool-spaces add %s' to refresh.",
-                installed_space.slug,
+                installed_space.name,
                 ", ".join(missing_tool_names),
-                installed_space.slug,
+                installed_space.name,
             )
 
         try:
             client = build_remote_client(installed_space)
         except ValueError as exc:
-            logger.warning("Skipping tools from '%s': %s", installed_space.slug, exc)
+            logger.warning("Skipping tools from '%s': %s", installed_space.name, exc)
             continue
         for remote_tool in installed_space.tools:
             if remote_tool.local_name not in enabled_tool_names:
@@ -397,7 +397,7 @@ def _resolve_remote_tools(tool_names: list[str], instance_path: str | Path | Non
             cached_tool = _LOADED_REMOTE_TOOL_CACHE.get(cache_key)
             if cached_tool is None:
                 cached_tool = RemoteMcpTool(
-                    slug=installed_space.slug,
+                    slug=installed_space.name,
                     name=remote_tool.local_name,
                     description=remote_tool.description,
                     parameters_schema=remote_tool.parameters_schema,
