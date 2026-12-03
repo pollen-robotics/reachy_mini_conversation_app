@@ -62,8 +62,71 @@ function buildToolSpacesSection({ signal, onBeforeChange, onChanged } = {}) {
     autocapitalize: "none",
     spellcheck: "false",
     enterkeyhint: "go",
-    placeholder: "owner/space-name",
+    placeholder: "owner/space-name or MCP server URL",
     class: "settings-input",
+  });
+  const aliasInput = h("input", {
+    id: "tool-server-alias",
+    type: "text",
+    name: "alias",
+    autocomplete: "off",
+    autocapitalize: "none",
+    spellcheck: "false",
+    placeholder: "From the host name",
+    class: "settings-input",
+  });
+  const tokenInput = h("input", {
+    id: "tool-server-token",
+    type: "password",
+    name: "token",
+    autocomplete: "new-password",
+    placeholder: "None",
+    class: "settings-input",
+  });
+  const insecureInput = h("input", { type: "checkbox", name: "allow_insecure_http" });
+  const serverFields = h(
+    "div",
+    { class: "settings-tool-server-fields", hidden: "hidden" },
+    h(
+      "div",
+      { class: "settings-field-row" },
+      h(
+        "div",
+        { class: "settings-field" },
+        h("label", { class: "settings-label", for: "tool-server-alias" }, "Alias"),
+        aliasInput
+      ),
+      h(
+        "div",
+        { class: "settings-field" },
+        h("label", { class: "settings-label", for: "tool-server-token" }, "Token"),
+        tokenInput
+      )
+    ),
+    h(
+      "label",
+      { class: "settings-toggle" },
+      insecureInput,
+      h(
+        "span",
+        {},
+        h("strong", {}, "Allow insecure HTTP"),
+        h(
+          "span",
+          { class: "settings-hint" },
+          "Send the token over plain HTTP, where anyone on the network can read it."
+        )
+      )
+    ),
+    h(
+      "p",
+      { class: "settings-hint" },
+      "The token is saved on the robot and sent as a bearer token. Put secrets in the token, not in the URL."
+    )
+  );
+  const isServerUrl = () => /^https?:\/\//i.test(slugInput.value.trim());
+  slugInput.addEventListener("input", () => {
+    serverFields.hidden = !isServerUrl();
   });
   const addButton = h("button", { type: "submit", class: "btn btn--primary" }, "Add Space");
   const status = h("p", { class: "settings-status", role: "status", "aria-live": "polite" });
@@ -75,12 +138,13 @@ function buildToolSpacesSection({ signal, onBeforeChange, onChanged } = {}) {
   const form = h(
     "form",
     { class: "settings-form" },
-    h("label", { class: "settings-label", for: "tool-space-slug" }, "Space"),
+    h("label", { class: "settings-label", for: "tool-space-slug" }, "Space or MCP server URL"),
     h("div", { class: "settings-tool-space-controls" }, slugInput, addButton),
+    serverFields,
     h(
       "p",
       { class: "settings-hint" },
-      "Install an MCP-compatible Hugging Face Space, then choose access per personality above."
+      "Install an MCP-compatible Hugging Face Space or a custom MCP server, then choose access per personality above."
     ),
     status
   );
@@ -99,7 +163,9 @@ function buildToolSpacesSection({ signal, onBeforeChange, onChanged } = {}) {
     busy = nextBusy;
     form.toggleAttribute("aria-busy", nextBusy);
     list.toggleAttribute("aria-busy", nextBusy);
-    slugInput.disabled = nextBusy || !editable;
+    for (const input of [slugInput, aliasInput, tokenInput, insecureInput]) {
+      input.disabled = nextBusy || !editable;
+    }
     addButton.disabled = nextBusy || !editable;
     addButton.textContent = nextBusy ? addLabel : "Add Space";
     list.querySelectorAll("button").forEach((button) => {
@@ -122,6 +188,8 @@ function buildToolSpacesSection({ signal, onBeforeChange, onChanged } = {}) {
       const toolCount = Number(space.tool_count) || 0;
       const details = [`${toolCount} ${toolCount === 1 ? "tool" : "tools"}`];
       if (space.private) details.push("Private");
+      // A custom MCP server is listed by its alias, a Space by its owner/name slug.
+      if (!space.slug.includes("/")) details.push("MCP server");
       const removeButton = h(
         "button",
         {
@@ -189,9 +257,20 @@ function buildToolSpacesSection({ signal, onBeforeChange, onChanged } = {}) {
     status.textContent = `Checking “${slug}”…`;
     setBusy(true, "Checking Space…");
     try {
-      const result = await addToolSpace(slug);
+      const options = isServerUrl()
+        ? {
+            alias: aliasInput.value.trim() || null,
+            token: tokenInput.value || null,
+            allow_insecure_http: insecureInput.checked,
+          }
+        : {};
+      const result = await addToolSpace(slug, options);
       if (signal?.aborted) return;
       slugInput.value = "";
+      aliasInput.value = "";
+      tokenInput.value = "";
+      insecureInput.checked = false;
+      serverFields.hidden = true;
       render(result);
       status.textContent = result?.message || `Added “${slug}”.`;
       await onChanged?.();

@@ -159,8 +159,9 @@ export const setGesturesEnabled = (enabled) => rpcCall("gestures.set_enabled", {
 export const setGesturesLevel = (level) => rpcCall("gestures.set_level", { level });
 
 export const listToolSpaces = () => rpcCall("tool_spaces.list");
-export const addToolSpace = (slug) =>
-  rpcCall("tool_spaces.add", { slug }, { timeoutMs: TOOL_SPACE_TIMEOUT_MS });
+/** options, for a custom MCP server only: alias, token, allow_insecure_http. */
+export const addToolSpace = (slug, options = {}) =>
+  rpcCall("tool_spaces.add", { slug, ...options }, { timeoutMs: TOOL_SPACE_TIMEOUT_MS });
 export const removeToolSpace = (slug) =>
   rpcCall("tool_spaces.remove", { slug }, { timeoutMs: TOOL_SPACE_TIMEOUT_MS });
 
@@ -190,7 +191,6 @@ const ERROR_MESSAGES = Object.freeze({
   invalid_name: "Enter a valid profile name.",
   invalid_instructions: "Enter personality instructions.",
   profile_exists: "A personality with this name already exists.",
-  invalid_tool_space_slug: "Enter a Space in owner/name format.",
   invalid_tool_selection: "One or more selected tools are no longer available.",
   unknown_profile: "That personality is no longer available.",
   missing_voice: "Choose a voice first.",

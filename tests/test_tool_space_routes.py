@@ -1,5 +1,6 @@
 """Tests for Hugging Face Space and profile-tool management methods."""
 
+import os
 import json
 import asyncio
 import threading
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from dotenv import dotenv_values
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -310,7 +312,7 @@ def test_remove_tool_space_disables_its_tools_in_every_profile(
 
 
 def test_add_tool_space_rejects_invalid_slug_without_network_access(tmp_path: Path) -> None:
-    """The UI method should only accept Hugging Face owner/Space slugs."""
+    """The UI method should reject input that is neither an owner/Space slug nor an MCP URL."""
     app = FastAPI()
     rpc = JsonRpcServer()
     register_tool_space_methods(
@@ -321,7 +323,7 @@ def test_add_tool_space_rejects_invalid_slug_without_network_access(tmp_path: Pa
     )
     rpc.mount(app)
 
-    response = _rpc_call(TestClient(app), "tool_spaces.add", {"slug": "https://example.com/mcp"})
+    response = _rpc_call(TestClient(app), "tool_spaces.add", {"slug": "not a slug"})
 
     assert response["error"]["data"]["reason"] == "invalid_tool_space_slug"
 
@@ -418,3 +420,142 @@ def test_saved_tool_change_reports_success_when_runtime_reload_fails(
 
     assert "Restart the conversation app" in response["result"]["message"]
     assert read_profile_tool_override("default", instance_path) == ["dance"]
+
+
+def test_web_install_accepts_custom_mcp_server_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Tools page installs a custom MCP server by URL, then lists it and removes it by alias, never the URL."""
+    instance_path, _ = _configure_profiles(tmp_path, monkeypatch)
+    server_url = "https://mcp.example.com/mcp?key=SECRET"
+
+    async def _resolve_custom_server(url: str, **_settings: object) -> InstalledToolSpace:
+        return InstalledToolSpace(
+            slug=url,
+            alias="mcp_example_com",
+            mcp_url=url,
+            private=False,
+            tools=[
+                InstalledToolSpaceTool(
+                    local_name="mcp_example_com__search",
+                    client_tool_name="mcp_example_com__search",
+                    remote_name="search",
+                    description="Search.",
+                    parameters_schema={"type": "object", "properties": {}},
+                )
+            ],
+        )
+
+    monkeypatch.setattr("reachy_mini_conversation_app.tool_spaces.resolve_custom_server", _resolve_custom_server)
+    client = _mount_rpc(instance_path, MagicMock(return_value=None), AsyncMock())
+
+    added = _rpc_call(client, "tool_spaces.add", {"slug": server_url})["result"]
+    assert added["spaces"] == [{"slug": "mcp_example_com", "private": False, "tool_count": 1}]
+    assert "SECRET" not in json.dumps(_rpc_call(client, "tool_spaces.list")["result"])
+    profile_tools = _rpc_call(client, "profile_tools.get", {"profile": "default"})["result"]
+    assert "SECRET" not in json.dumps(profile_tools)
+    sources = {tool["id"]: tool["source"] for tool in profile_tools["available_tools"]}
+    assert sources["mcp_example_com__search"] == "mcp_example_com"
+
+    removed = _rpc_call(client, "tool_spaces.remove", {"slug": "mcp_example_com"})["result"]
+    assert removed["spaces"] == []
+
+
+def test_web_install_saves_a_custom_server_token_in_the_instance_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token from the Tools page goes to the instance .env as MCP_TOKEN_<ALIAS>, and the manifest names only it."""
+    instance_path, _ = _configure_profiles(tmp_path, monkeypatch)
+    monkeypatch.delenv("MCP_TOKEN_HASS", raising=False)
+    server_url = "http://homeassistant.local:8123/api/mcp/assist"
+    seen_settings: dict[str, object] = {}
+
+    async def _resolve_custom_server(url: str, **settings: object) -> InstalledToolSpace:
+        seen_settings.update(settings, token=os.environ.get(str(settings["token_env"])))
+        return InstalledToolSpace(
+            slug=url,
+            alias=str(settings["alias"]),
+            mcp_url=url,
+            private=False,
+            token_env=str(settings["token_env"]),
+            allow_insecure_http=bool(settings["allow_insecure_http"]),
+        )
+
+    monkeypatch.setattr("reachy_mini_conversation_app.tool_spaces.resolve_custom_server", _resolve_custom_server)
+    client = _mount_rpc(instance_path, MagicMock(return_value=None), AsyncMock())
+
+    added = _rpc_call(
+        client,
+        "tool_spaces.add",
+        {"slug": server_url, "alias": "hass", "token": "abc.def-123", "allow_insecure_http": True},
+    )["result"]
+
+    assert added["spaces"] == [{"slug": "hass", "private": False, "tool_count": 0}]
+    assert seen_settings == {
+        "alias": "hass",
+        "token_env": "MCP_TOKEN_HASS",
+        "allow_insecure_http": True,
+        "token": "abc.def-123",
+    }
+    assert dotenv_values(instance_path / ".env") == {"MCP_TOKEN_HASS": "abc.def-123"}
+    manifest_text = (instance_path / "installed_tool_spaces.json").read_text(encoding="utf-8")
+    assert "abc.def-123" not in manifest_text
+    assert json.loads(manifest_text)["spaces"][0]["token_env"] == "MCP_TOKEN_HASS"
+
+    _rpc_call(client, "tool_spaces.remove", {"slug": "hass"})
+
+    assert dotenv_values(instance_path / ".env") == {}
+    assert "MCP_TOKEN_HASS" not in os.environ
+
+
+def test_web_refresh_with_a_rejected_token_keeps_the_previous_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refresh whose new token the server refuses puts the working token back in the .env and the process."""
+    instance_path, _ = _configure_profiles(tmp_path, monkeypatch)
+    monkeypatch.delenv("MCP_TOKEN_HASS", raising=False)
+    server_url = "http://homeassistant.local:8123/api/mcp/assist"
+
+    async def _resolve_custom_server(url: str, **settings: object) -> InstalledToolSpace:
+        if os.environ.get(str(settings["token_env"])) != "good-token":
+            raise RuntimeError("the server answered HTTP 401 Unauthorized. Check the server's token.")
+        return InstalledToolSpace(
+            slug=url,
+            alias=str(settings["alias"]),
+            mcp_url=url,
+            private=False,
+            token_env=str(settings["token_env"]),
+            allow_insecure_http=bool(settings["allow_insecure_http"]),
+        )
+
+    monkeypatch.setattr("reachy_mini_conversation_app.tool_spaces.resolve_custom_server", _resolve_custom_server)
+    client = _mount_rpc(instance_path, MagicMock(return_value=None), AsyncMock())
+    params = {"slug": server_url, "alias": "hass", "allow_insecure_http": True}
+    _rpc_call(client, "tool_spaces.add", {**params, "token": "good-token"})
+
+    response = _rpc_call(client, "tool_spaces.add", {**params, "token": "bad-token"})
+
+    assert response["error"]["data"]["reason"] == "tool_space_install_failed"
+    assert dotenv_values(instance_path / ".env") == {"MCP_TOKEN_HASS": "good-token"}
+    assert os.environ["MCP_TOKEN_HASS"] == "good-token"
+
+    _rpc_call(client, "tool_spaces.remove", {"slug": "hass"})
+
+
+@pytest.mark.parametrize("token", ["two words", "line\nINJECTED=1"])
+def test_web_install_rejects_a_token_that_would_break_the_env_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    token: str,
+) -> None:
+    """A token with a space or line break is refused before anything is written."""
+    instance_path, _ = _configure_profiles(tmp_path, monkeypatch)
+    client = _mount_rpc(instance_path, MagicMock(return_value=None), AsyncMock())
+
+    response = _rpc_call(client, "tool_spaces.add", {"slug": "https://mcp.example.com/mcp", "token": token})
+
+    assert response["error"]["data"]["reason"] == "invalid_tool_space_slug"
+    assert not (instance_path / ".env").exists()
