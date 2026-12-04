@@ -74,7 +74,7 @@ def _record_sessions(
     downloads: dict[str, str] = {}
     sessions: list[tuple[str, str, Any]] = []
 
-    def download(_repo: str, filename: str, revision: str) -> str:
+    def download(_repo: str, filename: str, revision: str, local_dir: Path | None = None) -> str:
         if failing == "download" and "extended" in filename:
             raise FileNotFoundError("offline and not cached")
         downloads[filename] = revision
@@ -103,6 +103,26 @@ def test_the_session_loads_the_model_optimized_ahead_of_time(monkeypatch: pytest
     assert sessions == [
         ("model_qint8_extended.onnx", optimized, gestures_mod.ort.GraphOptimizationLevel.ORT_DISABLE_ALL)
     ]
+
+
+def test_the_optimized_model_and_its_weights_are_plain_files_in_one_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ONNX Runtime refuses weights that resolve outside the model's folder, as the Hugging Face cache's symlinks do."""
+    folders: dict[str, Path | None] = {}
+
+    def download(_repo: str, filename: str, revision: str, local_dir: Path | None = None) -> str:
+        folders[filename] = local_dir
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", download)
+    monkeypatch.setattr(gestures_mod.ort, "InferenceSession", lambda *_args, **_kwargs: "session")
+    monkeypatch.setattr(gestures_mod, "_session", None)
+
+    gestures_mod.gesture_session()
+
+    model_dir = folders["model_qint8_extended.onnx"]
+    assert model_dir is not None and folders["model_qint8_extended.onnx.data"] == model_dir
 
 
 @pytest.mark.parametrize("failing", ["download", "session"])

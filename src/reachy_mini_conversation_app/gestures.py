@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 from numpy.typing import NDArray
+from platformdirs import user_cache_dir
 from sentencepiece import SentencePieceProcessor
 from huggingface_hub import hf_hub_download
 
@@ -72,10 +73,18 @@ def gesture_session() -> ort.InferenceSession:
             options.intra_op_num_threads = 1
             options.inter_op_num_threads = 1
             try:
+                # Plain files in one folder: ONNX Runtime refuses weights that resolve outside the model's folder,
+                # which the Hugging Face cache's symlinks do.
+                model_dir = Path(user_cache_dir("reachy_mini_conversation_app")) / "gesture-model"
                 model_path = hf_hub_download(
-                    _MODEL_REPO, "model_qint8_extended.onnx", revision=_OPTIMIZED_MODEL_REVISION
+                    _MODEL_REPO, "model_qint8_extended.onnx", revision=_OPTIMIZED_MODEL_REVISION, local_dir=model_dir
                 )
-                hf_hub_download(_MODEL_REPO, "model_qint8_extended.onnx.data", revision=_OPTIMIZED_MODEL_REVISION)
+                hf_hub_download(
+                    _MODEL_REPO,
+                    "model_qint8_extended.onnx.data",
+                    revision=_OPTIMIZED_MODEL_REVISION,
+                    local_dir=model_dir,
+                )
                 options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
                 _session = ort.InferenceSession(model_path, sess_options=options, providers=["CPUExecutionProvider"])
             except Exception as exc:  # ONNX Runtime's errors share no narrower base class
