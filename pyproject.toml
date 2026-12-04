@@ -30,7 +30,7 @@ dependencies = [
 
     #Reachy mini
     "reachy_mini_dances_library",
-    "reachy-mini>=1.11.0",
+    "reachy-mini==1.16.0rc1",
     "mcp>=2.0,<3",
     "mcp-types>=2.0,<3",
     "httpx2>=2.5.0",
