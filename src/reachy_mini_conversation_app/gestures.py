@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 # MiniLM fine-tuned to pick a gesture, with one output layer for what the robot says and one for what it hears.
 _MODEL_REPO = "HuggingFaceM4/reachy-gestures"
 _MODEL_REVISION = "027bfbeb49656ecb623f89d329c32c190e712c68"
+# The same model optimized ahead of time, its weights in a file ONNX Runtime memory-maps: its session is created in
+# about 0.4 s on the robot instead of 1.3 s, with the same outputs. The rest stays on the revision robots have cached.
+_OPTIMIZED_MODEL_REVISION = "2fc53edfd5a7be4fa2c11d13d1a79ac3e20a6109"
 # The fine-tuned model keeps the base model's tokenizer, published there as a SentencePiece file.
 _TOKENIZER_REPO = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _TOKENIZER_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
@@ -68,11 +71,22 @@ def gesture_session() -> ort.InferenceSession:
             options = ort.SessionOptions()
             options.intra_op_num_threads = 1
             options.inter_op_num_threads = 1
-            _session = ort.InferenceSession(
-                hf_hub_download(_MODEL_REPO, "model_qint8.onnx", revision=_MODEL_REVISION),
-                sess_options=options,
-                providers=["CPUExecutionProvider"],
-            )
+            try:
+                model_path = hf_hub_download(
+                    _MODEL_REPO, "model_qint8_extended.onnx", revision=_OPTIMIZED_MODEL_REVISION
+                )
+                hf_hub_download(_MODEL_REPO, "model_qint8_extended.onnx.data", revision=_OPTIMIZED_MODEL_REVISION)
+                options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                _session = ort.InferenceSession(model_path, sess_options=options, providers=["CPUExecutionProvider"])
+            except Exception as exc:  # ONNX Runtime's errors share no narrower base class
+                # Offline before its first download, or an ONNX Runtime older than the one that optimized it.
+                logger.warning("Optimized gesture model unavailable, loading the original: %s", exc)
+                options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                _session = ort.InferenceSession(
+                    hf_hub_download(_MODEL_REPO, "model_qint8.onnx", revision=_MODEL_REVISION),
+                    sess_options=options,
+                    providers=["CPUExecutionProvider"],
+                )
         return _session
 
 

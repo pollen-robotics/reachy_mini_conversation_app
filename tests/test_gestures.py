@@ -63,6 +63,63 @@ def recorded_move_names(monkeypatch: pytest.MonkeyPatch, model_files: None) -> l
     return move_names
 
 
+class _OldOnnxRuntimeError(Exception):
+    """ONNX Runtime's own errors derive from Exception alone."""
+
+
+def _record_sessions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failing: str | None
+) -> list[tuple[str, str, Any]]:
+    """Record which file and revision each session is created from; ``failing`` names a step that raises."""
+    downloads: dict[str, str] = {}
+    sessions: list[tuple[str, str, Any]] = []
+
+    def download(_repo: str, filename: str, revision: str) -> str:
+        if failing == "download" and "extended" in filename:
+            raise FileNotFoundError("offline and not cached")
+        downloads[filename] = revision
+        return str(tmp_path / filename)
+
+    def create(path: str, sess_options: Any, providers: list[str]) -> str:
+        if failing == "session" and "extended" in path:
+            raise _OldOnnxRuntimeError("unknown contrib op")
+        name = Path(path).name
+        sessions.append((name, downloads[name], sess_options.graph_optimization_level))
+        return "session"
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", download)
+    monkeypatch.setattr(gestures_mod.ort, "InferenceSession", create)
+    monkeypatch.setattr(gestures_mod, "_session", None)
+    return sessions
+
+
+def test_the_session_loads_the_model_optimized_ahead_of_time(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Its graph is not optimized again: that is most of what creating the session costs."""
+    sessions = _record_sessions(monkeypatch, tmp_path, failing=None)
+
+    assert gestures_mod.gesture_session() == "session"
+
+    optimized = gestures_mod._OPTIMIZED_MODEL_REVISION
+    assert sessions == [
+        ("model_qint8_extended.onnx", optimized, gestures_mod.ort.GraphOptimizationLevel.ORT_DISABLE_ALL)
+    ]
+
+
+@pytest.mark.parametrize("failing", ["download", "session"])
+def test_robots_that_cannot_use_the_optimized_model_load_the_original(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture, failing: str
+) -> None:
+    """Offline before its first download, or with an older ONNX Runtime, the cached original still gives gestures."""
+    sessions = _record_sessions(monkeypatch, tmp_path, failing=failing)
+    caplog.set_level(logging.WARNING, logger=gestures_mod.__name__)
+
+    assert gestures_mod.gesture_session() == "session"
+
+    original = gestures_mod._MODEL_REVISION
+    assert sessions == [("model_qint8.onnx", original, gestures_mod.ort.GraphOptimizationLevel.ORT_ENABLE_ALL)]
+    assert "Optimized gesture model unavailable, loading the original" in caplog.text
+
+
 def test_match_picks_the_move_the_model_scores_highest(recorded_move_names: list[str]) -> None:
     """What the robot says and what it hears go through their own output layers."""
     gestures = GestureLibrary()
