@@ -1,9 +1,11 @@
 import re
 import json
 import logging
+import threading
 from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
+from unittest.mock import MagicMock
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -163,6 +165,22 @@ def test_startup_creates_the_session_only_from_files_already_on_disk(
     assert local_only and all(local_only)
     assert created == (["model_qint8_extended.onnx"] if on_disk else [])
     assert ("it loads after the greeting" in caplog.text) is not on_disk
+
+
+def test_startup_does_not_wait_for_a_download_in_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A download after the greeting can stall; a conversation restarting meanwhile must still start."""
+    monkeypatch.setattr(gestures_mod, "_session", None)
+    monkeypatch.setattr(gestures_mod, "_session_lock", threading.Lock())
+    created = MagicMock()
+    monkeypatch.setattr(gestures_mod, "_optimized_session", created)
+    gestures_mod._session_lock.acquire()  # gesture_session() is downloading in another thread
+    try:
+        finished = threading.Event()
+        threading.Thread(target=lambda: (gestures_mod.prepare_gesture_session(), finished.set()), daemon=True).start()
+        assert finished.wait(1.0)
+    finally:
+        gestures_mod._session_lock.release()
+    created.assert_not_called()
 
 
 def test_gesture_files_are_downloaded_without_a_token(

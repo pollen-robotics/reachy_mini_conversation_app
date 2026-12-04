@@ -101,12 +101,17 @@ def prepare_gesture_session() -> None:
     download: without the files, the session is created when the gestures load after the greeting.
     """
     global _session
-    with _session_lock:
+    # Held by gesture_session() while it downloads, which can take minutes or stall: a conversation restarting
+    # meanwhile must not wait for it.
+    if not _session_lock.acquire(blocking=False):
+        return
+    try:
         if _session is None:
-            try:
-                _session = _optimized_session(local_files_only=True)
-            except Exception as exc:  # ONNX Runtime's errors share no narrower base class
-                logger.info("Gesture model not ready at startup; it loads after the greeting: %s", exc)
+            _session = _optimized_session(local_files_only=True)
+    except Exception as exc:  # ONNX Runtime's errors share no narrower base class
+        logger.info("Gesture model not ready at startup; it loads after the greeting: %s", exc)
+    finally:
+        _session_lock.release()
 
 
 def gesture_session() -> ort.InferenceSession:
