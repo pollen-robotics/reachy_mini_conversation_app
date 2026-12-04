@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 import reachy_mini_conversation_app.gestures as gestures_mod
 import reachy_mini_conversation_app.dance_emotion_moves as dance_emotion_moves_mod
@@ -331,9 +332,31 @@ def test_play_emotion_and_gestures_share_one_emotions_library(monkeypatch: pytes
     loads: list[str] = []
     monkeypatch.setattr(dance_emotion_moves_mod, "_emotions_library", None)
     monkeypatch.setattr(dance_emotion_moves_mod, "RecordedMoves", lambda dataset: loads.append(dataset) or object())
+    monkeypatch.setattr(dance_emotion_moves_mod, "snapshot_download", lambda *_args, **_kwargs: "cached")
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         libraries = list(pool.map(lambda _: dance_emotion_moves_mod.emotions_library(), range(8)))
 
     assert loads == ["pollen-robotics/reachy-mini-emotions-library"]
     assert all(library is libraries[0] for library in libraries)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_the_emotions_dataset_is_downloaded_without_a_token(monkeypatch: pytest.MonkeyPatch, cached: bool) -> None:
+    """It is public, and a stored token that has expired makes the Hub refuse every download."""
+    downloads: list[dict[str, Any]] = []
+
+    def download(_dataset: str, **kwargs: Any) -> str:
+        if kwargs.get("local_files_only") and not cached:
+            raise LocalEntryNotFoundError("not cached")
+        downloads.append(kwargs)
+        return "cached"
+
+    monkeypatch.setattr(dance_emotion_moves_mod, "_emotions_library", None)
+    monkeypatch.setattr(dance_emotion_moves_mod, "snapshot_download", download)
+    monkeypatch.setattr(dance_emotion_moves_mod, "RecordedMoves", lambda _dataset: "library")
+
+    assert dance_emotion_moves_mod.emotions_library() == "library"
+
+    network = [kwargs for kwargs in downloads if not kwargs.get("local_files_only")]
+    assert network == ([] if cached else [{"repo_type": "dataset", "token": False}])
