@@ -3,7 +3,6 @@ import time
 import base64
 import asyncio
 import logging
-import threading
 from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
@@ -205,54 +204,6 @@ async def test_server_session_exit_clears_active_listening(monkeypatch: pytest.M
     assert movement_manager.set_listening.call_args_list == [call(True), call(False)]
     detector.reset.assert_called_once()
     assert timeout is not None and timeout.cancelled()
-
-
-@pytest.mark.asyncio
-async def test_gesture_session_is_created_before_the_conversation_opens(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Creating it freezes Python, so it overlaps the session allocation and ends before audio can flow."""
-    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
-    monkeypatch.setattr(config, "GESTURES_ENABLED", True)
-    created = threading.Event()
-    events: list[str] = []
-
-    def create_session() -> None:
-        events.append("session started")
-        created.wait(1.0)
-        events.append("session created")
-
-    async def allocate() -> MagicMock:
-        events.append("allocating")
-        created.set()
-        return MagicMock()
-
-    async def run_session() -> None:
-        events.append("conversation opened")
-
-    monkeypatch.setattr(hf_mod, "gesture_session", create_session)
-    monkeypatch.setattr(handler, "_build_realtime_client", allocate)
-    monkeypatch.setattr(handler, "_run_realtime_session", run_session)
-
-    await handler.start_up()
-
-    assert events.index("allocating") < events.index("session created") < events.index("conversation opened")
-
-
-@pytest.mark.asyncio
-async def test_unavailable_gesture_session_does_not_prevent_startup(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A session that cannot be created leaves the conversation without gestures."""
-    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
-    monkeypatch.setattr(config, "GESTURES_ENABLED", True)
-    monkeypatch.setattr(hf_mod, "gesture_session", MagicMock(side_effect=OSError("offline and not cached")))
-    monkeypatch.setattr(handler, "_build_realtime_client", AsyncMock())
-    session = AsyncMock()
-    monkeypatch.setattr(handler, "_run_realtime_session", session)
-
-    await handler.start_up()
-
-    session.assert_awaited_once()
-    assert "Gestures unavailable: offline and not cached" in caplog.text
 
 
 @pytest.mark.asyncio

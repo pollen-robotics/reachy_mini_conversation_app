@@ -267,12 +267,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if config.GESTURES_ENABLED and self._gestures_loading is None:
             self._gestures_loading = asyncio.create_task(self._load_gestures())
 
-    async def _create_gesture_session(self) -> None:
-        try:
-            await asyncio.to_thread(gesture_session)
-        except Exception as exc:
-            logger.warning("Gestures unavailable: %s", exc)
-
     async def _load_gestures(self) -> None:
         # The model's session was created before the conversation started. Reading the recorded moves still holds
         # Python's interpreter lock in short bursts, which can cut audio playing then. The conversation does not wait.
@@ -872,14 +866,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except Exception as exc:
                 logger.warning("Local VAD unavailable; using server VAD for movement: %s", exc)
                 self.paced_playback = False
-        # The gesture model's session freezes Python while it is created: that happens while the session is allocated
-        # over the network, and is done before the conversation can listen or speak.
-        gesture_session_ready = (
-            asyncio.create_task(self._create_gesture_session()) if config.GESTURES_ENABLED else None
-        )
+        if config.GESTURES_ENABLED:
+            try:
+                await asyncio.to_thread(gesture_session)
+            except Exception as exc:
+                logger.warning("Gestures unavailable: %s", exc)
         self.client = await self._build_realtime_client()
-        if gesture_session_ready is not None:
-            await gesture_session_ready
 
         self._session_restart_requested = False
         max_attempts = 3
