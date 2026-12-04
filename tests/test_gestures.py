@@ -74,7 +74,14 @@ def _record_sessions(
     downloads: dict[str, str] = {}
     sessions: list[tuple[str, str, Any]] = []
 
-    def download(_repo: str, filename: str, revision: str, local_dir: Path | None = None, token: bool = True) -> str:
+    def download(
+        _repo: str,
+        filename: str,
+        revision: str,
+        local_dir: Path | None = None,
+        local_files_only: bool = False,
+        token: bool = True,
+    ) -> str:
         if failing == "download" and "extended" in filename:
             raise FileNotFoundError("offline and not cached")
         downloads[filename] = revision
@@ -111,7 +118,14 @@ def test_the_optimized_model_and_its_weights_are_plain_files_in_one_folder(
     """ONNX Runtime refuses weights that resolve outside the model's folder, as the Hugging Face cache's symlinks do."""
     folders: dict[str, Path | None] = {}
 
-    def download(_repo: str, filename: str, revision: str, local_dir: Path | None = None, token: bool = True) -> str:
+    def download(
+        _repo: str,
+        filename: str,
+        revision: str,
+        local_dir: Path | None = None,
+        local_files_only: bool = False,
+        token: bool = True,
+    ) -> str:
         folders[filename] = local_dir
         return str(tmp_path / filename)
 
@@ -123,6 +137,32 @@ def test_the_optimized_model_and_its_weights_are_plain_files_in_one_folder(
 
     model_dir = folders["model_qint8_extended.onnx"]
     assert model_dir is not None and folders["model_qint8_extended.onnx.data"] == model_dir
+
+
+@pytest.mark.parametrize("on_disk", [True, False])
+def test_startup_creates_the_session_only_from_files_already_on_disk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture, on_disk: bool
+) -> None:
+    """A first download can take minutes; the session is then created after the greeting, not before it."""
+    local_only: list[bool] = []
+    created: list[str] = []
+
+    def download(_repo: str, filename: str, local_files_only: bool = False, **_kwargs: Any) -> str:
+        local_only.append(local_files_only)
+        if not on_disk:
+            raise FileNotFoundError("not on disk")
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", download)
+    monkeypatch.setattr(gestures_mod.ort, "InferenceSession", lambda path, **_kwargs: created.append(Path(path).name))
+    monkeypatch.setattr(gestures_mod, "_session", None)
+    caplog.set_level(logging.INFO, logger=gestures_mod.__name__)
+
+    gestures_mod.prepare_gesture_session()
+
+    assert local_only and all(local_only)
+    assert created == (["model_qint8_extended.onnx"] if on_disk else [])
+    assert ("it loads after the greeting" in caplog.text) is not on_disk
 
 
 def test_gesture_files_are_downloaded_without_a_token(

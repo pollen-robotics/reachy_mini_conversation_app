@@ -61,45 +61,67 @@ class GestureMove(EmotionQueueMove):
         return super().evaluate(t)
 
 
-def gesture_session() -> ort.InferenceSession:
-    """Return the gesture model's session, created once and shared by every conversation.
+def _session_options() -> ort.SessionOptions:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    return options
 
-    Creating it holds Python's interpreter lock for about a second on the robot, freezing every other Python thread,
-    the microphone and the speaker included, so the app creates it before the conversation starts.
+
+def _optimized_session(local_files_only: bool) -> ort.InferenceSession:
+    # Plain files in one folder: ONNX Runtime refuses weights that resolve outside the model's folder, which the
+    # Hugging Face cache's symlinks do.
+    model_dir = Path(user_cache_dir("reachy_mini_conversation_app")) / "gesture-model"
+    model_path = hf_hub_download(
+        _MODEL_REPO,
+        "model_qint8_extended.onnx",
+        revision=_OPTIMIZED_MODEL_REVISION,
+        local_dir=model_dir,
+        local_files_only=local_files_only,
+        token=False,
+    )
+    hf_hub_download(
+        _MODEL_REPO,
+        "model_qint8_extended.onnx.data",
+        revision=_OPTIMIZED_MODEL_REVISION,
+        local_dir=model_dir,
+        local_files_only=local_files_only,
+        token=False,
+    )
+    options = _session_options()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    return ort.InferenceSession(model_path, sess_options=options, providers=["CPUExecutionProvider"])
+
+
+def prepare_gesture_session() -> None:
+    """Create the gesture model's session now if the optimized model is already on disk.
+
+    Creating it holds Python's interpreter lock for a moment on the robot, freezing every other Python thread, the
+    microphone and the speaker included, so the app does it before the conversation starts. Startup never waits for a
+    download: without the files, the session is created when the gestures load after the greeting.
     """
     global _session
     with _session_lock:
         if _session is None:
-            options = ort.SessionOptions()
-            options.intra_op_num_threads = 1
-            options.inter_op_num_threads = 1
             try:
-                # Plain files in one folder: ONNX Runtime refuses weights that resolve outside the model's folder,
-                # which the Hugging Face cache's symlinks do.
-                model_dir = Path(user_cache_dir("reachy_mini_conversation_app")) / "gesture-model"
-                model_path = hf_hub_download(
-                    _MODEL_REPO,
-                    "model_qint8_extended.onnx",
-                    revision=_OPTIMIZED_MODEL_REVISION,
-                    local_dir=model_dir,
-                    token=False,
-                )
-                hf_hub_download(
-                    _MODEL_REPO,
-                    "model_qint8_extended.onnx.data",
-                    revision=_OPTIMIZED_MODEL_REVISION,
-                    local_dir=model_dir,
-                    token=False,
-                )
-                options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-                _session = ort.InferenceSession(model_path, sess_options=options, providers=["CPUExecutionProvider"])
+                _session = _optimized_session(local_files_only=True)
+            except Exception as exc:  # ONNX Runtime's errors share no narrower base class
+                logger.info("Gesture model not ready at startup; it loads after the greeting: %s", exc)
+
+
+def gesture_session() -> ort.InferenceSession:
+    """Return the gesture model's session, created once and shared by every conversation."""
+    global _session
+    with _session_lock:
+        if _session is None:
+            try:
+                _session = _optimized_session(local_files_only=False)
             except Exception as exc:  # ONNX Runtime's errors share no narrower base class
                 # Offline before its first download, or an ONNX Runtime older than the one that optimized it.
                 logger.warning("Optimized gesture model unavailable, loading the original: %s", exc)
-                options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                 _session = ort.InferenceSession(
                     hf_hub_download(_MODEL_REPO, "model_qint8.onnx", revision=_MODEL_REVISION, token=False),
-                    sess_options=options,
+                    sess_options=_session_options(),
                     providers=["CPUExecutionProvider"],
                 )
         return _session

@@ -212,7 +212,7 @@ async def test_gesture_session_is_created_before_the_conversation_opens(monkeypa
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
     monkeypatch.setattr(config, "GESTURES_ENABLED", True)
     events: list[str] = []
-    monkeypatch.setattr(hf_mod, "gesture_session", lambda: events.append("gesture session created"))
+    monkeypatch.setattr(hf_mod, "prepare_gesture_session", lambda: events.append("gesture session created"))
     monkeypatch.setattr(handler, "_build_realtime_client", AsyncMock())
 
     async def run_session() -> None:
@@ -223,24 +223,6 @@ async def test_gesture_session_is_created_before_the_conversation_opens(monkeypa
     await handler.start_up()
 
     assert events == ["gesture session created", "conversation opened"]
-
-
-@pytest.mark.asyncio
-async def test_unavailable_gesture_session_does_not_prevent_startup(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A session that cannot be created leaves the conversation without gestures."""
-    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
-    monkeypatch.setattr(config, "GESTURES_ENABLED", True)
-    monkeypatch.setattr(hf_mod, "gesture_session", MagicMock(side_effect=OSError("offline and not cached")))
-    monkeypatch.setattr(handler, "_build_realtime_client", AsyncMock())
-    session = AsyncMock()
-    monkeypatch.setattr(handler, "_run_realtime_session", session)
-
-    await handler.start_up()
-
-    session.assert_awaited_once()
-    assert "Gestures unavailable: offline and not cached" in caplog.text
 
 
 @pytest.mark.asyncio

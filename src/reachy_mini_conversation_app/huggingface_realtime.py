@@ -46,7 +46,7 @@ from reachy_mini_conversation_app.prompts import (
     get_session_instructions,
     get_session_greeting_prompt,
 )
-from reachy_mini_conversation_app.gestures import GestureKind, GestureLibrary, gesture_session
+from reachy_mini_conversation_app.gestures import GestureKind, GestureLibrary, prepare_gesture_session
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
@@ -867,10 +867,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 logger.warning("Local VAD unavailable; using server VAD for movement: %s", exc)
                 self.paced_playback = False
         if config.GESTURES_ENABLED:
-            try:
-                await asyncio.to_thread(gesture_session)
-            except Exception as exc:
-                logger.warning("Gestures unavailable: %s", exc)
+            await asyncio.to_thread(prepare_gesture_session)
         self.client = await self._build_realtime_client()
 
         self._session_restart_requested = False
