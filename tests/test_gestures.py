@@ -74,7 +74,7 @@ def _record_sessions(
     downloads: dict[str, str] = {}
     sessions: list[tuple[str, str, Any]] = []
 
-    def download(_repo: str, filename: str, revision: str, local_dir: Path | None = None) -> str:
+    def download(_repo: str, filename: str, revision: str, local_dir: Path | None = None, token: bool = True) -> str:
         if failing == "download" and "extended" in filename:
             raise FileNotFoundError("offline and not cached")
         downloads[filename] = revision
@@ -111,7 +111,7 @@ def test_the_optimized_model_and_its_weights_are_plain_files_in_one_folder(
     """ONNX Runtime refuses weights that resolve outside the model's folder, as the Hugging Face cache's symlinks do."""
     folders: dict[str, Path | None] = {}
 
-    def download(_repo: str, filename: str, revision: str, local_dir: Path | None = None) -> str:
+    def download(_repo: str, filename: str, revision: str, local_dir: Path | None = None, token: bool = True) -> str:
         folders[filename] = local_dir
         return str(tmp_path / filename)
 
@@ -123,6 +123,25 @@ def test_the_optimized_model_and_its_weights_are_plain_files_in_one_folder(
 
     model_dir = folders["model_qint8_extended.onnx"]
     assert model_dir is not None and folders["model_qint8_extended.onnx.data"] == model_dir
+
+
+def test_gesture_files_are_downloaded_without_a_token(
+    recorded_move_names: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The repos are public, and a stored token that has expired makes the Hub refuse every download."""
+    tokens: dict[str, object] = {}
+    fake_download = gestures_mod.hf_hub_download
+
+    def download(repo: str, filename: str, **kwargs: Any) -> str:
+        tokens[filename] = kwargs.pop("token", "not given")
+        kwargs.pop("local_dir", None)
+        return str(fake_download(repo, filename, **kwargs))
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", download)
+
+    GestureLibrary()
+
+    assert tokens and all(token is False for token in tokens.values()), tokens
 
 
 @pytest.mark.parametrize("failing", ["download", "session"])

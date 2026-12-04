@@ -27,6 +27,7 @@ _OPTIMIZED_MODEL_REVISION = "2fc53edfd5a7be4fa2c11d13d1a79ac3e20a6109"
 # The fine-tuned model keeps the base model's tokenizer, published there as a SentencePiece file.
 _TOKENIZER_REPO = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _TOKENIZER_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
+# These repos are public: downloads send no token, since one that has expired makes the Hub refuse them.
 _MAX_TOKENS = 64  # the length the model was trained on
 _EMBEDDING_SCALE = 10.0  # the output layers read the normalized sentence embedding at this scale
 _MAX_GESTURE_SECONDS = 3.0
@@ -77,13 +78,18 @@ def gesture_session() -> ort.InferenceSession:
                 # which the Hugging Face cache's symlinks do.
                 model_dir = Path(user_cache_dir("reachy_mini_conversation_app")) / "gesture-model"
                 model_path = hf_hub_download(
-                    _MODEL_REPO, "model_qint8_extended.onnx", revision=_OPTIMIZED_MODEL_REVISION, local_dir=model_dir
+                    _MODEL_REPO,
+                    "model_qint8_extended.onnx",
+                    revision=_OPTIMIZED_MODEL_REVISION,
+                    local_dir=model_dir,
+                    token=False,
                 )
                 hf_hub_download(
                     _MODEL_REPO,
                     "model_qint8_extended.onnx.data",
                     revision=_OPTIMIZED_MODEL_REVISION,
                     local_dir=model_dir,
+                    token=False,
                 )
                 options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
                 _session = ort.InferenceSession(model_path, sess_options=options, providers=["CPUExecutionProvider"])
@@ -92,7 +98,7 @@ def gesture_session() -> ort.InferenceSession:
                 logger.warning("Optimized gesture model unavailable, loading the original: %s", exc)
                 options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                 _session = ort.InferenceSession(
-                    hf_hub_download(_MODEL_REPO, "model_qint8.onnx", revision=_MODEL_REVISION),
+                    hf_hub_download(_MODEL_REPO, "model_qint8.onnx", revision=_MODEL_REVISION, token=False),
                     sess_options=options,
                     providers=["CPUExecutionProvider"],
                 )
@@ -107,13 +113,17 @@ class GestureLibrary:
         started = time.perf_counter()
         self._session = gesture_session()
         self._tokenizer = SentencePieceProcessor(
-            model_file=hf_hub_download(_TOKENIZER_REPO, "sentencepiece.bpe.model", revision=_TOKENIZER_REVISION)
+            model_file=hf_hub_download(
+                _TOKENIZER_REPO, "sentencepiece.bpe.model", revision=_TOKENIZER_REVISION, token=False
+            )
         )
-        with np.load(hf_hub_download(_MODEL_REPO, "gesture_heads.npz", revision=_MODEL_REVISION)) as heads:
+        with np.load(
+            hf_hub_download(_MODEL_REPO, "gesture_heads.npz", revision=_MODEL_REVISION, token=False)
+        ) as heads:
             self._heads: dict[GestureKind, tuple[NDArray[np.float32], NDArray[np.float32]]] = {
                 kind: (heads[f"{kind}_weight"], heads[f"{kind}_bias"]) for kind in ("say", "react")
             }
-        labels_path = Path(hf_hub_download(_MODEL_REPO, "gesture_labels.json", revision=_MODEL_REVISION))
+        labels_path = Path(hf_hub_download(_MODEL_REPO, "gesture_labels.json", revision=_MODEL_REVISION, token=False))
         labels = json.loads(labels_path.read_text(encoding="utf-8"))
         self._recorded_moves = emotions_library()
         available_moves = set(self._recorded_moves.list_moves())
