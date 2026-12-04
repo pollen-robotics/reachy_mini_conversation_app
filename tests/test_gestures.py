@@ -139,6 +139,8 @@ def test_the_optimized_model_and_its_weights_are_plain_files_in_one_folder(
 
     model_dir = folders["model_qint8_extended.onnx"]
     assert model_dir is not None and folders["model_qint8_extended.onnx.data"] == model_dir
+    # Offline, a folder holding another revision's file would hand that file back.
+    assert model_dir.name == gestures_mod._OPTIMIZED_MODEL_REVISION
 
 
 @pytest.mark.parametrize("on_disk", [True, False])

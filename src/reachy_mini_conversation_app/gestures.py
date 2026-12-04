@@ -70,8 +70,9 @@ def _session_options() -> ort.SessionOptions:
 
 def _optimized_session(local_files_only: bool) -> ort.InferenceSession:
     # Plain files in one folder: ONNX Runtime refuses weights that resolve outside the model's folder, which the
-    # Hugging Face cache's symlinks do.
-    model_dir = Path(user_cache_dir("reachy_mini_conversation_app")) / "gesture-model"
+    # Hugging Face cache's symlinks do. One folder per revision: offline, a download into a folder holding another
+    # revision's file returns that file instead of failing.
+    model_dir = Path(user_cache_dir("reachy_mini_conversation_app")) / "gesture-model" / _OPTIMIZED_MODEL_REVISION
     model_path = hf_hub_download(
         _MODEL_REPO,
         "model_qint8_extended.onnx",
