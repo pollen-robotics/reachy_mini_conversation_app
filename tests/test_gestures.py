@@ -144,30 +144,116 @@ def test_the_optimized_model_and_its_weights_are_plain_files_in_one_folder(
     assert model_dir.name == gestures_mod._OPTIMIZED_MODEL_REVISION
 
 
-@pytest.mark.parametrize("on_disk", [True, False])
-def test_startup_creates_the_session_only_from_files_already_on_disk(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture, on_disk: bool
-) -> None:
-    """A first download can take minutes; the session is then created after the greeting, not before it."""
-    local_only: list[bool] = []
+_OPTIMIZED = gestures_mod._OPTIMIZED_MODEL_FILES
+_ORIGINAL = gestures_mod._ORIGINAL_MODEL_FILE
+
+
+def _startup_with(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, optimized_files: tuple[str, ...], original_cached: bool
+) -> tuple[list[str], list[str]]:
+    """Put some of the optimized model's finished files on disk, and maybe the original in the Hub cache.
+
+    Returns the files sessions were created from and the downloads attempted, which startup must never make.
+    """
+    model_dir = gestures_mod._optimized_model_dir()
+    model_dir.mkdir(parents=True)
+    for filename in optimized_files:
+        (model_dir / filename).write_bytes(b"onnx")
     created: list[str] = []
+    downloads: list[str] = []
 
-    def download(_repo: str, filename: str, local_files_only: bool = False, **_kwargs: Any) -> str:
-        local_only.append(local_files_only)
-        if not on_disk:
-            raise FileNotFoundError("not on disk")
-        return str(tmp_path / filename)
+    def cached(repo: str, filename: str, revision: str) -> str | None:
+        assert (repo, filename, revision) == (gestures_mod._MODEL_REPO, _ORIGINAL, gestures_mod._MODEL_REVISION)
+        return str(tmp_path / "hub" / filename) if original_cached else None
 
-    monkeypatch.setattr(gestures_mod, "hf_hub_download", download)
-    monkeypatch.setattr(gestures_mod.ort, "InferenceSession", lambda path, **_kwargs: created.append(Path(path).name))
-    monkeypatch.setattr(gestures_mod, "_session", None)
-    caplog.set_level(logging.INFO, logger=gestures_mod.__name__)
+    monkeypatch.setattr(gestures_mod, "try_to_load_from_cache", cached)
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", lambda _repo, filename, **_kwargs: downloads.append(filename))
+    monkeypatch.setattr(
+        gestures_mod.ort, "InferenceSession", lambda path, **_kwargs: created.append(Path(path).name) or "session"
+    )
+    return created, downloads
+
+
+@pytest.mark.parametrize(
+    "optimized_files, original_cached, loaded",
+    [
+        pytest.param(_OPTIMIZED, True, _OPTIMIZED[0], id="optimized model on disk"),
+        pytest.param(_OPTIMIZED[:1], True, _ORIGINAL, id="its weights still downloading, maybe in another app"),
+        pytest.param((), True, _ORIGINAL, id="updated from a version with only the original"),
+        pytest.param((), False, None, id="first start"),
+    ],
+)
+def test_startup_loads_the_best_model_already_on_disk_and_never_downloads(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    optimized_files: tuple[str, ...],
+    original_cached: bool,
+    loaded: str | None,
+) -> None:
+    """Startup looks only at finished files, so it never waits for a download, in this app or another one."""
+    created, downloads = _startup_with(monkeypatch, tmp_path, optimized_files, original_cached)
 
     gestures_mod.prepare_gesture_session()
 
-    assert local_only and all(local_only)
-    assert created == (["model_qint8_extended.onnx"] if on_disk else [])
-    assert ("it loads after the greeting" in caplog.text) is not on_disk
+    assert created == ([] if loaded is None else [loaded])
+    assert downloads == []
+
+
+def test_startup_falls_back_to_the_cached_original_when_the_optimized_model_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A damaged optimized file, or an ONNX Runtime too old for it, still leaves gestures ready from the greeting."""
+    created, _downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
+
+    def create(path: str, **_kwargs: Any) -> str:
+        if "extended" in path:
+            raise _OldOnnxRuntimeError("unknown contrib op")
+        created.append(Path(path).name)
+        return "session"
+
+    monkeypatch.setattr(gestures_mod.ort, "InferenceSession", create)
+    caplog.set_level(logging.WARNING, logger=gestures_mod.__name__)
+
+    gestures_mod.prepare_gesture_session()
+
+    assert created == [_ORIGINAL]
+    assert "Optimized gesture model failed to load, trying the original" in caplog.text
+
+
+def test_the_optimized_model_is_fetched_for_the_next_start_without_creating_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After an update the original runs this time; the optimized model downloads quietly for the next start."""
+    model_dir = gestures_mod._optimized_model_dir()
+    downloads: list[tuple[str, str, Path, object]] = []
+
+    def download(_repo: str, filename: str, revision: str, local_dir: Path, token: object) -> str:
+        downloads.append((filename, revision, local_dir, token))
+        local_dir.mkdir(parents=True, exist_ok=True)
+        (local_dir / filename).write_bytes(b"onnx")
+        return str(local_dir / filename)
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", download)
+    monkeypatch.setattr(gestures_mod.ort, "InferenceSession", MagicMock(side_effect=AssertionError("no session")))
+
+    gestures_mod.fetch_optimized_model()
+    gestures_mod.fetch_optimized_model()  # already on disk: nothing to do
+
+    revision = gestures_mod._OPTIMIZED_MODEL_REVISION
+    assert downloads == [(filename, revision, model_dir, False) for filename in _OPTIMIZED]
+    assert gestures_mod._session is None
+
+
+def test_a_failed_fetch_is_left_for_the_next_start(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Offline, the fetch gives up quietly; the conversation is not affected."""
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", MagicMock(side_effect=OSError("offline")))
+    caplog.set_level(logging.INFO, logger=gestures_mod.__name__)
+
+    gestures_mod.fetch_optimized_model()
+
+    assert "trying again at the next start: offline" in caplog.text
 
 
 def test_startup_does_not_wait_for_a_download_in_progress(monkeypatch: pytest.MonkeyPatch) -> None:

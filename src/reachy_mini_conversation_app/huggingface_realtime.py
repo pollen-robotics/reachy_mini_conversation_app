@@ -46,7 +46,12 @@ from reachy_mini_conversation_app.prompts import (
     get_session_instructions,
     get_session_greeting_prompt,
 )
-from reachy_mini_conversation_app.gestures import GestureKind, GestureLibrary, prepare_gesture_session
+from reachy_mini_conversation_app.gestures import (
+    GestureKind,
+    GestureLibrary,
+    fetch_optimized_model,
+    prepare_gesture_session,
+)
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
@@ -277,6 +282,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._gestures = await asyncio.to_thread(GestureLibrary)
         except Exception as exc:
             logger.warning("Gestures unavailable: %s", exc)
+            return
+        # Started with the original model, after an update: the optimized one is fetched for the next start.
+        await asyncio.to_thread(fetch_optimized_model)
 
     def _may_follow_reaction(self, kind: GestureKind) -> bool:
         """At "every_sentence", the robot's own confident gesture waits for the one answering the user to end."""

@@ -1777,6 +1777,8 @@ async def test_gesture_model_loads_after_the_first_reply_has_played(monkeypatch:
     monkeypatch.setattr(hf_mod, "_GESTURE_LOAD_MARGIN_S", 0.0)
     loaded = MagicMock()
     monkeypatch.setattr(hf_mod, "GestureLibrary", loaded)
+    fetched = MagicMock()
+    monkeypatch.setattr(hf_mod, "fetch_optimized_model", fetched)
     handler.playback_pending_frames = 1  # the greeting is still queued for the speaker
 
     await handler._run_realtime_session()
@@ -1788,6 +1790,8 @@ async def test_gesture_model_loads_after_the_first_reply_has_played(monkeypatch:
 
     loaded.assert_called_once_with()
     assert handler._gestures is loaded.return_value
+    # An app updated from a version with only the original model fetches the optimized one for the next start.
+    fetched.assert_called_once_with()
 
 
 @pytest.mark.asyncio
@@ -1808,6 +1812,8 @@ async def test_unavailable_gesture_model_leaves_the_conversation_without_gesture
     monkeypatch.setattr(hf_mod.config, "GESTURES_ENABLED", True)
     monkeypatch.setattr(hf_mod, "_GESTURE_LOAD_MARGIN_S", 0.0)
     monkeypatch.setattr(hf_mod, "GestureLibrary", MagicMock(side_effect=OSError("offline and not cached")))
+    fetched = MagicMock()
+    monkeypatch.setattr(hf_mod, "fetch_optimized_model", fetched)
     caplog.set_level(logging.WARNING, logger=hf_mod.__name__)
 
     await handler._run_realtime_session()
@@ -1815,6 +1821,7 @@ async def test_unavailable_gesture_model_leaves_the_conversation_without_gesture
     await _settle_gestures(handler)
 
     assert "Gestures unavailable: offline and not cached" in caplog.text
+    fetched.assert_not_called()
     assert handler._gestures is None
     handler.deps.movement_manager.play_gesture.assert_not_called()
 
