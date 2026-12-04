@@ -47,6 +47,7 @@ def model_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(gestures_mod, "hf_hub_download", lambda _repo, filename, **_kwargs: str(tmp_path / filename))
     monkeypatch.setattr(gestures_mod, "SentencePieceProcessor", lambda model_file: encoder)
     monkeypatch.setattr(gestures_mod.ort, "InferenceSession", lambda *_args, **_kwargs: encoder)
+    monkeypatch.setattr(gestures_mod, "_session", None)
 
 
 @pytest.fixture

@@ -2,6 +2,7 @@ import json
 import time
 import logging
 import itertools
+import threading
 from typing import Literal
 from pathlib import Path
 
@@ -34,6 +35,8 @@ _CALM_MOVES = ("understanding2", "thoughtful2")  # a nod, and looking up as if t
 _SLOWDOWN_SECONDS = 0.5
 
 GestureKind = Literal["say", "react"]
+_session: ort.InferenceSession | None = None
+_session_lock = threading.Lock()
 
 
 class GestureMove(EmotionQueueMove):
@@ -53,22 +56,33 @@ class GestureMove(EmotionQueueMove):
         return super().evaluate(t)
 
 
+def gesture_session() -> ort.InferenceSession:
+    """Return the gesture model's session, created once and shared by every conversation.
+
+    Creating it holds Python's interpreter lock for about a second on the robot, freezing every other Python thread,
+    the microphone and the speaker included, so the app creates it before the conversation starts.
+    """
+    global _session
+    with _session_lock:
+        if _session is None:
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            _session = ort.InferenceSession(
+                hf_hub_download(_MODEL_REPO, "model_qint8.onnx", revision=_MODEL_REVISION),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+        return _session
+
+
 class GestureLibrary:
     """Pick the recorded move that fits something the robot says or hears, using a small trained classifier."""
 
     def __init__(self) -> None:
         """Download or reuse the cached gesture model and moves."""
         started = time.perf_counter()
-        # Creating the session holds Python's interpreter lock for most of a second on the robot, freezing every
-        # other Python thread, audio playback included. It goes first so that pause ends before the greeting plays.
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
-        options.inter_op_num_threads = 1
-        self._session = ort.InferenceSession(
-            hf_hub_download(_MODEL_REPO, "model_qint8.onnx", revision=_MODEL_REVISION),
-            sess_options=options,
-            providers=["CPUExecutionProvider"],
-        )
+        self._session = gesture_session()
         self._tokenizer = SentencePieceProcessor(
             model_file=hf_hub_download(_TOKENIZER_REPO, "sentencepiece.bpe.model", revision=_TOKENIZER_REVISION)
         )
