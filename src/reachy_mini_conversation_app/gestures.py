@@ -44,6 +44,7 @@ _SLOWDOWN_SECONDS = 0.5
 GestureKind = Literal["say", "react"]
 _session: ort.InferenceSession | None = None
 _session_lock = threading.Lock()
+_fetch_thread: threading.Thread | None = None
 
 
 class GestureMove(EmotionQueueMove):
@@ -171,6 +172,17 @@ def fetch_optimized_model() -> None:
         _download_optimized_model()
     except Exception as exc:  # network errors from several libraries
         logger.info("Optimized gesture model not downloaded; trying again at the next start: %s", exc)
+
+
+def fetch_optimized_model_in_background() -> None:
+    """Fetch the optimized model for the next start in a thread the app does not wait for when it stops.
+
+    The download is optional and can take minutes or stall: stopping the app mid-download leaves it for the next start.
+    """
+    global _fetch_thread
+    if _fetch_thread is None or not _fetch_thread.is_alive():
+        _fetch_thread = threading.Thread(target=fetch_optimized_model, name="gesture-model-fetch", daemon=True)
+        _fetch_thread.start()
 
 
 class GestureLibrary:

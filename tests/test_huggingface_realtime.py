@@ -3,6 +3,7 @@ import time
 import base64
 import asyncio
 import logging
+import threading
 from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 import numpy as np
 import pytest
 
+import reachy_mini_conversation_app.gestures as gestures_mod
 import reachy_mini_conversation_app.conversation_handler as conv_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 from reachy_mini_conversation_app.config import config, get_default_voice, refresh_runtime_config_from_env
@@ -1778,7 +1780,7 @@ async def test_gesture_model_loads_after_the_first_reply_has_played(monkeypatch:
     loaded = MagicMock()
     monkeypatch.setattr(hf_mod, "GestureLibrary", loaded)
     fetched = MagicMock()
-    monkeypatch.setattr(hf_mod, "fetch_optimized_model", fetched)
+    monkeypatch.setattr(hf_mod, "fetch_optimized_model_in_background", fetched)
     handler.playback_pending_frames = 1  # the greeting is still queued for the speaker
 
     await handler._run_realtime_session()
@@ -1813,7 +1815,7 @@ async def test_unavailable_gesture_model_leaves_the_conversation_without_gesture
     monkeypatch.setattr(hf_mod, "_GESTURE_LOAD_MARGIN_S", 0.0)
     monkeypatch.setattr(hf_mod, "GestureLibrary", MagicMock(side_effect=OSError("offline and not cached")))
     fetched = MagicMock()
-    monkeypatch.setattr(hf_mod, "fetch_optimized_model", fetched)
+    monkeypatch.setattr(hf_mod, "fetch_optimized_model_in_background", fetched)
     caplog.set_level(logging.WARNING, logger=hf_mod.__name__)
 
     await handler._run_realtime_session()
@@ -1824,6 +1826,36 @@ async def test_unavailable_gesture_model_leaves_the_conversation_without_gesture
     fetched.assert_not_called()
     assert handler._gestures is None
     handler.deps.movement_manager.play_gesture.assert_not_called()
+
+
+def test_stopping_the_app_does_not_wait_for_the_optimized_model_download(monkeypatch: Any) -> None:
+    """The download for the next start is optional and can stall: the app stops, cleans up and exits without it."""
+    handler = _session_handler(monkeypatch, ())
+    monkeypatch.setattr(hf_mod, "_GESTURE_LOAD_MARGIN_S", 0.0)
+    monkeypatch.setattr(hf_mod, "GestureLibrary", MagicMock())
+    downloading, release = threading.Event(), threading.Event()
+
+    def stalled_download(*_args: object, **_kwargs: object) -> str:
+        downloading.set()
+        release.wait(10)
+        raise OSError("released by the test")
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", stalled_download)
+
+    async def conversation() -> None:
+        await handler._load_gestures()
+        while not downloading.is_set():
+            await asyncio.sleep(0.01)
+
+    try:
+        asyncio.run(asyncio.wait_for(conversation(), 5))  # the console's event loop, closed mid-download
+        fetch = gestures_mod._fetch_thread
+        assert fetch is not None and fetch.is_alive()
+        assert fetch.daemon  # the process exits without waiting for it either
+    finally:
+        release.set()
+        if gestures_mod._fetch_thread is not None:
+            gestures_mod._fetch_thread.join(5)
 
 
 @pytest.mark.asyncio
