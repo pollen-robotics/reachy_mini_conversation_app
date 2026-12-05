@@ -2,14 +2,16 @@ import json
 import time
 import logging
 import itertools
+import threading
 from typing import Literal
 from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
 from numpy.typing import NDArray
+from platformdirs import user_cache_dir
 from sentencepiece import SentencePieceProcessor
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, try_to_load_from_cache
 
 from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.dance_emotion_moves import EmotionQueueMove, emotions_library
@@ -19,9 +21,15 @@ logger = logging.getLogger(__name__)
 # MiniLM fine-tuned to pick a gesture, with one output layer for what the robot says and one for what it hears.
 _MODEL_REPO = "HuggingFaceM4/reachy-gestures"
 _MODEL_REVISION = "027bfbeb49656ecb623f89d329c32c190e712c68"
+# The same model optimized ahead of time, its weights in a file ONNX Runtime memory-maps: its session is created in
+# about 0.4 s on the robot instead of 1.3 s, with the same outputs. The rest stays on the revision robots have cached.
+_OPTIMIZED_MODEL_REVISION = "2fc53edfd5a7be4fa2c11d13d1a79ac3e20a6109"
+_OPTIMIZED_MODEL_FILES = ("model_qint8_extended.onnx", "model_qint8_extended.onnx.data")
+_ORIGINAL_MODEL_FILE = "model_qint8.onnx"
 # The fine-tuned model keeps the base model's tokenizer, published there as a SentencePiece file.
 _TOKENIZER_REPO = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _TOKENIZER_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
+# These repos are public: downloads send no token, since one that has expired makes the Hub refuse them.
 _MAX_TOKENS = 64  # the length the model was trained on
 _EMBEDDING_SCALE = 10.0  # the output layers read the normalized sentence embedding at this scale
 _MAX_GESTURE_SECONDS = 3.0
@@ -34,6 +42,9 @@ _CALM_MOVES = ("understanding2", "thoughtful2")  # a nod, and looking up as if t
 _SLOWDOWN_SECONDS = 0.5
 
 GestureKind = Literal["say", "react"]
+_session: ort.InferenceSession | None = None
+_session_lock = threading.Lock()
+_fetch_thread: threading.Thread | None = None
 
 
 class GestureMove(EmotionQueueMove):
@@ -53,30 +64,146 @@ class GestureMove(EmotionQueueMove):
         return super().evaluate(t)
 
 
+def _session_options() -> ort.SessionOptions:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    return options
+
+
+def _optimized_model_dir() -> Path:
+    # Plain files in one folder: ONNX Runtime refuses weights that resolve outside the model's folder, which the
+    # Hugging Face cache's symlinks do. One folder per revision: offline, a download into a folder holding another
+    # revision's file returns that file instead of failing.
+    return Path(user_cache_dir("reachy_mini_conversation_app")) / "gesture-model" / _OPTIMIZED_MODEL_REVISION
+
+
+def _optimized_model_on_disk() -> Path | None:
+    """Return the optimized model if both of its files are on disk, without waiting for any download in progress.
+
+    A download writes to a temporary file and moves it in place when complete, so a file here is a finished one.
+    """
+    model_dir = _optimized_model_dir()
+    if all((model_dir / filename).is_file() for filename in _OPTIMIZED_MODEL_FILES):
+        return model_dir / _OPTIMIZED_MODEL_FILES[0]
+    return None
+
+
+def _download_optimized_model() -> Path:
+    model_dir = _optimized_model_dir()
+    model, _weights = (
+        hf_hub_download(_MODEL_REPO, filename, revision=_OPTIMIZED_MODEL_REVISION, local_dir=model_dir, token=False)
+        for filename in _OPTIMIZED_MODEL_FILES
+    )
+    return Path(model)
+
+
+def _optimized_session(model_path: Path) -> ort.InferenceSession:
+    options = _session_options()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    return ort.InferenceSession(str(model_path), sess_options=options, providers=["CPUExecutionProvider"])
+
+
+def _original_session(model_path: str) -> ort.InferenceSession:
+    return ort.InferenceSession(model_path, sess_options=_session_options(), providers=["CPUExecutionProvider"])
+
+
+def prepare_gesture_session() -> None:
+    """Create the gesture model's session now from a model already on disk, the optimized one if it is there.
+
+    Creating it holds Python's interpreter lock for a moment on the robot, freezing every other Python thread, the
+    microphone and the speaker included, so the app does it before the conversation starts. Startup only looks for
+    finished files: it never downloads, and never waits for a download, in this process or another one. With
+    neither model on disk, the session is created when the gestures load after the greeting.
+    """
+    global _session
+    # Held by gesture_session() while it downloads, which can take minutes or stall: a conversation restarting
+    # meanwhile must not wait for it.
+    if not _session_lock.acquire(blocking=False):
+        return
+    try:
+        if _session is not None:
+            return
+        optimized = _optimized_model_on_disk()
+        if optimized is not None:
+            try:
+                _session = _optimized_session(optimized)
+                return
+            except Exception as exc:  # ONNX Runtime's errors share no narrower base class
+                logger.warning("Optimized gesture model failed to load, trying the original: %s", exc)
+        # An app updated from a version without the optimized model has the original cached: loading it now keeps
+        # its longer pause before the conversation, and gestures ready from the greeting. The optimized model then
+        # downloads in the background for the next start.
+        original = try_to_load_from_cache(_MODEL_REPO, _ORIGINAL_MODEL_FILE, revision=_MODEL_REVISION)
+        if isinstance(original, str):
+            _session = _original_session(original)
+        else:
+            logger.info("Gesture model not on disk yet; it downloads and loads after the greeting")
+    except Exception as exc:  # ONNX Runtime's errors share no narrower base class
+        logger.warning("Gesture model failed to load at startup; it loads after the greeting: %s", exc)
+    finally:
+        _session_lock.release()
+
+
+def gesture_session() -> ort.InferenceSession:
+    """Return the gesture model's session, created once and shared by every conversation."""
+    global _session
+    with _session_lock:
+        if _session is None:
+            try:
+                _session = _optimized_session(_download_optimized_model())
+            except Exception as exc:  # ONNX Runtime's errors share no narrower base class
+                # Offline before its first download, or an ONNX Runtime older than the one that optimized it.
+                logger.warning("Optimized gesture model unavailable, loading the original: %s", exc)
+                _session = _original_session(
+                    hf_hub_download(_MODEL_REPO, _ORIGINAL_MODEL_FILE, revision=_MODEL_REVISION, token=False)
+                )
+        return _session
+
+
+def fetch_optimized_model() -> None:
+    """Download the optimized model for the next start, if it is not on disk yet. It creates no session.
+
+    An app updated from a version without it loads the original at startup, then fetches this in the background.
+    """
+    if _optimized_model_on_disk() is not None:
+        return
+    try:
+        _download_optimized_model()
+    except Exception as exc:  # network errors from several libraries
+        logger.info("Optimized gesture model not downloaded; trying again at the next start: %s", exc)
+
+
+def fetch_optimized_model_in_background() -> None:
+    """Fetch the optimized model for the next start in a thread the app does not wait for when it stops.
+
+    The download is optional and can take minutes or stall: stopping the app mid-download leaves it for the next start.
+    """
+    global _fetch_thread
+    if _fetch_thread is None or not _fetch_thread.is_alive():
+        _fetch_thread = threading.Thread(target=fetch_optimized_model, name="gesture-model-fetch", daemon=True)
+        _fetch_thread.start()
+
+
 class GestureLibrary:
     """Pick the recorded move that fits something the robot says or hears, using a small trained classifier."""
 
     def __init__(self) -> None:
         """Download or reuse the cached gesture model and moves."""
         started = time.perf_counter()
-        # Creating the session holds Python's interpreter lock for most of a second on the robot, freezing every
-        # other Python thread, audio playback included. It goes first so that pause ends before the greeting plays.
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
-        options.inter_op_num_threads = 1
-        self._session = ort.InferenceSession(
-            hf_hub_download(_MODEL_REPO, "model_qint8.onnx", revision=_MODEL_REVISION),
-            sess_options=options,
-            providers=["CPUExecutionProvider"],
-        )
+        self._session = gesture_session()
         self._tokenizer = SentencePieceProcessor(
-            model_file=hf_hub_download(_TOKENIZER_REPO, "sentencepiece.bpe.model", revision=_TOKENIZER_REVISION)
+            model_file=hf_hub_download(
+                _TOKENIZER_REPO, "sentencepiece.bpe.model", revision=_TOKENIZER_REVISION, token=False
+            )
         )
-        with np.load(hf_hub_download(_MODEL_REPO, "gesture_heads.npz", revision=_MODEL_REVISION)) as heads:
+        with np.load(
+            hf_hub_download(_MODEL_REPO, "gesture_heads.npz", revision=_MODEL_REVISION, token=False)
+        ) as heads:
             self._heads: dict[GestureKind, tuple[NDArray[np.float32], NDArray[np.float32]]] = {
                 kind: (heads[f"{kind}_weight"], heads[f"{kind}_bias"]) for kind in ("say", "react")
             }
-        labels_path = Path(hf_hub_download(_MODEL_REPO, "gesture_labels.json", revision=_MODEL_REVISION))
+        labels_path = Path(hf_hub_download(_MODEL_REPO, "gesture_labels.json", revision=_MODEL_REVISION, token=False))
         labels = json.loads(labels_path.read_text(encoding="utf-8"))
         self._recorded_moves = emotions_library()
         available_moves = set(self._recorded_moves.list_moves())
