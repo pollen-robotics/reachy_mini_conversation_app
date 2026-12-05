@@ -3,6 +3,7 @@ import time
 import logging
 import itertools
 import threading
+import contextlib
 from typing import Literal
 from pathlib import Path
 
@@ -26,6 +27,9 @@ _MODEL_REVISION = "027bfbeb49656ecb623f89d329c32c190e712c68"
 _OPTIMIZED_MODEL_REVISION = "2fc53edfd5a7be4fa2c11d13d1a79ac3e20a6109"
 _OPTIMIZED_MODEL_FILES = ("model_qint8_extended.onnx", "model_qint8_extended.onnx.data")
 _ORIGINAL_MODEL_FILE = "model_qint8.onnx"
+# Left in the optimized model's folder when startup removed files it could not load, so they are downloaded once more,
+# not at every start.
+_LOAD_FAILED_MARKER = ".load-failed"
 # The fine-tuned model keeps the base model's tokenizer, published there as a SentencePiece file.
 _TOKENIZER_REPO = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _TOKENIZER_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
@@ -126,14 +130,25 @@ def prepare_gesture_session() -> None:
             return
         optimized = _optimized_model_on_disk()
         if optimized is not None:
+            marker = optimized.parent / _LOAD_FAILED_MARKER
             try:
                 _session = _optimized_session(optimized)
+                with contextlib.suppress(OSError):
+                    marker.unlink(missing_ok=True)
                 return
             except Exception as exc:  # ONNX Runtime's errors share no narrower base class
-                logger.warning("Optimized gesture model failed to load, trying the original: %s", exc)
-                # Most likely a download a power cut left damaged: removed, it is downloaded again after the greeting.
-                for filename in _OPTIMIZED_MODEL_FILES:
-                    (optimized.parent / filename).unlink(missing_ok=True)
+                if marker.exists():
+                    # Downloaded again and still failing: this ONNX Runtime cannot load it. Kept, so it is not
+                    # downloaded at every start.
+                    logger.warning("Optimized gesture model failed to load again, using the original: %s", exc)
+                else:
+                    logger.warning("Optimized gesture model failed to load, trying the original: %s", exc)
+                    # Most likely a download a power cut left damaged: removed, it is downloaded again after the
+                    # greeting. Nothing is removed unless the marker could be written first.
+                    with contextlib.suppress(OSError):
+                        marker.touch()
+                        for filename in _OPTIMIZED_MODEL_FILES:
+                            (optimized.parent / filename).unlink(missing_ok=True)
         # An app updated from a version without the optimized model has the original cached: loading it now keeps
         # its longer pause before the conversation, and gestures ready from the greeting. The optimized model then
         # downloads in the background for the next start.

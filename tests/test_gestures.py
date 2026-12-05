@@ -226,6 +226,70 @@ def test_startup_falls_back_to_the_cached_original_when_the_optimized_model_fail
     assert downloads == list(_OPTIMIZED)
 
 
+def _optimized_model_never_loads(monkeypatch: pytest.MonkeyPatch, created: list[str]) -> None:
+    def create(path: str, **_kwargs: Any) -> str:
+        if "extended" in path:
+            raise _OldOnnxRuntimeError("unknown contrib op")
+        created.append(Path(path).name)
+        return "session"
+
+    monkeypatch.setattr(gestures_mod.ort, "InferenceSession", create)
+
+
+def test_a_model_that_fails_again_after_downloading_it_again_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model this ONNX Runtime cannot load is downloaded once more, not at every start."""
+    created, downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
+    _optimized_model_never_loads(monkeypatch, created)
+
+    def download(_repo: str, filename: str, local_dir: Path, **_kwargs: Any) -> str:
+        downloads.append(filename)
+        (local_dir / filename).write_bytes(b"onnx")
+        return str(local_dir / filename)
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", download)
+    caplog.set_level(logging.WARNING, logger=gestures_mod.__name__)
+
+    for _start in range(3):
+        monkeypatch.setattr(gestures_mod, "_session", None)
+        gestures_mod.prepare_gesture_session()
+        gestures_mod.fetch_optimized_model()
+
+    assert created == [_ORIGINAL] * 3
+    assert downloads == list(_OPTIMIZED)
+    assert "Optimized gesture model failed to load again, using the original" in caplog.text
+
+
+def test_a_model_that_loads_clears_the_failed_load_marker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Once the model loads, a later failure, such as another damaged download, is downloaded again."""
+    created, _downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
+    marker = gestures_mod._optimized_model_dir() / gestures_mod._LOAD_FAILED_MARKER
+    marker.touch()
+
+    gestures_mod.prepare_gesture_session()
+
+    assert created == [_OPTIMIZED[0]]
+    assert not marker.exists()
+
+
+def test_startup_loads_the_original_when_the_damaged_model_cannot_be_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file that cannot be removed, such as one another process has open on Windows, does not stop the fallback."""
+    created, _downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
+    _optimized_model_never_loads(monkeypatch, created)
+
+    def refuse(_path: Path, missing_ok: bool = False) -> None:
+        raise PermissionError("in use by another process")
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+
+    gestures_mod.prepare_gesture_session()
+
+    assert created == [_ORIGINAL]
+
+
 def test_the_optimized_model_is_fetched_for_the_next_start_without_creating_a_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
