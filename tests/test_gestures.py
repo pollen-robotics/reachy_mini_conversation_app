@@ -201,12 +201,7 @@ def test_startup_loads_the_best_model_already_on_disk_and_never_downloads(
     assert downloads == []
 
 
-def test_startup_falls_back_to_the_cached_original_when_the_optimized_model_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A damaged optimized file still leaves gestures ready from the greeting, and is downloaded again after it."""
-    created, downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
-
+def _optimized_model_never_loads(monkeypatch: pytest.MonkeyPatch, created: list[str]) -> None:
     def create(path: str, **_kwargs: Any) -> str:
         if "extended" in path:
             raise _OldOnnxRuntimeError("unknown contrib op")
@@ -214,6 +209,14 @@ def test_startup_falls_back_to_the_cached_original_when_the_optimized_model_fail
         return "session"
 
     monkeypatch.setattr(gestures_mod.ort, "InferenceSession", create)
+
+
+def test_startup_falls_back_to_the_cached_original_when_the_optimized_model_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A damaged optimized file still leaves gestures ready from the greeting, and is downloaded again after it."""
+    created, downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
+    _optimized_model_never_loads(monkeypatch, created)
     caplog.set_level(logging.WARNING, logger=gestures_mod.__name__)
 
     gestures_mod.prepare_gesture_session()
@@ -224,16 +227,6 @@ def test_startup_falls_back_to_the_cached_original_when_the_optimized_model_fail
     gestures_mod.fetch_optimized_model()
 
     assert downloads == list(_OPTIMIZED)
-
-
-def _optimized_model_never_loads(monkeypatch: pytest.MonkeyPatch, created: list[str]) -> None:
-    def create(path: str, **_kwargs: Any) -> str:
-        if "extended" in path:
-            raise _OldOnnxRuntimeError("unknown contrib op")
-        created.append(Path(path).name)
-        return "session"
-
-    monkeypatch.setattr(gestures_mod.ort, "InferenceSession", create)
 
 
 def test_a_model_that_fails_again_after_downloading_it_again_is_kept(
@@ -274,20 +267,32 @@ def test_a_model_that_loads_clears_the_failed_load_marker(monkeypatch: pytest.Mo
 
 
 def test_startup_loads_the_original_when_the_damaged_model_cannot_be_removed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A file that cannot be removed, such as one another process has open on Windows, does not stop the fallback."""
-    created, _downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
+    """A file another process has open on Windows cannot be removed: the fallback loads, and the next start retries."""
+    created, downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
     _optimized_model_never_loads(monkeypatch, created)
+    remove = Path.unlink
 
-    def refuse(_path: Path, missing_ok: bool = False) -> None:
-        raise PermissionError("in use by another process")
+    def refuse(path: Path, missing_ok: bool = False) -> None:
+        if path.name in _OPTIMIZED:
+            raise PermissionError("in use by another process")
+        remove(path, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", refuse)
+    caplog.set_level(logging.WARNING, logger=gestures_mod.__name__)
 
     gestures_mod.prepare_gesture_session()
 
     assert created == [_ORIGINAL]
+    assert "could not be removed, trying again at the next start: in use by another process" in caplog.text
+
+    monkeypatch.setattr(Path, "unlink", remove)  # the other process has closed the file
+    monkeypatch.setattr(gestures_mod, "_session", None)
+    gestures_mod.prepare_gesture_session()
+    gestures_mod.fetch_optimized_model()
+
+    assert downloads == list(_OPTIMIZED)
 
 
 def test_the_optimized_model_is_fetched_for_the_next_start_without_creating_a_session(

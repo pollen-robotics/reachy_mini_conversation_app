@@ -3,7 +3,6 @@ import time
 import logging
 import itertools
 import threading
-import contextlib
 from typing import Literal
 from pathlib import Path
 
@@ -133,9 +132,6 @@ def prepare_gesture_session() -> None:
             marker = optimized.parent / _LOAD_FAILED_MARKER
             try:
                 _session = _optimized_session(optimized)
-                with contextlib.suppress(OSError):
-                    marker.unlink(missing_ok=True)
-                return
             except Exception as exc:  # ONNX Runtime's errors share no narrower base class
                 if marker.exists():
                     # Downloaded again and still failing: this ONNX Runtime cannot load it. Kept, so it is not
@@ -144,11 +140,29 @@ def prepare_gesture_session() -> None:
                 else:
                     logger.warning("Optimized gesture model failed to load, trying the original: %s", exc)
                     # Most likely a download a power cut left damaged: removed, it is downloaded again after the
-                    # greeting. Nothing is removed unless the marker could be written first.
-                    with contextlib.suppress(OSError):
+                    # greeting. Nothing is removed unless the marker could be written first, and the marker only stays
+                    # once the files are gone: a file that could not be removed is tried again at the next start.
+                    try:
                         marker.touch()
-                        for filename in _OPTIMIZED_MODEL_FILES:
-                            (optimized.parent / filename).unlink(missing_ok=True)
+                        try:
+                            for filename in _OPTIMIZED_MODEL_FILES:
+                                (optimized.parent / filename).unlink(missing_ok=True)
+                        except OSError:
+                            marker.unlink(missing_ok=True)
+                            raise
+                    except OSError as removal_error:
+                        logger.warning(
+                            "Optimized gesture model could not be removed, trying again at the next start: %s",
+                            removal_error,
+                        )
+            else:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError as marker_error:
+                    logger.warning(
+                        "Optimized gesture model's failed-load marker could not be removed: %s", marker_error
+                    )
+                return
         # An app updated from a version without the optimized model has the original cached: loading it now keeps
         # its longer pause before the conversation, and gestures ready from the greeting. The optimized model then
         # downloads in the background for the next start.
