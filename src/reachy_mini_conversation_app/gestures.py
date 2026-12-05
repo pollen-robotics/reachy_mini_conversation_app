@@ -131,6 +131,9 @@ def prepare_gesture_session() -> None:
                 return
             except Exception as exc:  # ONNX Runtime's errors share no narrower base class
                 logger.warning("Optimized gesture model failed to load, trying the original: %s", exc)
+                # Most likely a download a power cut left damaged: removed, it is downloaded again after the greeting.
+                for filename in _OPTIMIZED_MODEL_FILES:
+                    (optimized.parent / filename).unlink(missing_ok=True)
         # An app updated from a version without the optimized model has the original cached: loading it now keeps
         # its longer pause before the conversation, and gestures ready from the greeting. The optimized model then
         # downloads in the background for the next start.

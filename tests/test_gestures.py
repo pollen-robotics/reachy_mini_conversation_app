@@ -167,7 +167,9 @@ def _startup_with(
         return str(tmp_path / "hub" / filename) if original_cached else None
 
     monkeypatch.setattr(gestures_mod, "try_to_load_from_cache", cached)
-    monkeypatch.setattr(gestures_mod, "hf_hub_download", lambda _repo, filename, **_kwargs: downloads.append(filename))
+    monkeypatch.setattr(
+        gestures_mod, "hf_hub_download", lambda _repo, filename, **_kwargs: downloads.append(filename) or filename
+    )
     monkeypatch.setattr(
         gestures_mod.ort, "InferenceSession", lambda path, **_kwargs: created.append(Path(path).name) or "session"
     )
@@ -202,8 +204,8 @@ def test_startup_loads_the_best_model_already_on_disk_and_never_downloads(
 def test_startup_falls_back_to_the_cached_original_when_the_optimized_model_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A damaged optimized file, or an ONNX Runtime too old for it, still leaves gestures ready from the greeting."""
-    created, _downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
+    """A damaged optimized file still leaves gestures ready from the greeting, and is downloaded again after it."""
+    created, downloads = _startup_with(monkeypatch, tmp_path, _OPTIMIZED, original_cached=True)
 
     def create(path: str, **_kwargs: Any) -> str:
         if "extended" in path:
@@ -218,6 +220,10 @@ def test_startup_falls_back_to_the_cached_original_when_the_optimized_model_fail
 
     assert created == [_ORIGINAL]
     assert "Optimized gesture model failed to load, trying the original" in caplog.text
+
+    gestures_mod.fetch_optimized_model()
+
+    assert downloads == list(_OPTIMIZED)
 
 
 def test_the_optimized_model_is_fetched_for_the_next_start_without_creating_a_session(
