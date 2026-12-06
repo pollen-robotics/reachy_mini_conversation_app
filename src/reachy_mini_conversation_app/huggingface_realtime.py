@@ -46,7 +46,12 @@ from reachy_mini_conversation_app.prompts import (
     get_session_instructions,
     get_session_greeting_prompt,
 )
-from reachy_mini_conversation_app.gestures import GestureKind, GestureLibrary
+from reachy_mini_conversation_app.gestures import (
+    GestureKind,
+    GestureLibrary,
+    prepare_gesture_session,
+    fetch_optimized_model_in_background,
+)
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
@@ -268,8 +273,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._gestures_loading = asyncio.create_task(self._load_gestures())
 
     async def _load_gestures(self) -> None:
-        # Creating the model's session pauses every Python thread for most of a second on the robot, which cuts
-        # any audio playing then. The conversation does not wait for the model.
+        # The model's session was created before the conversation started. Reading the recorded moves still holds
+        # Python's interpreter lock in short bursts, which can cut audio playing then. The conversation does not wait.
         while self.playback_pending_frames > 0 or self.playback_until > time.monotonic():
             await asyncio.sleep(_GESTURE_LOAD_POLL_S)
         await asyncio.sleep(_GESTURE_LOAD_MARGIN_S)
@@ -277,6 +282,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._gestures = await asyncio.to_thread(GestureLibrary)
         except Exception as exc:
             logger.warning("Gestures unavailable: %s", exc)
+            return
+        # Started with the original model, after an update: the optimized one is fetched for the next start.
+        fetch_optimized_model_in_background()
 
     def _may_follow_reaction(self, kind: GestureKind) -> bool:
         """At "every_sentence", the robot's own confident gesture waits for the one answering the user to end."""
@@ -866,6 +874,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except Exception as exc:
                 logger.warning("Local VAD unavailable; using server VAD for movement: %s", exc)
                 self.paced_playback = False
+        if config.GESTURES_ENABLED:
+            await asyncio.to_thread(prepare_gesture_session)
         self.client = await self._build_realtime_client()
 
         self._session_restart_requested = False
