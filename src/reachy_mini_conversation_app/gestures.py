@@ -111,13 +111,58 @@ def _original_session(model_path: str) -> ort.InferenceSession:
     return ort.InferenceSession(model_path, sess_options=_session_options(), providers=["CPUExecutionProvider"])
 
 
+def _session_from_disk() -> ort.InferenceSession | None:
+    """Create the gesture model's session from a model already on disk, the optimized one if it is there.
+
+    Only looks for finished files: it never downloads, and never waits for a download, in this process or another
+    one. Returns None when neither model is on disk.
+    """
+    optimized = _optimized_model_on_disk()
+    if optimized is not None:
+        marker = optimized.parent / _LOAD_FAILED_MARKER
+        try:
+            session = _optimized_session(optimized)
+        except Exception as exc:  # ONNX Runtime's errors share no narrower base class
+            if marker.exists():
+                # Downloaded again and still failing: this ONNX Runtime cannot load it. Kept, so it is not
+                # downloaded at every start.
+                logger.warning("Optimized gesture model failed to load again, using the original: %s", exc)
+            else:
+                logger.warning("Optimized gesture model failed to load, trying the original: %s", exc)
+                # Most likely a download a power cut left damaged: removed, it is downloaded again after the
+                # greeting. Nothing is removed unless the marker could be written first, and the marker only stays
+                # once the files are gone: a file that could not be removed is tried again at the next start.
+                try:
+                    marker.touch()
+                    try:
+                        for filename in _OPTIMIZED_MODEL_FILES:
+                            (optimized.parent / filename).unlink(missing_ok=True)
+                    except OSError:
+                        marker.unlink(missing_ok=True)
+                        raise
+                except OSError as removal_error:
+                    logger.warning(
+                        "Optimized gesture model could not be removed, trying again at the next start: %s",
+                        removal_error,
+                    )
+        else:
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as marker_error:
+                logger.warning("Optimized gesture model's failed-load marker could not be removed: %s", marker_error)
+            return session
+    # An app updated from a version without the optimized model has the original cached: loading it keeps gestures
+    # ready without waiting for a download. The optimized model then downloads in the background for the next start.
+    original = try_to_load_from_cache(_MODEL_REPO, _ORIGINAL_MODEL_FILE, revision=_MODEL_REVISION)
+    return _original_session(original) if isinstance(original, str) else None
+
+
 def prepare_gesture_session() -> None:
-    """Create the gesture model's session now from a model already on disk, the optimized one if it is there.
+    """Create the gesture model's session now if a model is already on disk.
 
     Creating it holds Python's interpreter lock for a moment on the robot, freezing every other Python thread, the
-    microphone and the speaker included, so the app does it before the conversation starts. Startup only looks for
-    finished files: it never downloads, and never waits for a download, in this process or another one. With
-    neither model on disk, the session is created when the gestures load after the greeting.
+    microphone and the speaker included, so the app does it before the conversation starts. Startup never waits for a
+    download: with neither model on disk, the session is created when the gestures load after the greeting.
     """
     global _session
     # Held by gesture_session() while it downloads, which can take minutes or stall: a conversation restarting
@@ -125,52 +170,10 @@ def prepare_gesture_session() -> None:
     if not _session_lock.acquire(blocking=False):
         return
     try:
-        if _session is not None:
-            return
-        optimized = _optimized_model_on_disk()
-        if optimized is not None:
-            marker = optimized.parent / _LOAD_FAILED_MARKER
-            try:
-                _session = _optimized_session(optimized)
-            except Exception as exc:  # ONNX Runtime's errors share no narrower base class
-                if marker.exists():
-                    # Downloaded again and still failing: this ONNX Runtime cannot load it. Kept, so it is not
-                    # downloaded at every start.
-                    logger.warning("Optimized gesture model failed to load again, using the original: %s", exc)
-                else:
-                    logger.warning("Optimized gesture model failed to load, trying the original: %s", exc)
-                    # Most likely a download a power cut left damaged: removed, it is downloaded again after the
-                    # greeting. Nothing is removed unless the marker could be written first, and the marker only stays
-                    # once the files are gone: a file that could not be removed is tried again at the next start.
-                    try:
-                        marker.touch()
-                        try:
-                            for filename in _OPTIMIZED_MODEL_FILES:
-                                (optimized.parent / filename).unlink(missing_ok=True)
-                        except OSError:
-                            marker.unlink(missing_ok=True)
-                            raise
-                    except OSError as removal_error:
-                        logger.warning(
-                            "Optimized gesture model could not be removed, trying again at the next start: %s",
-                            removal_error,
-                        )
-            else:
-                try:
-                    marker.unlink(missing_ok=True)
-                except OSError as marker_error:
-                    logger.warning(
-                        "Optimized gesture model's failed-load marker could not be removed: %s", marker_error
-                    )
-                return
-        # An app updated from a version without the optimized model has the original cached: loading it now keeps
-        # its longer pause before the conversation, and gestures ready from the greeting. The optimized model then
-        # downloads in the background for the next start.
-        original = try_to_load_from_cache(_MODEL_REPO, _ORIGINAL_MODEL_FILE, revision=_MODEL_REVISION)
-        if isinstance(original, str):
-            _session = _original_session(original)
-        else:
-            logger.info("Gesture model not on disk yet; it downloads and loads after the greeting")
+        if _session is None:
+            _session = _session_from_disk()
+            if _session is None:
+                logger.info("Gesture model not on disk yet; it downloads and loads after the greeting")
     except Exception as exc:  # ONNX Runtime's errors share no narrower base class
         logger.warning("Gesture model failed to load at startup; it loads after the greeting: %s", exc)
     finally:
@@ -181,6 +184,13 @@ def gesture_session() -> ort.InferenceSession:
     """Return the gesture model's session, created once and shared by every conversation."""
     global _session
     with _session_lock:
+        if _session is None:
+            # Not created at startup, for example when gestures are turned on mid-conversation: a model already on
+            # disk is used rather than waiting for a download, and the optimized one is fetched afterwards.
+            try:
+                _session = _session_from_disk()
+            except Exception as exc:  # ONNX Runtime's errors share no narrower base class
+                logger.warning("Gesture model on disk failed to load, downloading it: %s", exc)
         if _session is None:
             try:
                 _session = _optimized_session(_download_optimized_model())

@@ -295,6 +295,28 @@ def test_startup_loads_the_original_when_the_damaged_model_cannot_be_removed(
     assert downloads == list(_OPTIMIZED)
 
 
+@pytest.mark.parametrize(
+    "optimized_files, loaded",
+    [
+        pytest.param(_OPTIMIZED, _OPTIMIZED[0], id="optimized model on disk"),
+        pytest.param((), _ORIGINAL, id="updated from a version with only the original"),
+    ],
+)
+def test_gestures_turned_on_mid_conversation_use_the_model_on_disk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, optimized_files: tuple[str, ...], loaded: str
+) -> None:
+    """With gestures off at startup, no session was created then: turning them on uses a model already on disk.
+
+    Waiting for the optimized model's download instead left gestures unavailable for as long as it took.
+    """
+    created, downloads = _startup_with(monkeypatch, tmp_path, optimized_files, original_cached=True)
+
+    gestures_mod.gesture_session()
+
+    assert created == [loaded]
+    assert downloads == []
+
+
 def test_the_optimized_model_is_fetched_for_the_next_start_without_creating_a_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
