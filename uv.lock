@@ -2597,6 +2597,7 @@ version = "1.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
+    { name = "filelock" },
     { name = "httpx" },
     { name = "httpx2" },
     { name = "huggingface-hub" },
@@ -2627,6 +2628,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "certifi", specifier = ">=2026.10.19" },
+    { name = "filelock", specifier = ">=3.10.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx2", specifier = ">=2.5.0" },
     { name = "huggingface-hub", specifier = ">=1.17.0" },

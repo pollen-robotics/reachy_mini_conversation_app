@@ -1,7 +1,10 @@
 import re
+import sys
 import json
 import logging
+import textwrap
 import threading
+import subprocess
 from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
@@ -339,6 +342,110 @@ def test_the_optimized_model_is_fetched_for_the_next_start_without_creating_a_se
     revision = gestures_mod._OPTIMIZED_MODEL_REVISION
     assert downloads == [(filename, revision, model_dir, False) for filename in _OPTIMIZED]
     assert gestures_mod._session is None
+
+
+def _download_dir() -> Path:
+    return gestures_mod._optimized_model_dir() / ".cache" / "huggingface" / "download"
+
+
+def _finish_download(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make the fetch's downloads complete at once, writing the model's final files."""
+    downloads: list[str] = []
+
+    def download(_repo: str, filename: str, local_dir: Path, **_kwargs: Any) -> str:
+        downloads.append(filename)
+        (local_dir / filename).write_bytes(b"onnx")
+        return str(local_dir / filename)
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", download)
+    return downloads
+
+
+# Run in another process: start the fetch like the app does, with a download that, like Hugging Face Hub's, writes a
+# partial file under the file's lock and is still running when the app stops normally.
+_APP_STOPPED_MID_DOWNLOAD = textwrap.dedent(
+    """
+    import sys, time, threading
+    from pathlib import Path
+    import filelock
+    import reachy_mini_conversation_app.gestures as gestures
+
+    gestures.user_cache_dir = lambda *_args, **_kwargs: sys.argv[1]
+
+    def stalled_download(_repo, filename, local_dir, **_kwargs):
+        download_dir = Path(local_dir) / ".cache" / "huggingface" / "download"
+        download_dir.mkdir(parents=True, exist_ok=True)
+        with filelock.FileLock(download_dir / f"{filename}.lock"):
+            (download_dir / f"hash.etag.{filename[-4:]}1234.incomplete").write_bytes(b"partial")
+            threading.Event().wait()
+
+    gestures.hf_hub_download = stalled_download
+    gestures.fetch_optimized_model_in_background()
+    while not any(Path(sys.argv[1]).rglob("*.incomplete")):
+        time.sleep(0.01)
+    """
+)
+
+# Run in another process: another app holding a file's download lock, until the test closes its input.
+_ANOTHER_APP_DOWNLOADING = textwrap.dedent(
+    """
+    import sys
+    import filelock
+
+    with filelock.FileLock(sys.argv[1]):
+        print("downloading", flush=True)
+        sys.stdin.read()
+    """
+)
+
+
+def test_the_next_fetch_removes_partial_downloads_a_stopped_app_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A partial file the app left when it stopped mid-download is removed by the next start's fetch.
+
+    The app does not wait for the optional download when it stops, and the file is never resumed: each one could
+    otherwise take up to 96 MB of the robot's storage.
+    """
+    app_cache = str(gestures_mod._optimized_model_dir().parents[1])
+    stopped = subprocess.run(
+        [sys.executable, "-c", _APP_STOPPED_MID_DOWNLOAD, app_cache], capture_output=True, text=True, timeout=120
+    )
+    assert stopped.returncode == 0, stopped.stderr
+    assert len(list(_download_dir().glob("*.incomplete"))) == 1
+
+    downloads = _finish_download(monkeypatch)
+    gestures_mod.fetch_optimized_model()
+
+    assert list(_download_dir().glob("*.incomplete")) == []
+    assert downloads == list(_OPTIMIZED)
+
+
+def test_partial_files_of_a_download_in_another_app_are_left_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Partial files are removed only when no app holds a download lock, then at the next fetch."""
+    model_dir = gestures_mod._optimized_model_dir()
+    _download_dir().mkdir(parents=True)
+    for filename in _OPTIMIZED:
+        (model_dir / filename).write_bytes(b"onnx")  # a finished model: the leftovers are all there is to do
+    partial = _download_dir() / "hash.etag.5678abcd.incomplete"
+    partial.write_bytes(b"partial")
+    downloads = _finish_download(monkeypatch)
+
+    other_app = subprocess.Popen(
+        [sys.executable, "-c", _ANOTHER_APP_DOWNLOADING, str(_download_dir() / f"{_OPTIMIZED[1]}.lock")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert other_app.stdout is not None and other_app.stdout.readline() == "downloading\n"
+        gestures_mod.fetch_optimized_model()
+        assert partial.exists()
+    finally:
+        other_app.communicate(timeout=30)
+
+    gestures_mod.fetch_optimized_model()
+
+    assert not partial.exists()
+    assert downloads == []
 
 
 def test_a_failed_fetch_is_left_for_the_next_start(

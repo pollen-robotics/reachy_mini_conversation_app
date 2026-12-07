@@ -3,10 +3,12 @@ import time
 import logging
 import itertools
 import threading
+import contextlib
 from typing import Literal
 from pathlib import Path
 
 import numpy as np
+import filelock
 import onnxruntime as ort
 from numpy.typing import NDArray
 from platformdirs import user_cache_dir
@@ -90,6 +92,28 @@ def _optimized_model_on_disk() -> Path | None:
     if all((model_dir / filename).is_file() for filename in _OPTIMIZED_MODEL_FILES):
         return model_dir / _OPTIMIZED_MODEL_FILES[0]
     return None
+
+
+def _remove_abandoned_downloads() -> None:
+    """Remove the partial files of optimized model downloads that a stopped app left behind.
+
+    The download runs in a thread the app does not wait for when it stops, which ends before Hugging Face Hub can
+    remove its partial file. Such files are never resumed, and each can take up to 96 MB. They are removed only while
+    holding the locks Hugging Face Hub downloads under, so a download running in another app is left alone.
+    """
+    download_dir = _optimized_model_dir() / ".cache" / "huggingface" / "download"
+    if not any(download_dir.glob("*.incomplete")):
+        return
+    try:
+        with contextlib.ExitStack() as locks:
+            for filename in _OPTIMIZED_MODEL_FILES:
+                locks.enter_context(filelock.FileLock(download_dir / f"{filename}.lock", timeout=0))
+            for partial in download_dir.glob("*.incomplete"):
+                partial.unlink(missing_ok=True)
+    except filelock.Timeout:
+        pass  # another app is downloading: its files are left for a later start
+    except OSError as exc:
+        logger.info("Partial gesture model downloads not removed; trying again at the next start: %s", exc)
 
 
 def _download_optimized_model() -> Path:
@@ -208,6 +232,7 @@ def fetch_optimized_model() -> None:
 
     An app updated from a version without it loads the original at startup, then fetches this in the background.
     """
+    _remove_abandoned_downloads()
     if _optimized_model_on_disk() is not None:
         return
     try:
