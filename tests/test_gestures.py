@@ -1,6 +1,7 @@
 import re
 import sys
 import json
+import errno
 import logging
 import textwrap
 import threading
@@ -417,6 +418,37 @@ def test_the_next_fetch_removes_partial_downloads_a_stopped_app_left(monkeypatch
 
     assert list(_download_dir().glob("*.incomplete")) == []
     assert downloads == list(_OPTIMIZED)
+
+
+def test_a_first_start_on_a_full_disk_removes_an_interrupted_download_before_downloading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Stopped during its first download, the app left a partial file: the next start removes it before downloading.
+
+    On a robot short of storage the download, and the original model's after it, would otherwise fail at every start,
+    leaving the robot without gestures.
+    """
+    created, _downloads = _startup_with(monkeypatch, tmp_path, (), original_cached=False)
+    app_cache = str(gestures_mod._optimized_model_dir().parents[1])
+    stopped = subprocess.run(
+        [sys.executable, "-c", _APP_STOPPED_MID_DOWNLOAD, app_cache], capture_output=True, text=True, timeout=120
+    )
+    assert stopped.returncode == 0, stopped.stderr
+    downloads: list[str] = []
+
+    def download_on_a_full_disk(_repo: str, filename: str, local_dir: Path | None = None, **_kwargs: Any) -> str:
+        if any(_download_dir().glob("*.incomplete")) or local_dir is None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        downloads.append(filename)
+        (local_dir / filename).write_bytes(b"onnx")
+        return str(local_dir / filename)
+
+    monkeypatch.setattr(gestures_mod, "hf_hub_download", download_on_a_full_disk)
+
+    gestures_mod.gesture_session()
+
+    assert downloads == list(_OPTIMIZED)
+    assert created == [_OPTIMIZED[0]]
 
 
 def test_partial_files_of_a_download_in_another_app_are_left_alone(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -97,9 +97,10 @@ def _optimized_model_on_disk() -> Path | None:
 def _remove_abandoned_downloads() -> None:
     """Remove the partial files of optimized model downloads that a stopped app left behind.
 
-    The download runs in a thread the app does not wait for when it stops, which ends before Hugging Face Hub can
-    remove its partial file. Such files are never resumed, and each can take up to 96 MB. They are removed only while
-    holding the locks Hugging Face Hub downloads under, so a download running in another app is left alone.
+    A download the app stops during, in the background or on a first start, ends before Hugging Face Hub can remove
+    its partial file. Such files are never resumed, and each can take up to 96 MB: on a robot short of storage, they
+    can make the next download fail. They are removed only while holding the locks Hugging Face Hub downloads under,
+    so a download running in another app is left alone.
     """
     download_dir = _optimized_model_dir() / ".cache" / "huggingface" / "download"
     if not any(download_dir.glob("*.incomplete")):
@@ -117,6 +118,7 @@ def _remove_abandoned_downloads() -> None:
 
 
 def _download_optimized_model() -> Path:
+    _remove_abandoned_downloads()
     model_dir = _optimized_model_dir()
     model, _weights = (
         hf_hub_download(_MODEL_REPO, filename, revision=_OPTIMIZED_MODEL_REVISION, local_dir=model_dir, token=False)
@@ -232,8 +234,8 @@ def fetch_optimized_model() -> None:
 
     An app updated from a version without it loads the original at startup, then fetches this in the background.
     """
-    _remove_abandoned_downloads()
     if _optimized_model_on_disk() is not None:
+        _remove_abandoned_downloads()  # those of earlier attempts, once one has completed
         return
     try:
         _download_optimized_model()
