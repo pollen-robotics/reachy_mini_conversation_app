@@ -192,7 +192,7 @@ def test_resolve_tool_space_signs_in_to_every_space(
     login_token: str | None,
     expected_authorization: str | None,
 ) -> None:
-    """Every Space gets the configured/login token, so ZeroGPU charges the user's quota; no token sends none."""
+    """Every Space is signed in through the proxy header, so ZeroGPU charges the user's quota; no token sends none."""
     monkeypatch.setattr(
         "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
         lambda self, slug, **kwargs: _mock_private_space_info(slug) if private else _mock_public_space_info(slug),
@@ -203,7 +203,10 @@ def test_resolve_tool_space_signs_in_to_every_space(
 
     async def _capture_authorization(self: RemoteMcpToolClient) -> list[RemoteToolSpec]:
         nonlocal authorization
-        authorization = (await self._headers()).get("Authorization")
+        headers = await self._headers()
+        # The Space code must never see the token: only the proxy reads X-HF-Authorization.
+        assert "Authorization" not in headers
+        authorization = headers.get("X-HF-Authorization")
         return await _mock_list_tool_specs(self)
 
     monkeypatch.setattr(
@@ -230,8 +233,8 @@ async def test_space_client_sends_the_current_token_on_each_connection(monkeypat
     )
     client = build_remote_client(space)
 
-    assert (await client._headers())["Authorization"] == "Bearer hf_before_refresh"
-    assert (await client._headers())["Authorization"] == "Bearer hf_after_refresh"
+    assert (await client._headers())["X-HF-Authorization"] == "Bearer hf_before_refresh"
+    assert (await client._headers())["X-HF-Authorization"] == "Bearer hf_after_refresh"
 
 
 def test_tool_spaces_add_private_space_without_token_hints_at_auth(

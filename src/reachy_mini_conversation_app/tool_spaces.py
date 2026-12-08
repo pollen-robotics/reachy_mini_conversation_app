@@ -722,7 +722,9 @@ class _SignedInMcpClient(RemoteMcpToolClient):
     async def _headers(self) -> Mapping[str, str]:
         # Read per connection: the client is cached for the app's lifetime and the daemon refreshes its token.
         token = await asyncio.to_thread(current_hf_token)
-        return {**self.server.headers, "Authorization": f"Bearer {token}"} if token else self.server.headers
+        # HF's Spaces proxy reads this header and drops it, so the Space owner never sees the token;
+        # a plain Authorization header reaches the Space's code.
+        return {**self.server.headers, "X-HF-Authorization": f"Bearer {token}"} if token else self.server.headers
 
 
 def build_remote_client(space: InstalledToolSpace) -> RemoteMcpToolClient:
@@ -873,7 +875,7 @@ async def resolve_custom_server(
 
 
 async def resolve_tool_space(slug: str) -> InstalledToolSpace:
-    """Validate and discover tools from one HF Space, authenticating private Spaces with the HF token."""
+    """Validate and discover tools from one HF Space, signed in as the current Hugging Face account."""
     validated_slug = validate_space_slug(slug)
     if validated_slug in _RETIRED_BUNDLED_SPACE_SLUGS:
         raise ValueError(
