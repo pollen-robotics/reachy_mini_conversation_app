@@ -867,6 +867,23 @@ def test_validate_space_slug_accepts_hub_links_only() -> None:
         validate_space_slug("https://example.com/spaces/owner/my-space")
 
 
+def test_install_tool_space_takes_a_space_link_as_a_space(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pasted Space page link installs the Space, not a custom server at the page URL."""
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
+        lambda self, slug, **kwargs: _mock_public_space_info(slug),
+    )
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.RemoteMcpToolClient.list_tool_specs",
+        _mock_list_tool_specs,
+    )
+
+    result = install_tool_space(f"https://huggingface.co/spaces/{SEARCH_SPACE_SLUG}", tmp_path, install_only=True)
+
+    assert result.resolved_space.slug == SEARCH_SPACE_SLUG
+    assert not result.resolved_space.is_custom_server
+
+
 def test_explain_space_failure_keeps_unexplained_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     """A running Space, or a Hub that cannot be reached, leaves the original error alone."""
     monkeypatch.setattr(
