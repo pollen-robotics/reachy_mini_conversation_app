@@ -11,6 +11,8 @@ from typing import Tuple
 
 import numpy as np
 from numpy.typing import NDArray
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from reachy_mini.motion.move import Move
 from reachy_mini.motion.recorded_move import RecordedMoves
@@ -32,6 +34,12 @@ def emotions_library() -> RecordedMoves:
     global _emotions_library
     with _emotions_library_lock:
         if _emotions_library is None:
+            try:
+                snapshot_download(EMOTIONS_DATASET, repo_type="dataset", local_files_only=True)
+            except LocalEntryNotFoundError:
+                # The dataset is public. RecordedMoves would download it with the stored token, which the Hub refuses
+                # once it has expired, and reachy-mini before 1.12 cannot be told to send none.
+                snapshot_download(EMOTIONS_DATASET, repo_type="dataset", token=False)
             _emotions_library = RecordedMoves(EMOTIONS_DATASET)
         return _emotions_library
 

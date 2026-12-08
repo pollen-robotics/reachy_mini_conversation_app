@@ -1,4 +1,4 @@
-"""JSON-RPC methods for managing installed Hugging Face Space tools."""
+"""JSON-RPC methods for managing installed tool sources: Hugging Face Spaces and custom MCP servers."""
 
 import asyncio
 import logging
@@ -8,6 +8,7 @@ from collections.abc import Callable
 
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini_conversation_app.config import LOCKED_PROFILE, config
+from reachy_mini_conversation_app.mcp_client import redact_mcp_url
 from reachy_mini_conversation_app.tool_spaces import (
     ToolSpaceNotInstalledError,
     InstalledToolSpacesManifest,
@@ -35,11 +36,11 @@ def _space_settings_payload(manifest: InstalledToolSpacesManifest) -> dict[str, 
     return {
         "spaces": [
             {
-                "slug": space.slug,
+                "slug": space.name,
                 "private": space.private,
                 "tool_count": len(space.tools),
             }
-            for space in sorted(manifest.spaces, key=lambda installed_space: installed_space.slug)
+            for space in sorted(manifest.spaces, key=lambda installed_space: installed_space.name)
         ],
         "editable": LOCKED_PROFILE is None,
     }
@@ -52,8 +53,22 @@ def _error_detail(error: BaseException) -> str:
 def _required_slug(params: dict[str, Any]) -> str:
     slug = params.get("slug")
     if not isinstance(slug, str):
-        raise_tool_settings_error("invalid_tool_space_slug", "Enter a Space in owner/name format.")
+        raise_tool_settings_error("invalid_tool_space_slug", "Enter a Space in owner/name format, or an MCP URL.")
     return slug
+
+
+def _optional_text(params: dict[str, Any], name: str) -> str | None:
+    value = params.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise_tool_settings_error("invalid_tool_space_slug", f"'{name}' must be text.")
+    return value.strip() or None
+
+
+def _loggable(slug: str) -> str:
+    # A custom server's URL can hold a secret in its query.
+    return redact_mcp_url(slug.strip()) if "://" in slug else slug
 
 
 def register_tool_space_methods(
@@ -77,24 +92,30 @@ def register_tool_space_methods(
         if LOCKED_PROFILE is not None:
             raise_tool_settings_error("profile_locked", "Tool Space editing is locked.")
         slug = _required_slug(params)
+        allow_insecure_http = params.get("allow_insecure_http", False)
+        if not isinstance(allow_insecure_http, bool):
+            raise_tool_settings_error("invalid_tool_space_slug", "'allow_insecure_http' must be true or false.")
         try:
             result = await asyncio.to_thread(
                 install_tool_space,
                 slug,
                 instance_path,
                 install_only=True,
+                alias=_optional_text(params, "alias"),
+                token=_optional_text(params, "token"),
+                allow_insecure_http=allow_insecure_http,
             )
         except ToolSpaceAliasConflictError as exc:
             logger.warning("Tool Space alias conflict: %s", exc)
             raise_tool_settings_error("tool_space_alias_conflict", _error_detail(exc))
         except ValueError as exc:
-            logger.warning("Invalid tool Space slug %r: %s", slug, exc)
+            logger.warning("Invalid tool Space slug %r: %s", _loggable(slug), exc)
             raise_tool_settings_error("invalid_tool_space_slug", _error_detail(exc))
         except RuntimeError as exc:
-            logger.error("Failed to install tool Space %r: %s", slug, exc)
+            logger.error("Failed to install tool Space %r: %s", _loggable(slug), exc)
             raise_tool_settings_error("tool_space_install_failed", _error_detail(exc))
         except Exception as exc:
-            logger.exception("Unexpected failure installing tool Space %r", slug)
+            logger.exception("Unexpected failure installing tool Space %r", _loggable(slug))
             raise_tool_settings_error("tool_space_install_failed", _error_detail(exc))
 
         active_profile = canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE)
@@ -119,7 +140,7 @@ def register_tool_space_methods(
         tool_count = len(result.resolved_space.tools)
         tool_label = "tool" if tool_count == 1 else "tools"
         message = (
-            f"{action} {result.resolved_space.slug} with {tool_count} {tool_label}. "
+            f"{action} {result.resolved_space.name} with {tool_count} {tool_label}. "
             "Choose which personalities can use them in Tool access. "
             f"{apply_detail}"
         )
@@ -136,19 +157,19 @@ def register_tool_space_methods(
             result = await asyncio.to_thread(remove_tool_space, slug, instance_path)
             disabled_profiles = result.disabled_profiles
         except ToolSpaceNotInstalledError as exc:
-            logger.warning("Cannot remove tool Space %r: %s", slug, exc)
+            logger.warning("Cannot remove tool Space %r: %s", _loggable(slug), exc)
             raise_tool_settings_error("tool_space_not_installed", _error_detail(exc))
         except ToolSpaceProfileUpdateError as exc:
             logger.error("Failed to disable removed tool Space: %s", exc)
             raise_tool_settings_error("profile_disable_failed", _error_detail(exc))
         except ValueError as exc:
-            logger.warning("Invalid tool Space slug %r: %s", slug, exc)
+            logger.warning("Invalid tool Space slug %r: %s", _loggable(slug), exc)
             raise_tool_settings_error("invalid_tool_space_slug", _error_detail(exc))
         except RuntimeError as exc:
-            logger.error("Failed to remove tool Space %r: %s", slug, exc)
+            logger.error("Failed to remove tool Space %r: %s", _loggable(slug), exc)
             raise_tool_settings_error("tool_space_remove_failed", _error_detail(exc))
         except Exception as exc:
-            logger.exception("Unexpected failure removing tool Space %r", slug)
+            logger.exception("Unexpected failure removing tool Space %r", _loggable(slug))
             raise_tool_settings_error("tool_space_remove_failed", _error_detail(exc))
 
         active_profile = canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE)
@@ -167,7 +188,7 @@ def register_tool_space_methods(
         disabled_tool_count = sum(len(tool_ids) for _, tool_ids in disabled_profiles)
         tool_label = "tool" if disabled_tool_count == 1 else "tools"
         message = (
-            f"Removed {result.removed_space.slug}. Disabled {disabled_tool_count} {tool_label} across personalities. "
+            f"Removed {result.removed_space.name}. Disabled {disabled_tool_count} {tool_label} across personalities. "
             f"{apply_detail}"
         )
         return {
