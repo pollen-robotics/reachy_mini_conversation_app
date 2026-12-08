@@ -6,18 +6,21 @@ import json
 import asyncio
 import logging
 import argparse
+import itertools
 import threading
 from typing import Any
 from pathlib import Path
 from collections import Counter
 from dataclasses import field, asdict, replace, dataclass
 from urllib.parse import urlsplit
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Callable, Sequence
 
+import httpx
 from dotenv import set_key, unset_key, dotenv_values
 from huggingface_hub import HfApi, SpaceInfo, get_token
 from huggingface_hub.errors import RepositoryNotFoundError
 
+from reachy_mini.apps.sources.hf_auth import get_hf_token
 from reachy_mini_conversation_app.config import USER_PERSONALITIES_DIRNAME, config
 from reachy_mini_conversation_app.mcp_client import (
     McpClientError,
@@ -149,6 +152,9 @@ _V2_BUNDLED_SPACE_SLUGS = (
 # Formerly bundled Spaces now replaced by core tools; earlier installs still list their seeded copy.
 _RETIRED_BUNDLED_SPACE_SLUGS = ("pollen-robotics/reachy-mini-time-tool",)
 _SLUG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+# A Space page link, as copied from the browser: https://huggingface.co/spaces/owner/name[/...].
+_SPACE_URL_PATTERN = re.compile(r"^https?://(?:www\.)?(?:huggingface\.co|hf\.co)/spaces/([^/?#]+/[^/?#]+)")
+_SEARCH_RESULT_LIMIT = 8
 
 
 @dataclass(frozen=True)
@@ -534,7 +540,9 @@ def _restore_profile_toolsets(
 
 
 def _is_custom_server_url(source: str) -> bool:
-    return source.strip().lower().startswith(("http://", "https://"))
+    candidate = source.strip()
+    # A Space page link is a Space, not a server URL.
+    return candidate.lower().startswith(("http://", "https://")) and not _SPACE_URL_PATTERN.match(candidate)
 
 
 def server_token_env_name(alias: str) -> str:
@@ -590,8 +598,10 @@ def _stage_server_token(instance_path: str | Path, env_name: str, token: str) ->
 
 
 def validate_space_slug(slug: str) -> str:
-    """Validate a public HF Space slug."""
+    """Validate an HF Space slug, also accepting the Space's page URL."""
     candidate = slug.strip()
+    if url_match := _SPACE_URL_PATTERN.match(candidate):
+        candidate = url_match.group(1)
     if _SLUG_PATTERN.fullmatch(candidate) is None:
         raise ValueError(
             f"Invalid Space slug '{slug}'. Expected the form 'owner/space-name' with alnum, '.', '_' or '-'."
@@ -700,8 +710,27 @@ def _validate_space_info(slug: str, space_info: SpaceInfo) -> None:
         raise RuntimeError(f"Space '{slug}' is not a Gradio Space and cannot expose the standard MCP endpoint.")
 
 
+def current_hf_token() -> str | None:
+    """Return the token for Hub and Space calls: HF_TOKEN, then the robot's daemon sign-in, then `hf auth login`."""
+    # On a robot the daemon keeps its sign-in in its own store, which get_token() does not read.
+    return config.HF_TOKEN or get_hf_token() or get_token()
+
+
+class _SignedInMcpClient(RemoteMcpToolClient):
+    """MCP client that signs each connection in with the current token."""
+
+    async def _headers(self) -> Mapping[str, str]:
+        # Read per connection: the client is cached for the app's lifetime and the daemon refreshes its token.
+        token = await asyncio.to_thread(current_hf_token)
+        # HF's Spaces proxy reads this header and drops it, so the Space owner never sees the token;
+        # a plain Authorization header reaches the Space's code.
+        return {**self.server.headers, "X-HF-Authorization": f"Bearer {token}"} if token else self.server.headers
+
+
 def build_remote_client(space: InstalledToolSpace) -> RemoteMcpToolClient:
-    """Build an MCP client for an installed source, sending the HF token only to private Spaces."""
+    """Build an MCP client for an installed source: a custom server gets its own token, a Space the HF sign-in."""
+    token = None
+    client_class = RemoteMcpToolClient
     if space.is_custom_server:
         token = os.environ.get(space.token_env) if space.token_env else None
         if space.token_env and not token:
@@ -710,8 +739,9 @@ def build_remote_client(space: InstalledToolSpace) -> RemoteMcpToolClient:
             )
     else:
         validate_space_mcp_url(space.mcp_url)
-        token = (config.HF_TOKEN or get_token()) if space.private else None
-    return RemoteMcpToolClient(
+        # Public Spaces are signed in too: ZeroGPU charges the caller's quota, and anonymous callers get the least.
+        client_class = _SignedInMcpClient
+    return client_class(
         RemoteMcpServerConfig(
             alias=space.alias,
             url=space.mcp_url,
@@ -732,6 +762,101 @@ def build_remote_client(space: InstalledToolSpace) -> RemoteMcpToolClient:
             if tool.remote_name
         ],
     )
+
+
+# Exact messages of ZeroGPU's `spaces` package (0.53), which the Space returns verbatim. A loose match
+# would blame GPU time for any other quota, such as a weather API's monthly limit.
+_ZEROGPU_FAILURES = (
+    ("ZeroGPU quota", "gpu_quota", "The Hugging Face account has used up its GPU time for now."),
+    ("exceeded your ZeroGPU runs limit", "gpu_quota", "The Hugging Face account has used up its GPU runs for now."),
+    (
+        "Space app has reached its GPU limit",
+        "gpu_quota",
+        "No Hugging Face account was used, and the anonymous GPU time is used up.",
+    ),
+    ("ZeroGPU credits allocated", "gpu_quota", "Too many GPU jobs are already running on this account."),
+    ("The requested GPU duration (", "gpu_request_too_long", "This request needs more GPU time than allowed."),
+    ("No GPU was available", "gpu_busy", "No GPU was free in time; try again later."),
+)
+# Stages as Gradio's own client reads them: a stopped Space wakes on the next call, and one rebuilding still serves.
+_SPACE_STAGE_FAILURES = {
+    "PAUSED": ("space_paused", "The Space is paused by its owner."),
+    "STOPPED": ("space_asleep", "The Space is asleep; the first call wakes it, which takes about a minute."),
+    "SLEEPING": ("space_asleep", "The Space is asleep; the first call wakes it, which takes about a minute."),
+    "BUILDING": ("space_starting", "The Space is starting; try again in a minute."),
+    "APP_STARTING": ("space_starting", "The Space is starting; try again in a minute."),
+    "RUNNING_APP_STARTING": ("space_starting", "The Space is restarting; try again in a minute."),
+    "BUILD_ERROR": ("space_broken", "The Space is broken right now (build error)."),
+    "RUNTIME_ERROR": ("space_broken", "The Space is broken right now (runtime error)."),
+    "CONFIG_ERROR": ("space_broken", "The Space is broken right now (configuration error)."),
+    "NO_APP_FILE": ("space_broken", "The Space has no app to run."),
+    "DELETING": ("space_broken", "The Space is being deleted."),
+}
+
+
+def explain_zerogpu_failure(detail: str) -> dict[str, str] | None:
+    """Name a ZeroGPU failure from the Space's own message, as ``{"error", "reason", "detail"}``, else None."""
+    for marker, reason, message in _ZEROGPU_FAILURES:
+        if marker in detail:
+            return {"error": message, "reason": reason, "detail": detail}
+    return None
+
+
+def explain_space_failure(slug: str, detail: str) -> dict[str, str] | None:
+    """Name why a call to a Space failed in transport, from ZeroGPU's message or the Hub status; blocking.
+
+    Returns ``{"error", "reason", "detail"}``, or None when nothing more specific than ``detail`` is known.
+    """
+    if explained := explain_zerogpu_failure(detail):
+        return explained
+    # Remote failures look alike on the wire (HTML page, 404, "error response"); the Hub says what is wrong.
+    availability = check_space_availability(slug)
+    if availability["state"] in ("online", "unknown"):
+        return None
+    return {"error": availability["message"], "reason": availability["state"], "detail": detail}
+
+
+def check_space_availability(slug: str) -> dict[str, str]:
+    """Report whether a Space can serve tool calls, as ``{"state", "message"}``; blocking (one Hub call).
+
+    States: online, no_access, space_asleep, space_starting, space_paused, space_broken, or unknown when the
+    Hub is unreachable.
+    """
+    token = current_hf_token()
+    try:
+        space_info = HfApi().space_info(slug, timeout=10.0, token=token or False)
+    except RepositoryNotFoundError:
+        message = (
+            "The signed-in Hugging Face account cannot access this Space: it is private or was deleted."
+            if token
+            else "This Space is private or was deleted; sign in with a Hugging Face account that can access it."
+        )
+        return {"state": "no_access", "message": message}
+    except httpx.HTTPError as exc:
+        logger.warning("Could not check the status of Space '%s': %s", slug, exc)
+        return {"state": "unknown", "message": "Could not reach Hugging Face to check this Space."}
+
+    stage = space_info.runtime.stage if space_info.runtime else None
+    if stage in _SPACE_STAGE_FAILURES:
+        state, message = _SPACE_STAGE_FAILURES[stage]
+        return {"state": state, "message": message}
+    return {"state": "online", "message": "The Space is running."}
+
+
+def search_mcp_spaces(query: str) -> list[dict[str, object]]:
+    """Find running Gradio Spaces that expose MCP tools, best match first; blocking."""
+    token = current_hf_token()
+    results = HfApi().search_spaces(query, sdk="gradio", filter="mcp-server", token=token or False)
+    return [
+        {
+            "slug": space.id,
+            "title": space.title or space.id,
+            "emoji": space.emoji,
+            "description": space.ai_short_description,
+            "likes": space.likes,
+        }
+        for space in itertools.islice(results, _SEARCH_RESULT_LIMIT)
+    ]
 
 
 async def resolve_custom_server(
@@ -762,14 +887,14 @@ async def resolve_custom_server(
 
 
 async def resolve_tool_space(slug: str) -> InstalledToolSpace:
-    """Validate and discover tools from one HF Space, authenticating private Spaces with the HF token."""
+    """Validate and discover tools from one HF Space, signed in as the current Hugging Face account."""
     validated_slug = validate_space_slug(slug)
     if validated_slug in _RETIRED_BUNDLED_SPACE_SLUGS:
         raise ValueError(
             "The time Space has been replaced by the built-in get_time tool. Enable it under Tool access."
         )
     alias = normalize_space_alias(validated_slug)
-    token = config.HF_TOKEN or get_token()
+    token = current_hf_token()
     try:
         space_info = HfApi().space_info(validated_slug, timeout=10.0, token=token or False)
     except RepositoryNotFoundError as exc:

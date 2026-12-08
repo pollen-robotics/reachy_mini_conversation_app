@@ -370,7 +370,7 @@ Loading rules:
 
 You can install MCP-compatible Hugging Face Spaces as remote tool sources for this app. Private Spaces work too, as long as `HF_TOKEN` is set (or you have run `hf auth login`) for an account that can access them. To publish a new Space, follow [Creating and adding tools](#hugging-face-space-tools).
 
-Tools → Tool Spaces installs or refreshes a global source. Its tools then appear under Tools → Tool access for per-profile selection. Removing a Space removes its tools from every profile. Active-profile changes reconnect the conversation; other changes apply when selected.
+Tools → Tool Spaces installs or refreshes a global source: search the Hub for MCP Spaces by what they do, or paste a Space name or link. Each installed Space shows its live status (online, asleep, starting, paused, broken, no access), since community Spaces can go offline at any time. Its tools then appear under Tools → Tool access for per-profile selection. Removing a Space removes its tools from every profile. Active-profile changes reconnect the conversation; other changes apply when selected.
 
 The app accepts Hugging Face Spaces exposing the standard `/gradio_api/mcp/` endpoint, and custom MCP servers given by their URL (see below). Installation discovers the source's tools and assigns namespaced local IDs, so do not guess or hard-code those IDs beforehand.
 
@@ -409,7 +409,7 @@ reachy-mini-conversation-app tool-spaces remove hass
 - A custom server never receives the Hugging Face token.
 - For Home Assistant, use `/api/mcp/assist`, which serves only the entities exposed to Assist. By default `/api/mcp` also serves the Home Assistant tool set, which can perform any action and needs an administrator token. Create the token for a non-administrator user, and expose to Assist only entities anyone near the robot may control.
 
-Bundled Pollen Spaces use static specs and are enabled by the default profile. Newly bundled Spaces are added to existing installations without restoring older tools the user removed. The former time Space is dropped from existing installations, and profiles that enabled it use the built-in `get_time` tool instead. Reinstalling that Space is rejected; enable `get_time` under Tool access. Custom Spaces are validated through the Hugging Face Hub; HF tokens are sent only to private Spaces. Tool metadata is cached in:
+Bundled Pollen Spaces use static specs and are enabled by the default profile. Newly bundled Spaces are added to existing installations without restoring older tools the user removed. The former time Space is dropped from existing installations, and profiles that enabled it use the built-in `get_time` tool instead. Reinstalling that Space is rejected; enable `get_time` under Tool access. Custom Spaces are validated through the Hugging Face Hub. Every Space call is signed in with the HF token when one is set, so ZeroGPU Spaces use that account's GPU quota rather than the small anonymous one. The token goes in the `X-HF-Authorization` header, which Hugging Face reads and removes before the request reaches the Space, so the Space's code never sees it. When a call fails, the tool reports why: no access, Space paused, starting or broken, GPU quota used up, or a job longer than allowed. Tool metadata is cached in:
 
 - `installed_tool_spaces.json` in the managed app instance directory
 - `external_content/installed_tool_spaces.json` in terminal mode

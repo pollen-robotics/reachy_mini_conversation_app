@@ -15,10 +15,16 @@ import reachy_mini_conversation_app.config as config_mod
 from reachy_mini_conversation_app.main import main
 from reachy_mini_conversation_app.mcp_client import RemoteToolSpec, RemoteMcpToolClient
 from reachy_mini_conversation_app.tool_spaces import (
+    InstalledToolSpace,
     ToolSpaceProfileUpdateError,
     remove_tool_space,
     install_tool_space,
+    build_remote_client,
+    validate_space_slug,
+    explain_space_failure,
+    explain_zerogpu_failure,
     resolve_tool_space_sync,
+    check_space_availability,
     handle_tool_spaces_command,
     read_installed_tool_spaces,
     migrate_bundled_tool_spaces,
@@ -176,17 +182,18 @@ def test_tool_spaces_add_installs_private_space_with_token(
     [
         (True, None, "hf_test_token", "Bearer hf_test_token"),
         (True, "hf_env_token", None, "Bearer hf_env_token"),
-        (False, None, "hf_test_token", None),
+        (False, None, "hf_test_token", "Bearer hf_test_token"),
+        (False, None, None, None),
     ],
 )
-def test_resolve_tool_space_sends_auth_only_to_private_spaces(
+def test_resolve_tool_space_signs_in_to_every_space(
     monkeypatch: pytest.MonkeyPatch,
     private: bool,
     configured_token: str | None,
     login_token: str | None,
     expected_authorization: str | None,
 ) -> None:
-    """Private Spaces use the configured/login token while public Spaces receive no credentials."""
+    """Every Space is signed in through the proxy header, so ZeroGPU charges the user's quota; no token sends none."""
     monkeypatch.setattr(
         "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
         lambda self, slug, **kwargs: _mock_private_space_info(slug) if private else _mock_public_space_info(slug),
@@ -197,7 +204,10 @@ def test_resolve_tool_space_sends_auth_only_to_private_spaces(
 
     async def _capture_authorization(self: RemoteMcpToolClient) -> list[RemoteToolSpec]:
         nonlocal authorization
-        authorization = self.server.headers.get("Authorization")
+        headers = await self._headers()
+        # The Space code must never see the token: only the proxy reads X-HF-Authorization.
+        assert "Authorization" not in headers
+        authorization = headers.get("X-HF-Authorization")
         return await _mock_list_tool_specs(self)
 
     monkeypatch.setattr(
@@ -208,6 +218,24 @@ def test_resolve_tool_space_sends_auth_only_to_private_spaces(
     resolve_tool_space_sync(PRIVATE_SPACE_SLUG if private else SEARCH_SPACE_SLUG)
 
     assert authorization == expected_authorization
+
+
+@pytest.mark.asyncio
+async def test_space_client_sends_the_current_token_on_each_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cached client follows the daemon's token refresh instead of keeping the one it was built with."""
+    tokens = iter(["hf_before_refresh", "hf_after_refresh"])
+    monkeypatch.setattr(config_mod.config, "HF_TOKEN", None)
+    monkeypatch.setattr("reachy_mini_conversation_app.tool_spaces.get_hf_token", lambda: next(tokens))
+    space = InstalledToolSpace(
+        slug=SEARCH_SPACE_SLUG,
+        alias="example_search_tool",
+        mcp_url="https://example-search-tool.hf.space/gradio_api/mcp/",
+        private=False,
+    )
+    client = build_remote_client(space)
+
+    assert (await client._headers())["X-HF-Authorization"] == "Bearer hf_before_refresh"
+    assert (await client._headers())["X-HF-Authorization"] == "Bearer hf_after_refresh"
 
 
 def test_tool_spaces_add_private_space_without_token_hints_at_auth(
@@ -729,6 +757,146 @@ def test_install_tool_space_refreshes_cached_metadata(
     matching_spaces = [space for space in refreshed_result.manifest.spaces if space.slug == SEARCH_SPACE_SLUG]
     assert len(matching_spaces) == 1
     assert matching_spaces[0].tools[0].description == "Refreshed description"
+
+
+def _raise_not_found(self: object, slug: str, **kwargs: object) -> SimpleNamespace:
+    raise RepositoryNotFoundError(
+        "404 Client Error", response=httpx.Response(404, request=httpx.Request("GET", "https://hf.co"))
+    )
+
+
+def test_explain_space_failure_names_zerogpu_quota_without_asking_the_hub(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ZeroGPU quota message is recognised from the Space's own text."""
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.HfApi.space_info", MagicMock(side_effect=AssertionError)
+    )
+    detail = "You have exceeded your free ZeroGPU quota (60s requested vs. 12s left). Try again in 3:10:00."
+
+    explained = explain_space_failure("someone/song", detail)
+
+    assert explained is not None
+    assert (explained["reason"], explained["detail"]) == ("gpu_quota", detail)
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "You exceeded your monthly OpenWeather API calls.",
+        "You have exceeded your monthly translation limit.",
+        "The input image is larger than the maximum allowed size.",
+    ],
+)
+def test_explain_zerogpu_failure_leaves_other_errors_alone(detail: str) -> None:
+    """Another service's quota or size limit is not blamed on GPU time."""
+    assert explain_zerogpu_failure(detail) is None
+
+
+@pytest.mark.parametrize(
+    ("detail", "reason"),
+    [
+        ("Space app has reached its GPU limit. Retry later.", "gpu_quota"),
+        ("You have exceeded your ZeroGPU runs limit", "gpu_quota"),
+        ("The requested GPU duration (300s) is larger than the maximum allowed", "gpu_request_too_long"),
+        ("No GPU was available after 60s. Retry later.", "gpu_busy"),
+    ],
+)
+def test_explain_zerogpu_failure_names_zerogpu_messages(detail: str, reason: str) -> None:
+    """Each ZeroGPU message, as the `spaces` package words it, gets its own reason."""
+    explained = explain_zerogpu_failure(detail)
+
+    assert explained is not None
+    assert explained["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    ("stage", "reason"),
+    [
+        ("PAUSED", "space_paused"),
+        ("SLEEPING", "space_asleep"),
+        # Gradio's client wakes a stopped Space, and a Space rebuilding keeps serving the old version.
+        ("STOPPED", "space_asleep"),
+        ("RUNTIME_ERROR", "space_broken"),
+    ],
+)
+def test_explain_space_failure_reads_the_space_stage(monkeypatch: pytest.MonkeyPatch, stage: str, reason: str) -> None:
+    """An opaque transport failure is explained by the Space's Hub status."""
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
+        lambda self, slug, **kwargs: SimpleNamespace(runtime=SimpleNamespace(stage=stage)),
+    )
+
+    explained = explain_space_failure("someone/song", "MCPError: Unexpected content type: text/html")
+
+    assert explained is not None
+    assert explained["reason"] == reason
+
+
+def test_explain_space_failure_reports_no_access_for_the_signed_in_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Hub hides private Spaces behind a 404, which means no access for this account."""
+    monkeypatch.setattr("reachy_mini_conversation_app.tool_spaces.HfApi.space_info", _raise_not_found)
+    monkeypatch.setattr(config_mod.config, "HF_TOKEN", "hf_user")
+
+    explained = explain_space_failure("someone/private", "MCPError: Not Found")
+
+    assert explained is not None
+    assert explained["reason"] == "no_access"
+    assert "signed-in" in explained["error"]
+
+
+def test_check_space_availability_reports_online_and_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A running Space is online; an unreachable Hub is unknown rather than an error."""
+    for stage in ("RUNNING", "RUNNING_BUILDING"):
+        monkeypatch.setattr(
+            "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
+            lambda self, slug, stage=stage, **kwargs: SimpleNamespace(runtime=SimpleNamespace(stage=stage)),
+        )
+        assert check_space_availability("someone/song")["state"] == "online"
+
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
+        MagicMock(side_effect=httpx.ConnectError("offline")),
+    )
+    assert check_space_availability("someone/song")["state"] == "unknown"
+
+
+def test_validate_space_slug_accepts_hub_links_only() -> None:
+    """A Space page link is reduced to its slug; links to other sites stay invalid."""
+    assert validate_space_slug("https://huggingface.co/spaces/owner/my-space/tree/main") == "owner/my-space"
+    assert validate_space_slug("https://hf.co/spaces/owner/my-space") == "owner/my-space"
+    with pytest.raises(ValueError):
+        validate_space_slug("https://example.com/spaces/owner/my-space")
+
+
+def test_install_tool_space_takes_a_space_link_as_a_space(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pasted Space page link installs the Space, not a custom server at the page URL."""
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
+        lambda self, slug, **kwargs: _mock_public_space_info(slug),
+    )
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.RemoteMcpToolClient.list_tool_specs",
+        _mock_list_tool_specs,
+    )
+
+    result = install_tool_space(f"https://huggingface.co/spaces/{SEARCH_SPACE_SLUG}", tmp_path, install_only=True)
+
+    assert result.resolved_space.slug == SEARCH_SPACE_SLUG
+    assert not result.resolved_space.is_custom_server
+
+
+def test_explain_space_failure_keeps_unexplained_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A running Space, or a Hub that cannot be reached, leaves the original error alone."""
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
+        lambda self, slug, **kwargs: SimpleNamespace(runtime=SimpleNamespace(stage="RUNNING")),
+    )
+    assert explain_space_failure("someone/song", "bad input") is None
+
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
+        MagicMock(side_effect=httpx.ConnectError("offline")),
+    )
+    assert explain_space_failure("someone/song", "bad input") is None
 
 
 CUSTOM_SERVER_URL = "http://homeassistant.local:8123/api/mcp"

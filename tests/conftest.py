@@ -28,6 +28,12 @@ os.environ["GESTURES_ENABLED"] = "false"
 
 
 @pytest.fixture(autouse=True)
+def _no_daemon_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a robot daemon's stored HF sign-in on this machine out of the tests."""
+    monkeypatch.setattr("reachy_mini_conversation_app.tool_spaces.get_hf_token", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_gesture_model_on_disk_or_network(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep every test away from the network and this machine's model caches; tests that need files fake them."""
     import reachy_mini_conversation_app.gestures as gestures
