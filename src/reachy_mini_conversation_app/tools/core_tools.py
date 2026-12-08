@@ -18,6 +18,7 @@ from reachy_mini_conversation_app.mcp_client import McpClientError, McpToolTimeo
 from reachy_mini_conversation_app.tool_spaces import (
     build_remote_client,
     explain_space_failure,
+    explain_zerogpu_failure,
     read_installed_tool_spaces,
 )
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
@@ -167,7 +168,8 @@ class RemoteMcpTool(Tool):
 
         payload = dict(result)
         if payload.get("status") == "error":
-            explained = await asyncio.to_thread(explain_space_failure, self._space_slug, payload.get("text") or "")
+            # The Space answered, so it is up: only its own message can say more, no Hub lookup.
+            explained = explain_zerogpu_failure(payload.get("text") or "")
             if explained is not None:
                 logger.warning("Remote MCP tool %s from %s failed: %s", self.name, self._space_slug, explained)
                 return {**explained, "tool_space_slug": self._space_slug}
@@ -403,16 +405,16 @@ def _resolve_remote_tools(tool_names: list[str], instance_path: str | Path | Non
             logger.warning(
                 "Tools enabled from '%s' are missing from the install manifest and will be skipped: %s. "
                 "Re-run 'tool-spaces add %s' to refresh.",
-                installed_space.slug,
+                installed_space.name,
                 ", ".join(missing_tool_names),
-                installed_space.slug,
+                installed_space.name,
             )
 
-        client = build_remote_client(
-            installed_space.alias,
-            installed_space.mcp_url,
-            cached_tools=installed_space.tools,
-        )
+        try:
+            client = build_remote_client(installed_space)
+        except ValueError as exc:
+            logger.warning("Skipping tools from '%s': %s", installed_space.name, exc)
+            continue
         for remote_tool in installed_space.tools:
             if remote_tool.local_name not in enabled_tool_names:
                 continue
@@ -420,7 +422,7 @@ def _resolve_remote_tools(tool_names: list[str], instance_path: str | Path | Non
             cached_tool = _LOADED_REMOTE_TOOL_CACHE.get(cache_key)
             if cached_tool is None:
                 cached_tool = RemoteMcpTool(
-                    slug=installed_space.slug,
+                    slug=installed_space.name,
                     name=remote_tool.local_name,
                     description=remote_tool.description,
                     parameters_schema=remote_tool.parameters_schema,

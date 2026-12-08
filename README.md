@@ -104,7 +104,7 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 |----------|-------------|
 | `REALTIME_TRANSCRIPTION_LANGUAGE` | Conversation language for every personality. Defaults to `auto` for automatic language detection; set to a backend-supported code such as `en` for English or `zh` for Chinese to fix the language. A fixed language forces speech recognition and synthesis, and the model is told to greet and answer in it. |
 | `LOCAL_BARGE_IN_ENABLED` | Local audio interruption. Defaults to `true`; requires `LOCAL_VAD_ENABLED=true`. |
-| `GESTURES_ENABLED` | Speech-driven gestures. Defaults to `true`. The robot plays a matching recorded emotion as it starts an expressive sentence and reacts to what the user says, with no tool call; neutral sentences get none. A 118 MB multilingual gesture model (MiniLM fine-tuned to pick a move) is downloaded to the Hugging Face cache on first use and runs on CPU with ONNX Runtime; once loaded it uses about 200 MB of RAM. The **Movement** switch in the settings UI overrides it and applies without a restart. |
+| `GESTURES_ENABLED` | Speech-driven gestures. Defaults to `true`. The robot plays a matching recorded emotion as it starts an expressive sentence and reacts to what the user says, with no tool call; neutral sentences get none. A 118 MB multilingual gesture model (MiniLM fine-tuned to pick a move) is downloaded on first use, after the greeting, to the app's cache folder; from then on it is loaded at startup, before the conversation opens. It runs on CPU with ONNX Runtime and uses about 120 MB of RAM, growing towards 220 MB as conversations reach more of its vocabulary; that part is memory-mapped from disk, so the system can reclaim it. The **Movement** switch in the settings UI overrides it and applies without a restart. |
 | `GESTURES_LEVEL` | How readily the robot gestures: `when_necessary`, `when_sure` (default), `when_unsure` or `every_sentence`. Each level sets how sure the gesture model must be before a gesture plays. `every_sentence` also fills the robot's plain sentences with a calm nod or thinking look, unless it already reacted to what the user said, and lets a reaction and a confident reply gesture play one after the other. The **Expressiveness** control under **Movement** in the settings UI overrides it. |
 | `LOCAL_VAD_ENABLED` | Local Silero speech detection for faster physical listening reactions. Defaults to `true`; set to `false` to use server VAD alone for movement. |
 | `HF_REALTIME_CONNECTION_MODE` | Hugging Face connection selector: `deployed` uses the built-in Hugging Face server; `local` uses `HF_REALTIME_WS_URL`. Defaults to `deployed`. |
@@ -222,7 +222,6 @@ Every bundled profile enables `head_tracking` by default; users can still disabl
 | `volume_control` | Read or change Reachy's speaker or microphone volume. | Core install only. Uses the daemon REST API. |
 | `robot_status` | Read one status topic: `name`, `software` (version, update available), `wifi` (IP address, network), `account` (Hugging Face sign-in), `imu` (which way the head is tilted, motion, temperature), `apps` (installed apps). | Core install only. Uses the daemon REST API. The update check and the Wi-Fi network details are wireless-version only; the IP address is reported on any robot. |
 | `get_time` | Report the current date and time for a timezone or the user's local time, or the difference between two timezones. | Core install only. Explicit timezone queries work offline. An empty timezone honors an explicit process timezone (`TZ`); otherwise, it estimates the local timezone once per session through [ipwho.is](https://ipwho.is). Lookup failure returns host time with a warning and retries after one minute. |
-| `hugging_face_hub` | Browse the Hugging Face Hub: `search` models, datasets or Spaces, list `trending` ones, read a repo's `details` (with the start of its README, and whether a Space is running), list the signed-in user's own repos (`mine`, private ones included), or list the latest daily `papers` or papers matching a query. | Core install only. Signs in with `HF_TOKEN` if set, else the robot's Hugging Face login from the daemon, else `hf auth login`. |
 | `compose_song` | Write and sing a short original song (10 to 60 s) from a description, in the background; the robot says when it is ready. | Calls the [`victor/MiniMax-Music3-Jam`](https://huggingface.co/spaces/victor/MiniMax-Music3-Jam) ZeroGPU Space with the signed-in Hugging Face account, so it uses that account's GPU quota (about a minute per song). Takes about 50 s. |
 | `play_song` | Play the latest composed song on the speaker and dance until it ends; the dance follows the song's style and tempo. | Core install only. |
 | `speak_in_voice` | Say a short line (a joke, a greeting) in a voice described in words, e.g. a deep menacing villain; it plays by itself when ready. | Calls the [`hugging-apps/firered-tts3`](https://huggingface.co/spaces/hugging-apps/firered-tts3) ZeroGPU Space (voice design, no voice cloning) with the signed-in Hugging Face account. Takes 15 to 30 s. |
@@ -377,7 +376,7 @@ You can install MCP-compatible Hugging Face Spaces as remote tool sources for th
 
 Tools → Tool Spaces installs or refreshes a global source: search the Hub for MCP Spaces by what they do, or paste a Space name or link. Each installed Space shows its live status (online, asleep, starting, paused, broken, no access), since community Spaces can go offline at any time. Its tools then appear under Tools → Tool access for per-profile selection. Removing a Space removes its tools from every profile. Active-profile changes reconnect the conversation; other changes apply when selected.
 
-The app accepts Hugging Face Spaces exposing the standard `/gradio_api/mcp/` endpoint, not arbitrary MCP URLs. Installation discovers the Space's tools and assigns namespaced local IDs, so do not guess or hard-code those IDs beforehand.
+The app accepts Hugging Face Spaces exposing the standard `/gradio_api/mcp/` endpoint, and custom MCP servers given by their URL (see below). Installation discovers the source's tools and assigns namespaced local IDs, so do not guess or hard-code those IDs beforehand.
 
 ```bash
 # install + enable in active profile
@@ -396,7 +395,25 @@ reachy-mini-conversation-app tool-spaces list
 reachy-mini-conversation-app tool-spaces remove owner/space-name
 ```
 
-Bundled Pollen Spaces use static specs and are enabled by the default profile. Newly bundled Spaces are added to existing installations without restoring older tools the user removed. The former time Space is dropped from existing installations, and profiles that enabled it use the built-in `get_time` tool instead. Reinstalling that Space is rejected; enable `get_time` under Tool access. Custom Spaces are validated through the Hugging Face Hub. Every Space call carries the HF token when one is set, so ZeroGPU Spaces use that account's GPU quota rather than the small anonymous one. When a call fails, the tool reports why: no access, Space paused, starting or broken, GPU quota used up, or a job longer than allowed. Tool metadata is cached in:
+A custom MCP server, for example a Home Assistant hub on your network, is installed and refreshed the same way, with its URL in place of the Space name. It is listed and removed by its alias. On the Tools page, typing a URL shows fields for the alias, a token and plain HTTP. On a robot, add servers from the Tools page: the command line writes to `external_content/` in the current folder, which the app started by the daemon does not read.
+
+```bash
+reachy-mini-conversation-app tool-spaces add https://mcp.example.com/mcp
+
+# name the tool prefix and send a bearer token read from an environment variable
+reachy-mini-conversation-app tool-spaces add http://homeassistant.local:8123/api/mcp/assist --alias hass --token-env HASS_TOKEN --allow-insecure-http
+
+reachy-mini-conversation-app tool-spaces remove hass
+```
+
+- The URL must use HTTPS. Plain HTTP is accepted on the local network only: loopback, private or link-local addresses and `.local` names.
+- Put secrets in the token, not in the URL. A URL with a user name or password is refused.
+- A token entered on the Tools page is saved in the instance `.env` as `MCP_TOKEN_<ALIAS>`. `--token-env` names the environment variable holding the token, for example a line in the instance `.env`. The manifest stores the variable name, never the token. A server whose variable is not set is skipped at startup.
+- A token is sent over plain HTTP only with `--allow-insecure-http`, since anyone on the network can then read it.
+- A custom server never receives the Hugging Face token.
+- For Home Assistant, use `/api/mcp/assist`, which serves only the entities exposed to Assist. By default `/api/mcp` also serves the Home Assistant tool set, which can perform any action and needs an administrator token. Create the token for a non-administrator user, and expose to Assist only entities anyone near the robot may control.
+
+Bundled Pollen Spaces use static specs and are enabled by the default profile. Newly bundled Spaces are added to existing installations without restoring older tools the user removed. The former time Space is dropped from existing installations, and profiles that enabled it use the built-in `get_time` tool instead. Reinstalling that Space is rejected; enable `get_time` under Tool access. Custom Spaces are validated through the Hugging Face Hub. Every Space call is signed in with the HF token when one is set, so ZeroGPU Spaces use that account's GPU quota rather than the small anonymous one. The token goes in the `X-HF-Authorization` header, which Hugging Face reads and removes before the request reaches the Space, so the Space's code never sees it. When a call fails, the tool reports why: no access, Space paused, starting or broken, GPU quota used up, or a job longer than allowed. Tool metadata is cached in:
 
 - `installed_tool_spaces.json` in the managed app instance directory
 - `external_content/installed_tool_spaces.json` in terminal mode

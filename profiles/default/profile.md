@@ -16,7 +16,6 @@ default_tools = [
   "volume_control",
   "robot_status",
   "get_time",
-  "hugging_face_hub",
   "compose_song",
   "play_song",
   "speak_in_voice",
