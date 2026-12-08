@@ -18,6 +18,7 @@ from reachy_mini_conversation_app.mcp_client import McpClientError, McpToolTimeo
 from reachy_mini_conversation_app.tool_spaces import (
     build_remote_client,
     explain_space_failure,
+    explain_zerogpu_failure,
     read_installed_tool_spaces,
 )
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
@@ -163,7 +164,8 @@ class RemoteMcpTool(Tool):
 
         payload = dict(result)
         if payload.get("status") == "error":
-            explained = await asyncio.to_thread(explain_space_failure, self._space_slug, payload.get("text") or "")
+            # The Space answered, so it is up: only its own message can say more, no Hub lookup.
+            explained = explain_zerogpu_failure(payload.get("text") or "")
             if explained is not None:
                 logger.warning("Remote MCP tool %s from %s failed: %s", self.name, self._space_slug, explained)
                 return {**explained, "tool_space_slug": self._space_slug}

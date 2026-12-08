@@ -22,6 +22,7 @@ from reachy_mini_conversation_app.tool_spaces import (
     build_remote_client,
     validate_space_slug,
     explain_space_failure,
+    explain_zerogpu_failure,
     resolve_tool_space_sync,
     check_space_availability,
     handle_tool_spaces_command,
@@ -778,8 +779,44 @@ def test_explain_space_failure_names_zerogpu_quota_without_asking_the_hub(monkey
 
 
 @pytest.mark.parametrize(
+    "detail",
+    [
+        "You exceeded your monthly OpenWeather API calls.",
+        "You have exceeded your monthly translation limit.",
+        "The input image is larger than the maximum allowed size.",
+    ],
+)
+def test_explain_zerogpu_failure_leaves_other_errors_alone(detail: str) -> None:
+    """Another service's quota or size limit is not blamed on GPU time."""
+    assert explain_zerogpu_failure(detail) is None
+
+
+@pytest.mark.parametrize(
+    ("detail", "reason"),
+    [
+        ("Space app has reached its GPU limit. Retry later.", "gpu_quota"),
+        ("You have exceeded your ZeroGPU runs limit", "gpu_quota"),
+        ("The requested GPU duration (300s) is larger than the maximum allowed", "gpu_request_too_long"),
+        ("No GPU was available after 60s. Retry later.", "gpu_busy"),
+    ],
+)
+def test_explain_zerogpu_failure_names_zerogpu_messages(detail: str, reason: str) -> None:
+    """Each ZeroGPU message, as the `spaces` package words it, gets its own reason."""
+    explained = explain_zerogpu_failure(detail)
+
+    assert explained is not None
+    assert explained["reason"] == reason
+
+
+@pytest.mark.parametrize(
     ("stage", "reason"),
-    [("PAUSED", "space_paused"), ("SLEEPING", "space_asleep"), ("RUNTIME_ERROR", "space_broken")],
+    [
+        ("PAUSED", "space_paused"),
+        ("SLEEPING", "space_asleep"),
+        # Gradio's client wakes a stopped Space, and a Space rebuilding keeps serving the old version.
+        ("STOPPED", "space_asleep"),
+        ("RUNTIME_ERROR", "space_broken"),
+    ],
 )
 def test_explain_space_failure_reads_the_space_stage(monkeypatch: pytest.MonkeyPatch, stage: str, reason: str) -> None:
     """An opaque transport failure is explained by the Space's Hub status."""
@@ -808,11 +845,12 @@ def test_explain_space_failure_reports_no_access_for_the_signed_in_account(monke
 
 def test_check_space_availability_reports_online_and_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     """A running Space is online; an unreachable Hub is unknown rather than an error."""
-    monkeypatch.setattr(
-        "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
-        lambda self, slug, **kwargs: SimpleNamespace(runtime=SimpleNamespace(stage="RUNNING")),
-    )
-    assert check_space_availability("someone/song")["state"] == "online"
+    for stage in ("RUNNING", "RUNNING_BUILDING"):
+        monkeypatch.setattr(
+            "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",
+            lambda self, slug, stage=stage, **kwargs: SimpleNamespace(runtime=SimpleNamespace(stage=stage)),
+        )
+        assert check_space_availability("someone/song")["state"] == "online"
 
     monkeypatch.setattr(
         "reachy_mini_conversation_app.tool_spaces.HfApi.space_info",

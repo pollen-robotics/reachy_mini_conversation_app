@@ -3,7 +3,7 @@ import json
 import importlib
 from types import ModuleType
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -359,13 +359,8 @@ async def test_remote_tool_error_result_is_explained_when_known(
         {"status": "error", "namespaced_tool_name": SEARCH_CLIENT_TOOL_ID, "text": "query too long"},
     ]
     monkeypatch.setattr(tool_spaces_mod, "build_remote_client", lambda *a, **k: client)
-    monkeypatch.setattr(
-        tool_spaces_mod,
-        "explain_space_failure",
-        lambda slug, detail: (
-            {"error": "quota", "reason": "gpu_quota", "detail": detail} if "quota" in detail else None
-        ),
-    )
+    # The Space answered, so its status is not looked up on the Hub.
+    monkeypatch.setattr(tool_spaces_mod, "explain_space_failure", MagicMock(side_effect=AssertionError))
     write_installed_tool_spaces(None, InstalledToolSpacesManifest(spaces=[_installed_search_space()]))
 
     core_tools_mod = _reload_core_tools()

@@ -764,21 +764,27 @@ def build_remote_client(space: InstalledToolSpace) -> RemoteMcpToolClient:
     )
 
 
-# Messages raised by ZeroGPU's `spaces` package (0.51), surfaced verbatim by the Space.
+# Exact messages of ZeroGPU's `spaces` package (0.53), which the Space returns verbatim. A loose match
+# would blame GPU time for any other quota, such as a weather API's monthly limit.
 _ZEROGPU_FAILURES = (
-    ("exceeded your", "gpu_quota", "The Hugging Face account has used up its GPU time for now."),
-    ("reached its GPU limit", "gpu_quota", "No Hugging Face account was used, and the anonymous GPU time is used up."),
+    ("ZeroGPU quota", "gpu_quota", "The Hugging Face account has used up its GPU time for now."),
+    ("exceeded your ZeroGPU runs limit", "gpu_quota", "The Hugging Face account has used up its GPU runs for now."),
+    (
+        "Space app has reached its GPU limit",
+        "gpu_quota",
+        "No Hugging Face account was used, and the anonymous GPU time is used up.",
+    ),
     ("ZeroGPU credits allocated", "gpu_quota", "Too many GPU jobs are already running on this account."),
-    ("larger than the maximum allowed", "gpu_request_too_long", "This request needs more GPU time than allowed."),
+    ("The requested GPU duration (", "gpu_request_too_long", "This request needs more GPU time than allowed."),
     ("No GPU was available", "gpu_busy", "No GPU was free in time; try again later."),
 )
+# Stages as Gradio's own client reads them: a stopped Space wakes on the next call, and one rebuilding still serves.
 _SPACE_STAGE_FAILURES = {
     "PAUSED": ("space_paused", "The Space is paused by its owner."),
-    "STOPPED": ("space_paused", "The Space is stopped."),
+    "STOPPED": ("space_asleep", "The Space is asleep; the first call wakes it, which takes about a minute."),
     "SLEEPING": ("space_asleep", "The Space is asleep; the first call wakes it, which takes about a minute."),
     "BUILDING": ("space_starting", "The Space is starting; try again in a minute."),
     "APP_STARTING": ("space_starting", "The Space is starting; try again in a minute."),
-    "RUNNING_BUILDING": ("space_starting", "The Space is restarting; try again in a minute."),
     "RUNNING_APP_STARTING": ("space_starting", "The Space is restarting; try again in a minute."),
     "BUILD_ERROR": ("space_broken", "The Space is broken right now (build error)."),
     "RUNTIME_ERROR": ("space_broken", "The Space is broken right now (runtime error)."),
@@ -788,15 +794,21 @@ _SPACE_STAGE_FAILURES = {
 }
 
 
-def explain_space_failure(slug: str, detail: str) -> dict[str, str] | None:
-    """Name why a Space tool call failed, from the Space's own message or its Hub status; blocking.
-
-    Returns ``{"error", "reason", "detail"}``, or None when nothing more specific than ``detail`` is known.
-    """
+def explain_zerogpu_failure(detail: str) -> dict[str, str] | None:
+    """Name a ZeroGPU failure from the Space's own message, as ``{"error", "reason", "detail"}``, else None."""
     for marker, reason, message in _ZEROGPU_FAILURES:
         if marker in detail:
             return {"error": message, "reason": reason, "detail": detail}
+    return None
 
+
+def explain_space_failure(slug: str, detail: str) -> dict[str, str] | None:
+    """Name why a call to a Space failed in transport, from ZeroGPU's message or the Hub status; blocking.
+
+    Returns ``{"error", "reason", "detail"}``, or None when nothing more specific than ``detail`` is known.
+    """
+    if explained := explain_zerogpu_failure(detail):
+        return explained
     # Remote failures look alike on the wire (HTML page, 404, "error response"); the Hub says what is wrong.
     availability = check_space_availability(slug)
     if availability["state"] in ("online", "unknown"):
