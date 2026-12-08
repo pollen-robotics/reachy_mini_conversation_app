@@ -1470,6 +1470,16 @@ button {
   margin-top: 14px;
 }
 
+.settings-tool-server-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-tool-server-fields[hidden] {
+  display: none;
+}
+
 .settings-tool-space-controls {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

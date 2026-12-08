@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reachy_mini_conversation_app"
-version = "1.3.0"
+version = "1.3.1"
 authors = [{ name = "Pollen Robotics", email = "contact@pollen-robotics.com" }]
 description = ""
 readme = "README.md"
@@ -15,6 +15,10 @@ dependencies = [
     "huggingface-hub>=1.17.0",
     "httpx>=0.28.1",
     "sentencepiece>=0.2.1",
+    #Gesture model and local speech detection; reachy-mini pins the same version
+    "onnxruntime>=1.27.0",
+    #Takes the locks huggingface-hub downloads under; the same floor as huggingface-hub
+    "filelock>=3.10.0",
 
     #Environment variables
     "python-dotenv",
