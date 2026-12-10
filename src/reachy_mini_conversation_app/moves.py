@@ -603,7 +603,8 @@ class MovementManager:
         if self._track_anchor is not None:
             head_pose, antennas, body_yaw = primary_full_body_pose
             move = self.state.current_move
-            if move is None:
+            # Idle moves recenter on neutral; tracking hid them, so they must not move the head now.
+            if move is None or isinstance(move, (BreathingMove, SettleMove)):
                 head_pose = self._track_anchor.copy()
             elif isinstance(move, EmotionQueueMove):
                 head_pose = compose_world_offset(self._track_anchor, head_pose)

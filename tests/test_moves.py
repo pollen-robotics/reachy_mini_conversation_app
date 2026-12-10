@@ -123,6 +123,12 @@ def test_speaking_anchor_composes_emotions_and_holds_dances_from_neutral() -> No
     head, _, _ = manager._get_primary_pose(manager._now())
     assert np.allclose(head, anchor)
 
+    # Idle breathing (running unseen under tracking) must not pull the head to neutral.
+    manager.state.current_move = BreathingMove(np.eye(4), (0.0, 0.0), 1.0)
+    manager.state.move_start_time = manager._now() - 5.0
+    head, _, _ = manager._get_primary_pose(manager._now())
+    assert np.allclose(head, anchor)
+
     # Emotion: composed onto the anchor exactly like the daemon wobble.
     emotion_head = create_head_pose(0, 0, 0, 0, 0, 15, degrees=True)
     recorded = MagicMock()
