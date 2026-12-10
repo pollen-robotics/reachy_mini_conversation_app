@@ -99,6 +99,10 @@ def test_head_tracking_follows_speaking() -> None:
         manager.set_speaking(True)
         assert _wait_for(lambda: call(weight=0.0) in robot.start_head_tracking.call_args_list)
         assert _wait_for(lambda: manager._track_anchor is not None)
+        # The anchor reaches the daemon before the pause, so the head never sees a stale pose.
+        calls = robot.mock_calls
+        pause = calls.index(call.start_head_tracking(weight=0.0))
+        assert any(c[0] == "set_target" and "head" in c[2] for c in calls[:pause])
 
         # Done speaking hands the head back to tracking.
         robot.start_head_tracking.reset_mock()
