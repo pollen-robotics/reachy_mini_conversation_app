@@ -99,6 +99,10 @@ def test_head_tracking_follows_speaking() -> None:
         manager.set_speaking(True)
         assert _wait_for(lambda: call(weight=0.0) in robot.start_head_tracking.call_args_list)
         assert _wait_for(lambda: manager._track_anchor is not None)
+        # The anchor reaches the daemon before the pause, so the head never sees a stale pose.
+        calls = robot.mock_calls
+        pause = calls.index(call.start_head_tracking(weight=0.0))
+        assert any(c[0] == "set_target" and "head" in c[2] for c in calls[:pause])
 
         # Done speaking hands the head back to tracking.
         robot.start_head_tracking.reset_mock()
@@ -120,6 +124,12 @@ def test_speaking_anchor_composes_emotions_and_holds_dances_from_neutral() -> No
 
     # No move: the head holds the captured look-at anchor.
     manager.state.current_move = None
+    head, _, _ = manager._get_primary_pose(manager._now())
+    assert np.allclose(head, anchor)
+
+    # Idle breathing (running unseen under tracking) must not pull the head to neutral.
+    manager.state.current_move = BreathingMove(np.eye(4), (0.0, 0.0), 1.0)
+    manager.state.move_start_time = manager._now() - 5.0
     head, _, _ = manager._get_primary_pose(manager._now())
     assert np.allclose(head, anchor)
 
