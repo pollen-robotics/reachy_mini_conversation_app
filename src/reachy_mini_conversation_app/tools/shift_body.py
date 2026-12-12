@@ -11,7 +11,7 @@ from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 logger = logging.getLogger(__name__)
 
-# The SDK's analytical IK and MuJoCo joint use a tighter stop than the hardware FAQ.
+# The SDK's analytical IK and MuJoCo joint use a tighter stop than the FAQ.
 BODY_YAW_LIMIT = math.radians(160)
 TURN_DEGREES_PER_SECOND = 60
 
@@ -20,7 +20,10 @@ class ShiftBody(Tool):
     """Turn the body relative to its measured yaw."""
 
     name = "shift_body"
-    description = "Turn your body and face together from the current position, stopping at ±160° body yaw."
+    description = (
+        "Turn relative to the current or last queued heading. Stops face tracking and holds the new heading. "
+        "Returns the queued shift and resulting body yaw in degrees, limited to ±160°."
+    )
     needs_response = False
     parameters_schema = {
         "type": "object",
@@ -44,19 +47,26 @@ class ShiftBody(Tool):
             return {"error": "degrees must be a finite number"}
 
         try:
-            joints, antennas = deps.reachy_mini.get_current_joint_positions()
-            start = joints[0]
+            pending = deps.movement_manager.pending_turn
+            if pending is None:
+                joints, antennas = deps.reachy_mini.get_current_joint_positions()
+                start = joints[0]
+            else:
+                start = pending.target_body_yaw
+                antennas = pending.target_antennas
             if not math.isfinite(start):
                 raise ValueError("Invalid body yaw")
             target = max(-BODY_YAW_LIMIT, min(BODY_YAW_LIMIT, start + math.radians(degrees)))
             shift = math.degrees(target - start)
-            if shift * degrees <= 0:
+            if abs(degrees) < 1 or shift * degrees <= 0:
                 return {"status": "unchanged", "shift_degrees": 0.0, "target_degrees": math.degrees(start)}
 
             # SDK GotoMove interpolates signed yaw through the front even for turns over 180°.
             duration = max(deps.motion_duration_s, abs(shift) / TURN_DEGREES_PER_SECOND)
             move = GotoMove(
-                start_head_pose=deps.reachy_mini.get_current_head_pose(),
+                start_head_pose=pending.target_head_pose
+                if pending is not None
+                else deps.reachy_mini.get_current_head_pose(),
                 target_head_pose=create_head_pose(yaw=target, degrees=False),
                 start_antennas=np.asarray(antennas),
                 target_antennas=None,

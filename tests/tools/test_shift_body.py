@@ -5,6 +5,8 @@ import numpy as np
 import pytest
 
 from reachy_mini.utils import create_head_pose
+from reachy_mini_conversation_app.moves import SettleMove, BreathingMove, MovementManager
+from reachy_mini_conversation_app.tools.move_head import MoveHead
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.shift_body import ShiftBody
 
@@ -19,7 +21,7 @@ async def test_shift_body_turns_from_measured_yaw(start: float, degrees: float, 
     robot = MagicMock()
     robot.get_current_joint_positions.return_value = ([math.radians(start)] + [0] * 6, [0.1, -0.2])
     robot.get_current_head_pose.return_value = create_head_pose(yaw=start)
-    manager = MagicMock()
+    manager = MagicMock(pending_turn=None)
     result = await ShiftBody()(ToolDependencies(robot, manager), degrees=degrees)
 
     assert result["shift_degrees"] == pytest.approx(target - start)
@@ -35,12 +37,12 @@ async def test_shift_body_turns_from_measured_yaw(start: float, degrees: float, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("start", "degrees"), [(160, 10), (-160, -10), (40, 0)])
+@pytest.mark.parametrize(("start", "degrees"), [(160, 10), (-160, -10), (40, 0), (40, 0.01)])
 async def test_shift_body_stays_put(start: int, degrees: int) -> None:
     """Zero travel leaves the movement queue alone."""
     robot = MagicMock()
     robot.get_current_joint_positions.return_value = ([math.radians(start)] + [0] * 6, [0, 0])
-    manager = MagicMock()
+    manager = MagicMock(pending_turn=None)
     result = await ShiftBody()(ToolDependencies(robot, manager), degrees=degrees)
     assert result["shift_degrees"] == 0
     manager.queue_move.assert_not_called()
@@ -61,7 +63,65 @@ async def test_shift_body_reports_read_failure() -> None:
     """A failed pose read leaves the movement queue alone."""
     robot = MagicMock()
     robot.get_current_joint_positions.side_effect = RuntimeError("disconnected")
-    manager = MagicMock()
+    manager = MagicMock(pending_turn=None)
     result = await ShiftBody()(ToolDependencies(robot, manager), degrees=45)
     assert "error" in result
     manager.queue_move.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_queued_turns_hold_heading_through_idle_and_listening(sign: int) -> None:
+    """Two turns share a target even before the first tick, then hold it through head motion and rest."""
+    robot = MagicMock()
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    robot.get_current_head_pose.return_value = create_head_pose()
+    robot.get_tracked_face.return_value.detected = True
+    manager = MovementManager(robot)
+    deps = ToolDependencies(robot, manager)
+    start = manager._now()
+    manager.set_head_tracking(True)
+    manager.set_speaking(True)
+    await ShiftBody()(deps, degrees=90 * sign)
+    result = await ShiftBody()(deps, degrees=90 * sign)
+    assert result["shift_degrees"] == pytest.approx(70 * sign)
+    assert result["target_degrees"] == pytest.approx(160 * sign)
+
+    previous = 0.0
+    for tick in range(1000):
+        now = start + tick / 100
+        if tick == 450:
+            assert isinstance(manager.state.current_move, BreathingMove)
+            await MoveHead()(deps, direction="up")
+            manager.set_listening(True)
+        manager._poll_signals(now)
+        manager._update_primary_motion(now)
+        head, antennas, yaw = manager._get_primary_pose(now)
+        manager._issue_control_command(head, manager._calculate_blended_antennas(antennas), yaw)
+        robot.get_current_joint_positions.return_value = ([yaw] + [0.0] * 6, antennas)
+        robot.get_current_head_pose.return_value = head
+        assert abs(math.degrees(yaw - previous)) < 2
+        previous = yaw
+        if tick >= 270:
+            assert math.degrees(yaw) == pytest.approx(sign * 160, abs=0.01)
+            assert math.degrees(math.atan2(head[1, 0], head[0, 0])) == pytest.approx(sign * 160, abs=0.01)
+        if tick == 560:
+            assert isinstance(manager.state.current_move, SettleMove)
+    robot.stop_head_tracking.assert_called_once()
+    assert manager.state.current_move is None
+    assert manager.pending_turn is None
+    np.testing.assert_allclose(head, create_head_pose(yaw=sign * 160), atol=1e-5)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_does_not_count_toward_next_shift() -> None:
+    """Clearing the queue discards the planned heading immediately."""
+    robot = MagicMock()
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    robot.get_current_head_pose.return_value = create_head_pose()
+    manager = MovementManager(robot)
+    deps = ToolDependencies(robot, manager)
+    await ShiftBody()(deps, degrees=90)
+    manager.clear_move_queue()
+    result = await ShiftBody()(deps, degrees=-45)
+    assert result["target_degrees"] == pytest.approx(-45)
