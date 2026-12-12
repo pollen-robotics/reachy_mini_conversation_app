@@ -13,7 +13,7 @@ def _deps() -> ToolDependencies:
     # head_joints[0]. Distinct values below (0.05 vs 0.1/0.2) so a test can tell which
     # tuple start_body_yaw actually came from.
     reachy_mini.get_current_joint_positions.return_value = ([0.05, 0, 0, 0, 0, 0, 0], (0.1, 0.2))
-    return ToolDependencies(reachy_mini=reachy_mini, movement_manager=MagicMock())
+    return ToolDependencies(reachy_mini=reachy_mini, movement_manager=MagicMock(pending_turn=None))
 
 
 @pytest.mark.asyncio
