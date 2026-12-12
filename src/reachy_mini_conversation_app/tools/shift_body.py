@@ -6,13 +6,12 @@ import numpy as np
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.goto import GotoMove
 from reachy_mini.utils.interpolation import InterpolationTechnique
+from reachy_mini_conversation_app.moves import BODY_YAW_LIMIT
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
 logger = logging.getLogger(__name__)
 
-# The SDK's analytical IK and MuJoCo joint use a tighter stop than the FAQ.
-BODY_YAW_LIMIT = math.radians(160)
 TURN_DEGREES_PER_SECOND = 60
 
 
@@ -75,7 +74,7 @@ class ShiftBody(Tool):
                 duration=duration,
                 method=InterpolationTechnique.MIN_JERK,
             )
-            deps.movement_manager.queue_move(move)
+            deps.movement_manager.queue_turn(move)
             deps.movement_manager.set_moving_state(duration)
             return {"status": "queued", "shift_degrees": shift, "target_degrees": math.degrees(target)}
         except Exception as exc:

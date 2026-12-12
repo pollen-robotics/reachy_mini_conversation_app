@@ -4,8 +4,10 @@ from typing import Any
 import numpy as np
 
 from reachy_mini.utils import create_head_pose
+from reachy_mini.motion.goto import GotoMove
+from reachy_mini.utils.interpolation import InterpolationTechnique
+from reachy_mini_conversation_app.moves import BODY_YAW_LIMIT
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
 logger = logging.getLogger(__name__)
@@ -15,9 +17,7 @@ class SweepLook(Tool):
     """Sweep the head left and right, then return it to center."""
 
     name = "sweep_look"
-    description = (
-        "Sweep head from left to right while rotating the body, pausing at each extreme, then return to center"
-    )
+    description = "Sweep left and right, pause at each extreme, then return to the held heading."
     needs_response = False
     parameters_schema = {
         "type": "object",
@@ -30,76 +30,28 @@ class SweepLook(Tool):
         logger.info("Tool call: sweep_look")
         deps.movement_manager.clear_move_queue()
 
-        current_head_pose = deps.reachy_mini.get_current_head_pose()
-        head_joints, antenna_joints = deps.reachy_mini.get_current_joint_positions()
-        current_body_yaw = head_joints[0]
-        current_antennas = (antenna_joints[0], antenna_joints[1])
-        max_angle = 0.9 * np.pi
-        transition_duration = 3.0
-        hold_duration = 1.0
-
-        left_head_pose = create_head_pose(0, 0, 0, 0, 0, max_angle, degrees=False)
-        center_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=False)
-        right_head_pose = create_head_pose(0, 0, 0, 0, 0, -max_angle, degrees=False)
-        moves = [
-            GotoQueueMove(
-                target_head_pose=left_head_pose,
-                start_head_pose=current_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=current_body_yaw + max_angle,
-                start_body_yaw=current_body_yaw,
-                duration=transition_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=left_head_pose,
-                start_head_pose=left_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=current_body_yaw + max_angle,
-                start_body_yaw=current_body_yaw + max_angle,
-                duration=hold_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=center_head_pose,
-                start_head_pose=left_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=current_body_yaw,
-                start_body_yaw=current_body_yaw + max_angle,
-                duration=transition_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=right_head_pose,
-                start_head_pose=center_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=current_body_yaw - max_angle,
-                start_body_yaw=current_body_yaw,
-                duration=transition_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=right_head_pose,
-                start_head_pose=right_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=current_body_yaw - max_angle,
-                start_body_yaw=current_body_yaw - max_angle,
-                duration=hold_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=center_head_pose,
-                start_head_pose=right_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=current_body_yaw,
-                start_body_yaw=current_body_yaw - max_angle,
-                duration=transition_duration,
-            ),
-        ]
-        for move in moves:
+        head = deps.reachy_mini.get_current_head_pose()
+        joints, antennas = deps.reachy_mini.get_current_joint_positions()
+        yaw = joints[0]
+        center = deps.movement_manager.rest_yaw
+        left = min(BODY_YAW_LIMIT, center + BODY_YAW_LIMIT)
+        right = max(-BODY_YAW_LIMIT, center - BODY_YAW_LIMIT)
+        total_duration = 0.0
+        for target, duration in ((left, 3.0), (left, 1.0), (center, 3.0), (right, 3.0), (right, 1.0), (center, 3.0)):
+            target_head = create_head_pose(yaw=target, degrees=False)
+            move = GotoMove(
+                start_head_pose=head,
+                target_head_pose=target_head,
+                start_antennas=np.asarray(antennas),
+                target_antennas=None,
+                start_body_yaw=yaw,
+                target_body_yaw=target,
+                duration=duration,
+                method=InterpolationTechnique.MIN_JERK,
+            )
             deps.movement_manager.queue_move(move)
+            head, yaw = target_head, target
+            total_duration += duration
 
-        total_duration = transition_duration * 4 + hold_duration * 2
         deps.movement_manager.set_moving_state(total_duration)
         return {"status": f"sweeping look left-right-center, total {total_duration:.1f}s"}

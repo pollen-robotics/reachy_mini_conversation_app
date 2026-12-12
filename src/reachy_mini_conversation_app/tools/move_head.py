@@ -16,7 +16,7 @@ class MoveHead(Tool):
     """Move head in a given direction."""
 
     name = "move_head"
-    description = "Move your head in a given direction: left, right, up, down or front."
+    description = "Look left, right, up, down or front relative to your body. Side turns stop at ±180° world yaw."
     needs_response = False
     parameters_schema = {
         "type": "object",

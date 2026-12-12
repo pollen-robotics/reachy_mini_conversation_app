@@ -25,6 +25,7 @@ Safety
 """
 
 from __future__ import annotations
+import math
 import time
 import logging
 import threading
@@ -41,7 +42,7 @@ from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.goto import GotoMove
 from reachy_mini.motion.move import Move
 from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
-from reachy_mini_conversation_app.dance_emotion_moves import EmotionQueueMove
+from reachy_mini_conversation_app.dance_emotion_moves import DanceQueueMove, EmotionQueueMove
 
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,9 @@ CONTROL_LOOP_FREQUENCY_HZ = 60.0  # Hz - Target frequency for the movement contr
 # Type definitions
 FullBodyPose = Tuple[NDArray[np.float32], Tuple[float, float], float]  # (head_pose_4x4, antennas, body_yaw)
 
+# The SDK's analytical IK and simulator use a tighter stop than the FAQ.
+BODY_YAW_LIMIT = math.radians(160)
+RELATIVE_YAW_LIMIT = math.radians(65)
 REST_ANTENNAS = (-0.1745, 0.1745)  # ~10° offset to reduce shaking
 # While the robot listens, a held pose returns to rest at these average speeds: slow, so the motors stay quiet
 # near the microphones. The minimum-jerk profile peaks at about twice the average.
@@ -133,6 +137,14 @@ class BreathingMove(Move):  # type: ignore
 
         # Return in official Move interface format: (head_pose, antennas_array, body_yaw)
         return (head_pose, antennas, yaw)
+
+
+def _orient_head(head: NDArray[np.float64], body_yaw: float, offset: float) -> NDArray[np.float64]:
+    yaw = math.atan2(head[1, 0], head[0, 0])
+    lower = max(-math.pi, body_yaw - RELATIVE_YAW_LIMIT)
+    upper = min(math.pi, body_yaw + RELATIVE_YAW_LIMIT)
+    target = max(lower, min(upper, yaw + offset))
+    return np.asarray(create_head_pose(yaw=target - yaw, degrees=False) @ head, dtype=np.float64)
 
 
 def _minimum_jerk(progress: float) -> float:
@@ -279,6 +291,7 @@ class MovementManager:
         self.move_queue: deque[Move] = deque()
         self._gesture: Move | None = None
         self._pending_turn: GotoMove | None = None
+        self._turns: deque[GotoMove] = deque()
         self._rest_yaw = 0.0
         self._blend: tuple[Move, FullBodyPose] | None = None
 
@@ -319,17 +332,25 @@ class MovementManager:
         with self._shared_state_lock:
             return self._pending_turn
 
+    @property
+    def rest_yaw(self) -> float:
+        """Return the heading held between moves, in radians."""
+        return self._rest_yaw
+
+    def queue_turn(self, move: GotoMove) -> None:
+        """Stop tracking and reserve the new heading for subsequent turns."""
+        with self._shared_state_lock:
+            self._pending_turn = move
+            self.set_head_tracking(False)
+            self._command_queue.put(("queue_turn", move))
+
     def queue_move(self, move: Move) -> None:
         """Queue a primary move to run after the currently executing one.
 
         Thread-safe: the move is enqueued via the worker command queue so the
         control loop remains the sole mutator of movement state.
         """
-        with self._shared_state_lock:
-            if isinstance(move, GotoMove):
-                self._pending_turn = move
-                self.set_head_tracking(False)
-            self._command_queue.put(("queue_move", move))
+        self._command_queue.put(("queue_move", move))
 
     def play_gesture(self, move: Move) -> None:
         """Play a speech gesture now, unless a move other than breathing is already playing or queued."""
@@ -403,8 +424,10 @@ class MovementManager:
 
     def _handle_command(self, command: str, payload: Any, current_time: float) -> None:
         """Handle a single cross-thread command."""
-        if command == "queue_move":
+        if command in ("queue_move", "queue_turn"):
             if isinstance(payload, Move):
+                if command == "queue_turn":
+                    self._turns.append(payload)
                 self.move_queue.append(payload)
                 self.state.update_activity()
                 duration = getattr(payload, "duration", None)
@@ -440,8 +463,9 @@ class MovementManager:
                 self.state.update_activity()
             self._gesture = None
         elif command == "clear_queue":
-            if isinstance(self.state.current_move, GotoMove):
+            if self._turns and self.state.current_move is self._turns[0]:
                 self._rest_yaw = self._last_commanded_pose[2]
+            self._turns.clear()
             self.move_queue.clear()
             self.state.current_move = None
             self.state.move_start_time = None
@@ -527,8 +551,8 @@ class MovementManager:
             )
         ):
             finished = self.state.current_move
-            if isinstance(finished, GotoMove):
-                self._rest_yaw = finished.target_body_yaw
+            if self._turns and finished is self._turns[0]:
+                self._rest_yaw = self._turns.popleft().target_body_yaw
                 with self._shared_state_lock:
                     if self._pending_turn is finished:
                         self._pending_turn = None
@@ -599,6 +623,12 @@ class MovementManager:
             if body_yaw is None:
                 body_yaw = 0.0
 
+            # Recordings are offsets from front. Apply them before blending with the last world pose.
+            if self._rest_yaw and isinstance(self.state.current_move, (EmotionQueueMove, DanceQueueMove)):
+                body_yaw = max(-BODY_YAW_LIMIT, min(BODY_YAW_LIMIT, self._rest_yaw + body_yaw))
+                if self._track_anchor is None or isinstance(self.state.current_move, DanceQueueMove):
+                    head = _orient_head(head, body_yaw, self._rest_yaw)
+
             antennas_tuple = (float(antennas[0]), float(antennas[1]))
             head_copy = head.copy()
             primary_full_body_pose = (
@@ -631,6 +661,8 @@ class MovementManager:
                 head_pose = self._track_anchor.copy()
             elif isinstance(move, EmotionQueueMove):
                 head_pose = compose_world_offset(self._track_anchor, head_pose)
+            if self._rest_yaw and (move is None or isinstance(move, EmotionQueueMove)):
+                head_pose = _orient_head(head_pose, body_yaw, 0.0)
             primary_full_body_pose = (head_pose, antennas, body_yaw)
 
         return primary_full_body_pose
@@ -796,9 +828,16 @@ class MovementManager:
         if self._thread is not None:
             self._thread.join()
             self._thread = None
+        self._rest_yaw = 0.0
+        self._turns.clear()
+        self.state.last_primary_pose = (create_head_pose(), REST_ANTENNAS, 0.0)
+        self._last_commanded_pose = clone_full_body_pose(self.state.last_primary_pose)
         logger.debug("Move worker stopped")
 
         if self._head_tracking:
+            self._head_tracking = False
+            self._track_anchor = None
+            self._is_speaking = False
             try:
                 self.current_robot.stop_head_tracking()
             except Exception as e:

@@ -6,9 +6,11 @@ import pytest
 
 from reachy_mini.utils import create_head_pose
 from reachy_mini_conversation_app.moves import SettleMove, BreathingMove, MovementManager
+from reachy_mini_conversation_app.gestures import GestureMove
 from reachy_mini_conversation_app.tools.move_head import MoveHead
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.shift_body import ShiftBody
+from reachy_mini_conversation_app.tools.sweep_look import SweepLook
 
 
 @pytest.mark.asyncio
@@ -26,8 +28,8 @@ async def test_shift_body_turns_from_measured_yaw(start: float, degrees: float, 
 
     assert result["shift_degrees"] == pytest.approx(target - start)
     assert result["target_degrees"] == pytest.approx(target)
-    manager.queue_move.assert_called_once()
-    move = manager.queue_move.call_args.args[0]
+    manager.queue_turn.assert_called_once()
+    move = manager.queue_turn.call_args.args[0]
     manager.set_moving_state.assert_called_once_with(move.duration)
     for fraction, expected in [(0, start), (0.5, (start + target) / 2), (1, target)]:
         head, antennas, yaw = move.evaluate(fraction * move.duration)
@@ -45,7 +47,7 @@ async def test_shift_body_stays_put(start: int, degrees: int) -> None:
     manager = MagicMock(pending_turn=None)
     result = await ShiftBody()(ToolDependencies(robot, manager), degrees=degrees)
     assert result["shift_degrees"] == 0
-    manager.queue_move.assert_not_called()
+    manager.queue_turn.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -66,7 +68,7 @@ async def test_shift_body_reports_read_failure() -> None:
     manager = MagicMock(pending_turn=None)
     result = await ShiftBody()(ToolDependencies(robot, manager), degrees=45)
     assert "error" in result
-    manager.queue_move.assert_not_called()
+    manager.queue_turn.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -125,3 +127,54 @@ async def test_cancelled_turn_does_not_count_toward_next_shift() -> None:
     manager.clear_move_queue()
     result = await ShiftBody()(deps, degrees=-45)
     assert result["target_degrees"] == pytest.approx(-45)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heading", [90, -160, 160])
+async def test_speech_gesture_and_sweep_after_turn(heading: int) -> None:
+    """A speech gesture stays relative to the turn and a bounded sweep returns there."""
+    robot = MagicMock()
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    robot.get_current_head_pose.return_value = create_head_pose()
+    manager = MovementManager(robot)
+    deps = ToolDependencies(robot, manager)
+    manager.idle_inactivity_delay = float("inf")
+    await ShiftBody()(deps, degrees=heading)
+    start = manager._now()
+    manager._poll_signals(start)
+    manager._update_primary_motion(start)
+    manager._get_primary_pose(start + manager.pending_turn.duration)
+    manager._update_primary_motion(start + 3)
+
+    recording = MagicMock()
+    recording.get.return_value.duration = 2.0
+    recording.get.return_value.evaluate.return_value = (create_head_pose(yaw=5), np.zeros(2), 0.0)
+    manager.play_gesture(GestureMove("nod", recording))
+    manager._poll_signals(start + 3)
+    manager._update_primary_motion(start + 3)
+    head, _, yaw = manager._get_primary_pose(start + 4)
+    assert math.degrees(yaw) == pytest.approx(heading)
+    np.testing.assert_allclose(head, create_head_pose(yaw=heading + 5), atol=1e-7)
+
+    robot.get_tracked_face.return_value.detected = True
+    manager.set_head_tracking(True)
+    manager.set_speaking(True)
+    manager._poll_signals(start + 5)
+    manager._update_primary_motion(start + 5)
+    anchored, _, body = manager._get_primary_pose(start + 5)
+    assert abs(math.atan2(anchored[1, 0], anchored[0, 0]) - body) <= math.radians(65) + 1e-7
+    manager.set_speaking(False)
+    robot.get_current_joint_positions.return_value = ([yaw] + [0.0] * 6, [0.0, 0.0])
+    robot.get_current_head_pose.return_value = head
+    await SweepLook()(deps)
+    manager._poll_signals(start + 5)
+    robot.stop_head_tracking.assert_not_called()
+    assert manager.pending_turn is None
+    for tick in range(141):
+        now = start + 5 + tick / 10
+        manager._update_primary_motion(now)
+        head, _, yaw = manager._get_primary_pose(now)
+        assert abs(math.degrees(yaw)) <= 160.0001
+        assert abs(math.atan2(head[1, 0], head[0, 0]) - yaw) <= math.radians(6)
+        assert math.degrees(manager.rest_yaw) == pytest.approx(heading)
+    assert math.degrees(yaw) == pytest.approx(heading, abs=0.1)
