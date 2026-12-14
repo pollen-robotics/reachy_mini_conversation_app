@@ -89,6 +89,8 @@ class ToolDependencies:
     writing: Any = None
     # Hybrid runtime only: the game host (games/host.py), which owns requests, screen and speaker during a game.
     games: Any = None
+    # Hybrid runtime only: the household's timers and alarms (timers.Timers).
+    timers: Any = None
     light_inventory: list[HubDevice] | None = None  # Scoped to one local command after resolving its target.
 
 

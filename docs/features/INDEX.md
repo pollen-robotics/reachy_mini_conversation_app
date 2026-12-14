@@ -14,6 +14,7 @@ the implementation.
 | Gemini Live provider | [gemini-live-provider.md](gemini-live-provider.md) | in-progress |
 | Gemini Decision 1 (multimodal game judgments) | [gemini-decisions.md](gemini-decisions.md) | in-progress: decisions helper, Action & Sound Simón Dice, Freeze Dance, Big Brain audio judge |
 | Hybrid runtime | [hybrid-runtime.md](hybrid-runtime.md) | in-progress |
+| Timers and alarms | [timers.md](timers.md) | in-progress: built and tested, living-room try pending |
 | Event-loop watchdog | [loop-watchdog.md](loop-watchdog.md) | in-progress: logs the stack of whatever blocks the asyncio loop for 30 s |
 | Games | [games.md](games.md) | in-progress: game host and color hunt built and tested; not yet played on the robot |
 | Big Brain (team quiz show) | [big-brain.md](big-brain.md) | in-progress: played twice on 2026-11-01 and fixed after each; Hogwarts (Harry Potter), Middle-earth (Lord of the Rings), Galactic (Star Wars) and Disney editions |

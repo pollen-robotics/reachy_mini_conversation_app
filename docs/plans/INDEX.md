@@ -9,6 +9,7 @@ acceptance criteria are met.
 
 | Plan | Status | Last updated | Scope |
 |------|--------|--------------|-------|
+| [Timers and alarms](timers-and-alarms.md) | `in-progress` | 2026-12-14 | One-off timers and clock-time alarms set by voice through Gemini; chime and a spoken sentence when one goes off, or a note to Gemini mid-conversation; kept across restarts; built and tested, living-room try pending |
 | [Response latency](response-latency.md) | `light rollout` | 2026-12-04 | Verify and deploy request-scoped light inventory reuse independently |
 | [Speech gestures](speech-gestures.md) | `in-progress` | 2026-12-02 | Upstream's reachy-gestures model ported to Gemini Live: a recorded gesture for each sentence Reachy says, timed to its audio, at the `when_sure` level with negative gestures kept; not during games, stories, sleep or head-moving tools; reacting to what people say comes next |
 | [Planes out the window](window-planes.md) | `in-progress` | 2026-12-01 | While a plane is in view of the living-room window (faces 335°, rooftops 2–6° up), the TRMNL shows its portrait: a side view in its livery drawn once per type and airline, airline, type and route in Libre Baskerville on black; adsb.lol every 5 s with a 30 s lead and 60 s tail; only over the resting card; 136 named types plus adsbdb records; deployed to the Mac mini, rooftop check pending |

@@ -6555,3 +6555,17 @@ async def test_a_failed_early_connection_opens_the_conversation_the_usual_way() 
         await wait_until(lambda: handlers[0].shutdown_calls == 1)
     finally:
         await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_note_reaches_the_open_conversation_only() -> None:
+    """A timer going off is told to the open conversation; with none open, the caller announces it instead."""
+    handler = FakeHandler()
+    runtime = HybridRuntime(lambda: handler, inactivity_timeout_s=60, clock=FakeClock())
+    assert not await runtime.tell_conversation("[timer went off]")
+
+    assert await runtime.activate()
+    handler.set_connected(True)
+    assert await runtime.tell_conversation("[timer went off]")
+    assert handler.say_texts[-1] == "[timer went off]"
+    await runtime.close()

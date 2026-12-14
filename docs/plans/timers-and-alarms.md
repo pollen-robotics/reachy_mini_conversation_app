@@ -1,0 +1,50 @@
+# Plan: Timers and alarms
+
+- Status: `in-progress`
+- Last updated: 2026-12-14
+- Feature doc: [timers.md](../features/timers.md)
+
+## Scope
+
+Eduardo asked Reachy by voice (2026-12-13): "me gustaría que tuviese una funcionalidad de poner timers y alarmas".
+Milestone 1: one-off timers and alarms at a clock time, set, listed and cancelled by voice through Gemini; a chime and
+a spoken sentence when one goes off, or a note to Gemini during a conversation; kept across restarts.
+
+## Assumptions
+
+- Gemini can turn "diez minutos", "a las siete" or "mañana a las siete" into `minutes` or `at`; the next occurrence of
+  a clock time covers "tomorrow at seven".
+- The existing announcement path (local speech, waits until Reachy is free) is good enough for ringing.
+- No new dependency: the store is a JSON file and a polling thread, like the rest timer.
+
+## Implementation order
+
+1. `timers.py` store with persistence and a 1 s polling thread. Done.
+2. `timer` tool and `ToolDependencies.timers`. Done.
+3. `HybridRuntime.tell_conversation` and the `ring` wiring in `main.py`. Done.
+4. Household profile: enable the tool and say anyone may use it. Done.
+5. Try it in the living room after deploy: a 1-minute timer with and without a conversation open, and an alarm.
+
+## Acceptance criteria
+
+- A timer rings once at its time, with the chime and the sentence, and is gone afterwards.
+- During a conversation Reachy says it within a few seconds of its time.
+- Timers survive a deploy; one missed by more than ten minutes is not rung late.
+
+## Risks
+
+- An announcement still waiting after two minutes is dropped (a long game or quick command could swallow a ring).
+- Gemini could set the wrong time from an ambiguous request; it reads back the time it set.
+
+## Test strategy
+
+Unit tests for the store and tool, a runtime test for the conversation note; see the feature doc's test inventory.
+
+## Deferred
+
+Repeating alarms, snooze, dated alarms, timers on the e-ink screen, and a louder or longer alarm sound; add them if the
+household asks after using milestone 1.
+
+## Progress log
+
+- 2026-12-14: milestone 1 built with tests; awaiting deploy and a try in the living room.

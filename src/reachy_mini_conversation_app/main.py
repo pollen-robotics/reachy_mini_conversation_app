@@ -1514,6 +1514,34 @@ def run(
             busy=kept_up,
         ).start()
 
+    if hybrid_runtime is not None:
+        import concurrent.futures
+
+        from reachy_mini_conversation_app.timers import Timer, Timers, ring_tone
+        from reachy_mini_conversation_app.local_speech import SAMPLE_RATE
+        from reachy_mini_conversation_app.household_memory import memory_path_for_instance
+
+        timer_runtime = hybrid_runtime
+
+        def ring(timer: Timer) -> None:
+            """Have the open conversation say a timer is up; with none open, chime and say it once he is free."""
+            loop = timer_runtime.loop
+            if loop is not None:
+                note = f"[Your {timer.kind} '{timer.label}' just went off. Tell them now, in your own words: {timer.speak}]"
+                telling = asyncio.run_coroutine_threadsafe(timer_runtime.tell_conversation(note), loop)
+                try:
+                    told = telling.result(5.0)
+                except concurrent.futures.TimeoutError:
+                    telling.cancel()
+                    told = False
+                if told:
+                    return
+            timer_runtime.request_announcement("", timer.language, audio=(SAMPLE_RATE, ring_tone()))
+            timer_runtime.request_announcement(timer.speak, timer.language)
+
+        deps.timers = Timers(memory_path_for_instance(instance_path).parent / "timers.json", ring)
+        deps.timers.start()
+
     PRIVACY.add_listener(privacy_changed)
     if PRIVACY.on:
         privacy_changed(True)

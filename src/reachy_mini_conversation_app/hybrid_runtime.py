@@ -3090,6 +3090,24 @@ class HybridRuntime:
             )
         )
 
+    async def tell_conversation(self, text: str) -> bool:
+        """Pass ``text`` to the open cloud conversation to act on now; False when none is ready to take it."""
+        with self._lifecycle_lock:
+            handler, generation = self._active_handler, self._generation
+        if handler is None:
+            return False
+        async with self._provider_call_lock:
+            if not self._is_current_handler(handler, generation):
+                return False
+            try:
+                await handler.say(text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning("Note to the conversation not sent: %s", type(error).__name__)
+                return False
+        return True
+
     def _queue_turn(self, turn: _PendingTurn) -> None:
         with self._lifecycle_lock:
             loop = self._owner_loop

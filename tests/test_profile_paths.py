@@ -83,7 +83,9 @@ def test_household_companion_profile_loads_character_and_existing_tools() -> Non
     assert "## WITH ENZO AND MARA" in profile.instructions
     assert "raw motor control" in profile.instructions
     assert "Never sound like an assistant" in profile.instructions
-    assert {"move_head", "head_tracking", "remember", "forget", "phrase_of_the_day"}.issubset(profile.default_tools)
+    assert {"move_head", "head_tracking", "remember", "forget", "phrase_of_the_day", "timer"}.issubset(
+        profile.default_tools
+    )
     assert "pollen_robotics_reachy_mini_search_tool__search_web" not in profile.default_tools
 
 
