@@ -23,17 +23,22 @@ a spoken sentence when one goes off, or a note to Gemini during a conversation; 
 2. `timer` tool and `ToolDependencies.timers`. Done.
 3. `HybridRuntime.tell_conversation` and the `ring` wiring in `main.py`. Done.
 4. Household profile: enable the tool and say anyone may use it. Done.
-5. Try it in the living room after deploy: a 1-minute timer with and without a conversation open, and an alarm.
+5. Keep ringing until "para", a pat on the head or an antenna touch (`Ringing`). Done.
+6. Try it in the living room after deploy: a 1-minute timer with and without a conversation open, stopped by "para"
+   and by a pat, and an alarm.
 
 ## Acceptance criteria
 
-- A timer rings once at its time, with the chime and the sentence, and is gone afterwards.
+- A timer rings at its time, with the chime and the sentence, again every few seconds until "para", a pat on the
+  head or an antenna touch, and is gone afterwards.
 - During a conversation Reachy says it within a few seconds of its time.
 - Timers survive a deploy; one missed by more than ten minutes is not rung late.
 
 ## Risks
 
-- An announcement still waiting after two minutes is dropped (a long game or quick command could swallow a ring).
+- A ring still waiting after two minutes is dropped; the next check rings again, and the alarm gives up after 5
+  minutes.
+- A false head touch or a stray "para" in the room stops an alarm early; a real one missed means it rings 5 minutes.
 - Gemini could set the wrong time from an ambiguous request; it reads back the time it set.
 
 ## Test strategy
@@ -48,3 +53,5 @@ household asks after using milestone 1.
 ## Progress log
 
 - 2026-12-14: milestone 1 built with tests; awaiting deploy and a try in the living room.
+- 2026-12-14: Eduardo asked for an alarm that keeps ringing until "para" or a bump on the head; built with tests
+  (antenna touch stops it too; gives up after 5 minutes). Snooze still deferred.

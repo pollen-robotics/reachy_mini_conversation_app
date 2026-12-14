@@ -29,8 +29,10 @@ class TimerTool(Tool):
         "Timers and alarms. action set with minutes for a timer ('10 minutos para la pasta'), or with at (24-hour "
         "HH:MM, home time) for an alarm at a clock time, the next time it comes; label is a word or two naming it "
         "and speak is the one short sentence you will say when it goes off, in the person's language ('¡Ya está la "
-        "pasta!'). A chime rings first. action list says which are running; action cancel drops those whose label "
-        "matches (all with an empty label). Anyone, kids included, may use it. Say when it goes off in plain words."
+        "pasta!'). With nobody talking to you then, it chimes and you say it again every few seconds until someone "
+        "says 'para' or touches your head or an antenna (5 minutes at most). action list says which are running; "
+        "action cancel drops those whose label matches (all with an empty label). Anyone, kids included, may use it. "
+        "Say when it goes off in plain words."
     )
     parameters_schema = {
         "type": "object",

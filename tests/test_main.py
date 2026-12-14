@@ -242,6 +242,9 @@ def test_hybrid_run_defers_provider_factory_until_activation(
         def __init__(self, current_robot: object, **_kwargs: object) -> None:
             self.current_robot = current_robot
 
+        def head_touches(self) -> int:
+            return 0
+
         def set_conversation_active(self, _active: bool) -> None:
             return None
 
@@ -265,6 +268,9 @@ def test_hybrid_run_defers_provider_factory_until_activation(
 
     class FakeHybridRuntime:
         factory: object
+
+        def set_room_listener(self, _listener: object) -> None:
+            return None
 
         def __init__(self, factory: object, **_kwargs: object) -> None:
             self.factory = factory
@@ -348,6 +354,9 @@ def test_face_recognition_is_wired_into_tools_console_wake_and_sessions(monkeypa
     stream_kwargs: dict[str, object] = {}
 
     class FakeHybridRuntime:
+        def set_room_listener(self, _listener: object) -> None:
+            return None
+
         def __init__(self, _factory: object, **kwargs: object) -> None:
             runtime_kwargs.update(kwargs)
 
@@ -425,6 +434,9 @@ def test_hybrid_run_wires_loopback_context_wake_and_local_actions(
         def __init__(self, current_robot: object, **_kwargs: object) -> None:
             self.current_robot = current_robot
 
+        def head_touches(self) -> int:
+            return 0
+
         def set_conversation_active(self, _active: bool) -> None:
             return None
 
@@ -447,6 +459,9 @@ def test_hybrid_run_wires_loopback_context_wake_and_local_actions(
             return None
 
     class FakeHybridRuntime:
+        def set_room_listener(self, _listener: object) -> None:
+            return None
+
         instance: "FakeHybridRuntime | None" = None
 
         def __init__(self, factory: object, **kwargs: object) -> None:

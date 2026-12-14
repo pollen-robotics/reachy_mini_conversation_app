@@ -1250,9 +1250,53 @@ def run(
             deps.mark_false_wake = hybrid_runtime.mark_false_wake
         deps.stream_call = hybrid_runtime.stream_call
         calls = _start_calls(deps, hybrid_runtime, movement_manager, quick)
+        import concurrent.futures
+
+        from reachy_mini_conversation_app.timers import Timer, Timers, Ringing
+        from reachy_mini_conversation_app.local_speech import SAMPLE_RATE
+        from reachy_mini_conversation_app.quick_commands import switch_wobble, restore_wobble
+        from reachy_mini_conversation_app.household_memory import memory_path_for_instance
+
+        def quiet_head(quiet: bool) -> None:
+            """Hold the head still with the speech wobble off, so a pat shows; or let it move again."""
+            movement_manager.hold_still(quiet)
+            if quiet:
+                switch_wobble(robot, on=False)
+            else:
+                restore_wobble(robot)
+
+        timer_runtime = hybrid_runtime
+
+        def announce(text: str, language: str, audio: Any, on_spoken: Callable[[], None]) -> None:
+            """Say ``text``, or play ``audio`` (local speech rate), once Reachy is free."""
+            recorded = (SAMPLE_RATE, audio) if audio is not None else None
+            timer_runtime.request_announcement(text, language, audio=recorded, on_spoken=on_spoken)
+
+        ringing = Ringing(announce, quiet_head, movement_manager.head_touches)
+        ringing.run()
+
+        def ring(timer: Timer) -> None:
+            """Have the open conversation say a timer is up; with none open, ring until someone stops it."""
+            loop = timer_runtime.loop
+            if loop is not None:
+                note = f"[Your {timer.kind} '{timer.label}' just went off. Tell them now, in your own words: {timer.speak}]"
+                telling = asyncio.run_coroutine_threadsafe(timer_runtime.tell_conversation(note), loop)
+                try:
+                    told = telling.result(5.0)
+                except concurrent.futures.TimeoutError:
+                    telling.cancel()
+                    told = False
+                if told:
+                    return
+            ringing.start(timer)
+
+        deps.timers = Timers(memory_path_for_instance(instance_path).parent / "timers.json", ring)
+        deps.timers.start()
 
         def antenna_touched() -> None:
-            """Wake him, unless privacy or quiet hours hold, or a call rings or is on (a pat answers and hangs up)."""
+            """Stop a ringing alarm; else wake him, unless privacy or quiet hours hold, or a call rings or is on."""
+            if ringing.stop("antenna"):
+                return
             if not listening_allowed():
                 logging.getLogger(__name__).info("Antenna touched during privacy or quiet hours; ignored")
                 return
@@ -1264,15 +1308,6 @@ def run(
         antenna_touch_handlers.append(antenna_touched)
         if deps.display is not None:
             from reachy_mini_conversation_app.writing_mode import WritingMode
-            from reachy_mini_conversation_app.quick_commands import switch_wobble, restore_wobble
-
-            def quiet_head(quiet: bool) -> None:
-                """Hold the head still with the speech wobble off, so a pat shows; or let it move again."""
-                movement_manager.hold_still(quiet)
-                if quiet:
-                    switch_wobble(robot, on=False)
-                else:
-                    restore_wobble(robot)
 
             deps.writing = WritingMode(
                 display=deps.display,
@@ -1281,14 +1316,17 @@ def run(
                 touches=movement_manager.head_touches,
             )
         deps.games = _build_games(deps, hybrid_runtime, movement_manager, robot, calls)
-        if deps.games is not None or deps.writing is not None:
-            games, writing = deps.games, deps.writing
+        games, writing = deps.games, deps.writing
 
-            def room_heard(text: str) -> bool:
-                """Offer a room transcript to the game, then writing practice ("pausa", "¡ya!", heard without the name)."""
-                return (games is not None and games.heard(text)) or (writing is not None and writing.hear(text))
+        def room_heard(text: str) -> bool:
+            """Offer a room transcript to a ringing alarm ("¡para!"), the game, then writing practice ("pausa", "¡ya!")."""
+            return (
+                ringing.heard(text)
+                or (games is not None and games.heard(text))
+                or (writing is not None and writing.hear(text))
+            )
 
-            hybrid_runtime.set_room_listener(room_heard)
+        hybrid_runtime.set_room_listener(room_heard)
         if deps.writing is not None:
             writing_gate = deps.writing
             game_gate = deps.games.addressed if deps.games is not None else None
@@ -1513,34 +1551,6 @@ def run(
             go_to_sleep=control.go_to_sleep,
             busy=kept_up,
         ).start()
-
-    if hybrid_runtime is not None:
-        import concurrent.futures
-
-        from reachy_mini_conversation_app.timers import Timer, Timers, ring_tone
-        from reachy_mini_conversation_app.local_speech import SAMPLE_RATE
-        from reachy_mini_conversation_app.household_memory import memory_path_for_instance
-
-        timer_runtime = hybrid_runtime
-
-        def ring(timer: Timer) -> None:
-            """Have the open conversation say a timer is up; with none open, chime and say it once he is free."""
-            loop = timer_runtime.loop
-            if loop is not None:
-                note = f"[Your {timer.kind} '{timer.label}' just went off. Tell them now, in your own words: {timer.speak}]"
-                telling = asyncio.run_coroutine_threadsafe(timer_runtime.tell_conversation(note), loop)
-                try:
-                    told = telling.result(5.0)
-                except concurrent.futures.TimeoutError:
-                    telling.cancel()
-                    told = False
-                if told:
-                    return
-            timer_runtime.request_announcement("", timer.language, audio=(SAMPLE_RATE, ring_tone()))
-            timer_runtime.request_announcement(timer.speak, timer.language)
-
-        deps.timers = Timers(memory_path_for_instance(instance_path).parent / "timers.json", ring)
-        deps.timers.start()
 
     PRIVACY.add_listener(privacy_changed)
     if PRIVACY.on:

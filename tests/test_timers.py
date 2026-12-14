@@ -1,9 +1,18 @@
+from typing import Callable
 from pathlib import Path
 from datetime import datetime
 
 import pytest
 
-from reachy_mini_conversation_app.timers import Timer, Timers, ring_tone, next_clock_time
+from reachy_mini_conversation_app.timers import (
+    RING_FOR_S,
+    RING_GAP_S,
+    Timer,
+    Timers,
+    Ringing,
+    ring_tone,
+    next_clock_time,
+)
 
 
 class _Clock:
@@ -100,3 +109,89 @@ def test_the_ring_tone_is_three_beeps() -> None:
     """The chime is audible audio, a little over a second long."""
     tone = ring_tone()
     assert 1.0 < tone.size / 24000 < 2.0 and abs(int(tone.max())) > 1000
+
+
+class _Room:
+    """Reachy's side of a ringing alarm: what he says, his head hold, and pats on his head."""
+
+    def __init__(self, clock: _Clock) -> None:
+        self.clock = clock
+        self.said: list[str] = []
+        self.holds: list[bool] = []
+        self.pats = 0
+        self.heard_soon = True
+
+    def announce(self, text: str, language: str, audio: object, on_spoken: Callable[[], None]) -> None:
+        self.said.append("<chime>" if audio is not None else text)
+        if self.heard_soon:
+            on_spoken()
+
+    def ringing(self) -> Ringing:
+        return Ringing(self.announce, self.holds.append, lambda: self.pats, clock=self.clock)
+
+
+def _pasta() -> Timer:
+    return Timer("t1", "timer", 0.0, "pasta", "¡Ya está la pasta!", "es")
+
+
+def test_an_alarm_rings_again_until_someone_says_para() -> None:
+    """Chime and sentence, a pause, again; "¡Para!" stops it and lets the head move again."""
+    clock = _Clock()
+    room = _Room(clock)
+    ringing = room.ringing()
+    ringing.start(_pasta())
+    assert room.said == ["<chime>", "¡Ya está la pasta!"] and room.holds == [True]
+
+    clock.now += RING_GAP_S - 1
+    ringing.check()
+    assert len(room.said) == 2
+    clock.now += 1
+    ringing.check()
+    assert room.said[2:] == ["<chime>", "¡Ya está la pasta!"]
+
+    assert not ringing.heard("la pasta está para chuparse los dedos")  # a long sentence is not a stop
+    assert ringing.heard("¡Richie, para!")
+    assert not ringing.ringing and room.holds == [True, False]
+    clock.now += RING_GAP_S
+    ringing.check()
+    assert len(room.said) == 4
+    assert not ringing.heard("para")  # nothing rings any more
+
+
+def test_a_pat_on_the_head_stops_it() -> None:
+    """A touch counted on the held head stops the ringing at the next check."""
+    clock = _Clock()
+    room = _Room(clock)
+    ringing = room.ringing()
+    ringing.start(_pasta())
+    room.pats += 1
+    ringing.check()
+    assert not ringing.ringing and room.holds == [True, False]
+
+
+def test_it_waits_for_each_ring_to_be_heard_and_gives_up_after_a_while() -> None:
+    """While Reachy is busy no rings pile up; nobody stopping it ends it after RING_FOR_S."""
+    clock = _Clock()
+    room = _Room(clock)
+    room.heard_soon = False
+    ringing = room.ringing()
+    ringing.start(_pasta())
+    clock.now += 60
+    ringing.check()
+    assert room.said == ["<chime>"]
+    clock.now += RING_FOR_S
+    ringing.check()
+    assert not ringing.ringing
+
+
+def test_a_second_alarm_joins_the_one_ringing() -> None:
+    """One going off while another rings joins it: the next ring says both sentences, and one "para" stops both."""
+    clock = _Clock()
+    room = _Room(clock)
+    ringing = room.ringing()
+    ringing.start(_pasta())
+    ringing.start(Timer("t2", "timer", 0.0, "té", "El té está listo.", "es"))
+    clock.now += RING_GAP_S
+    ringing.check()
+    assert room.said[2:] == ["<chime>", "¡Ya está la pasta! El té está listo."] and room.holds == [True]
+    assert ringing.heard("stop") and not ringing.ringing
