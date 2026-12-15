@@ -1,7 +1,7 @@
 """Freeze Dance ("juguemos a las estatuas"): dance while the music plays, freeze when it stops.
 
 Each round Reachy plays a bouncy tune for a few seconds, then cuts it suddenly and calls "¡Estatua!" / "Freeze!".
-A short video clip from his camera goes to Gemini Decision 1, which checks whether anyone wiggled. Staying frozen
+A short video clip from his camera goes to Gemini Decision 2, which checks whether anyone wiggled. Staying frozen
 wins a star; wiggling gets a playful laugh and nobody is out. Five rounds, then "¿Otra vez?" (``ask_again``).
 """
 
@@ -202,7 +202,7 @@ class FreezeDance(Game):
             await context.sleep(_BEAT_S)
 
     async def _check_wiggle(self, context: GameContext) -> bool:
-        """Capture a short video clip and ask Gemini Decision 1 whether anyone moved."""
+        """Capture a short video clip and ask Gemini Decision 2 whether anyone moved."""
         decisions = context.services.decisions
         if decisions is None:
             return False

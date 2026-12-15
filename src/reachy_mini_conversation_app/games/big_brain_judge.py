@@ -238,7 +238,7 @@ class Judge:
 
         With ``prefer_audio`` (direct-audio mode, cloud ASR skipped), raw ``audio`` goes straight to Gemini
         Decision 1 and falls back to text matching + Jev only on error. Otherwise code matching runs first, then
-        Gemini Decision 1 audio (when present), then Jev text judging. Typed answers must be right on text alone.
+        Gemini Decision 2 audio (when present), then Jev text judging. Typed answers must be right on text alone.
         """
         cleaned = plain(said)
         has_text = bool(cleaned) and cleaned not in _FILLERS
@@ -287,7 +287,7 @@ class Judge:
         return ruling
 
     async def _rule_audio(self, clue_text: str, accept: list[str], said: str, audio: bytes) -> Ruling | None:
-        """Judge raw spoken audio via Gemini Decision 1; return None on failure so callers may fall back."""
+        """Judge raw spoken audio via Gemini Decision 2; return None on failure so callers may fall back."""
         assert self._decisions is not None
         context = json.dumps(
             {"clue": clue_text, "accepted_answers": accept, "asr_transcript": said}, ensure_ascii=False
@@ -297,7 +297,7 @@ class Judge:
             right = float(answers["right"]["noul"])
             broad = float(answers["too_broad"]["noul"])
         except (DecisionError, KeyError, TypeError, ValueError) as error:
-            logger.warning("Big Brain audio not judged by Gemini Decision 1: %s", type(error).__name__)
+            logger.warning("Big Brain audio not judged by Gemini Decision 2: %s", type(error).__name__)
             return None
         return Ruling.RIGHT if right >= RIGHT_P else Ruling.SPECIFIC if broad >= TOO_BROAD_P else Ruling.WRONG
 

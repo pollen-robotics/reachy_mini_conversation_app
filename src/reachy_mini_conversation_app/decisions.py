@@ -1,4 +1,4 @@
-"""Ask Google's Gemini Decision 1 model narrow questions about text, images, audio, or video.
+"""Ask Google's Gemini Decision 2 model narrow questions about text, images, audio, or video.
 
 One request carries every question about the same multimodal input; answers come back typed with zero output tokens:
 a Noul is a probability of yes, a Choice the most likely option with every option's probability, and a Score a
@@ -6,6 +6,7 @@ rubric rating. Each request is added to the usage ledger under its feature.
 """
 
 import io
+import os
 import wave
 import base64
 import logging
@@ -25,12 +26,13 @@ from reachy_mini_conversation_app.usage_costs import get_ledger
 logger = logging.getLogger(__name__)
 
 GEMINI_DECISIONS_URL: Final[str] = "https://generativelanguage.googleapis.com/v1beta/decisions"
-DEFAULT_MODEL: Final[str] = "gemini-decision-1"
+# GEMINI_DECISION_MODEL=gemini-decision-1 in .env rolls back to the first model.
+DEFAULT_MODEL: Final[str] = (os.getenv("GEMINI_DECISION_MODEL") or "").strip() or "gemini-decision-2"
 _FFMPEG_TIMEOUT_S: Final[float] = 10.0
 
 
 class DecisionError(RuntimeError):
-    """Gemini Decision 1 could not be reached or answered something unreadable."""
+    """Gemini Decision 2 could not be reached or answered something unreadable."""
 
 
 def text_part(text: str) -> dict[str, Any]:

@@ -1,10 +1,10 @@
-"""Side-by-side benchmark: TypeSafe Jev vs. Google Gemini Decision 1.
+"""Side-by-side benchmark: TypeSafe Jev vs. Google Gemini Decision 2.
 
 Runs persistent-connection comparisons for latency, token usage, cost, and probability calibration across:
 - ``big-brain``: Big Brain spoken-answer judging (built-in bilingual ASR edge cases, plus optional raw audio clips)
 - ``images``: Web picture safety/clarity checks (web_pictures.py) and Color Hunt checks on local image files
-- ``video``: Gemini Decision 1 on local video clips (e.g. Simón Dice actions or Freeze Dance)
-- ``audio``: Gemini Decision 1 on local audio clips (e.g. spoken answers or animal sounds)
+- ``video``: Gemini Decision 2 on local video clips (e.g. Simón Dice actions or Freeze Dance)
+- ``audio``: Gemini Decision 2 on local audio clips (e.g. spoken answers or animal sounds)
 
 Examples:
     .venv/bin/python scripts/benchmark_decisions.py
@@ -37,7 +37,7 @@ from reachy_mini_conversation_app.web_pictures import _QUESTIONS as WEB_QUESTION
 
 
 GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
-GEMINI_DECISION_MODEL = "gemini-decision-1"
+GEMINI_DECISION_MODEL = "gemini-decision-2"
 JEV_MODEL = "jev-latest"
 
 # Published input rates ($ / 1M input tokens; output is $0 for both).
@@ -161,7 +161,7 @@ async def call_gemini_decision(
     parts: list[dict[str, Any]],
     questions: dict[str, dict[str, Any]],
 ) -> CallResult:
-    """Call Google Gemini Decision 1 REST API and return answers, latency, and modality token counts."""
+    """Call Google Gemini Decision 2 REST API and return answers, latency, and modality token counts."""
     t0 = time.perf_counter()
     try:
         response = await client.post(
@@ -178,7 +178,7 @@ async def call_gemini_decision(
             if isinstance(entry, dict) and "modality" in entry and "tokens" in entry
         }
         return CallResult(
-            provider="gemini-decision-1",
+            provider="gemini-decision-2",
             answers=body["answers"],
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             input_tokens=int(usage.get("total_input_tokens") or 0),
@@ -186,7 +186,7 @@ async def call_gemini_decision(
         )
     except Exception as error:
         return CallResult(
-            provider="gemini-decision-1",
+            provider="gemini-decision-2",
             answers={},
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             input_tokens=0,
@@ -234,7 +234,7 @@ def _summarize_latency(name: str, results: list[CallResult], model: str) -> None
 
 
 async def run_big_brain(client: httpx.AsyncClient, jev_key: str, gemini_key: str) -> None:
-    """Compare Jev vs. Gemini Decision 1 on Big Brain spoken-answer judging."""
+    """Compare Jev vs. Gemini Decision 2 on Big Brain spoken-answer judging."""
     print("\n=== Big Brain spoken-answer judging (text) ===")
     jev_results: list[CallResult] = []
     gem_results: list[CallResult] = []
@@ -260,11 +260,11 @@ async def run_big_brain(client: httpx.AsyncClient, jev_key: str, gemini_key: str
         print(f"    gemini [{r_gem.latency_ms:4.0f}ms]: {gem_summary}")
 
     _summarize_latency("jev-latest", jev_results, JEV_MODEL)
-    _summarize_latency("gemini-decision-1", gem_results, GEMINI_DECISION_MODEL)
+    _summarize_latency("gemini-decision-2", gem_results, GEMINI_DECISION_MODEL)
 
 
 async def run_synthetic_color(client: httpx.AsyncClient, jev_key: str, gemini_key: str, resolution: str) -> None:
-    """Compare Jev vs. Gemini Decision 1 on Color Hunt synthetic swatches."""
+    """Compare Jev vs. Gemini Decision 2 on Color Hunt synthetic swatches."""
     print(f"\n=== Color Hunt synthetic swatches (image, resolution={resolution}) ===")
     swatches = [
         ("red", (220, 35, 35)),
@@ -295,7 +295,7 @@ async def run_synthetic_color(client: httpx.AsyncClient, jev_key: str, gemini_ke
         print(f"    gemini [{r_gem.latency_ms:4.0f}ms]: {gem_summary}")
 
     _summarize_latency("jev-latest", jev_results, JEV_MODEL)
-    _summarize_latency("gemini-decision-1", gem_results, GEMINI_DECISION_MODEL)
+    _summarize_latency("gemini-decision-2", gem_results, GEMINI_DECISION_MODEL)
 
 
 async def run_images(
@@ -306,7 +306,7 @@ async def run_images(
     subject: str,
     resolution: str,
 ) -> None:
-    """Compare Jev vs. Gemini Decision 1 on web_pictures.py safety & clarity checks for local images."""
+    """Compare Jev vs. Gemini Decision 2 on web_pictures.py safety & clarity checks for local images."""
     print(f"\n=== Web picture checks (subject={subject!r}, resolution={resolution}) ===")
     jev_results: list[CallResult] = []
     gem_results: list[CallResult] = []
@@ -349,7 +349,7 @@ async def run_images(
                 print(f"      {qname:<16} jev={jv:<8} gemini={gv}")
 
     _summarize_latency("jev-latest", jev_results, JEV_MODEL)
-    _summarize_latency("gemini-decision-1", gem_results, GEMINI_DECISION_MODEL)
+    _summarize_latency("gemini-decision-2", gem_results, GEMINI_DECISION_MODEL)
 
 
 async def run_media(
@@ -360,8 +360,8 @@ async def run_media(
     questions_text: list[str],
     resolution: str | None,
 ) -> None:
-    """Evaluate local audio or video clips with Gemini Decision 1."""
-    print(f"\n=== Gemini Decision 1 ({kind}) ===")
+    """Evaluate local audio or video clips with Gemini Decision 2."""
+    print(f"\n=== Gemini Decision 2 ({kind}) ===")
     questions = {f"q{i + 1}": {"type": "noul", "instructions": text} for i, text in enumerate(questions_text)}
     results: list[CallResult] = []
     for path in paths:
@@ -374,7 +374,7 @@ async def run_media(
         results.append(res)
         summary = res.error or " ".join(f"{k}={_format_answer(v)}" for k, v in res.answers.items())
         print(f"- {path.name} [{res.latency_ms:4.0f}ms, tokens={res.modality_tokens}]: {summary}")
-    _summarize_latency("gemini-decision-1", results, GEMINI_DECISION_MODEL)
+    _summarize_latency("gemini-decision-2", results, GEMINI_DECISION_MODEL)
 
 
 async def _warm_connections(client: httpx.AsyncClient, jev_key: str, gemini_key: str) -> None:
@@ -441,7 +441,7 @@ def main() -> None:
         "--resolution",
         choices=("low", "medium", "high"),
         default="low",
-        help="Gemini Decision 1 media resolution for images/video (default: low).",
+        help="Gemini Decision 2 media resolution for images/video (default: low).",
     )
     asyncio.run(main_async(parser.parse_args()))
 

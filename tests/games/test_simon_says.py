@@ -148,7 +148,7 @@ def test_lines_are_cached_and_venezuelan() -> None:
 
 @pytest.mark.asyncio
 async def test_motion_pose_uses_gemini_decisions_video_clip(game, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Motion poses (like jump) capture a video clip and send it to Gemini Decision 1 instead of Jev."""
+    """Motion poses (like jump) capture a video clip and send it to Gemini Decision 2 instead of Jev."""
     monkeypatch.setattr(simon_says, "POSES_PER_GAME", 1)
     monkeypatch.setattr(simon_says, "CLIP_S", 0.08)
     monkeypatch.setattr(simon_says, "CLIP_FPS", 25.0)
@@ -170,7 +170,7 @@ async def test_motion_pose_uses_gemini_decisions_video_clip(game, monkeypatch: p
 
 @pytest.mark.asyncio
 async def test_sound_pose_uses_gemini_decisions_audio_clip(game, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sound poses (like roar) sample recent room audio and send it to Gemini Decision 1."""
+    """Sound poses (like roar) sample recent room audio and send it to Gemini Decision 2."""
     monkeypatch.setattr(simon_says, "POSES_PER_GAME", 1)
     monkeypatch.setattr(simon_says, "SOUND_CHECK_EVERY_S", 0.02)
     monkeypatch.setattr(SimonSays, "poses", lambda self: ["roar"])

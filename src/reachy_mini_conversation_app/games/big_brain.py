@@ -472,7 +472,7 @@ class BigBrain(Game):
     # Sound ----------------------------------------------------------------------------------------
 
     def _direct_audio(self) -> bool:
-        """Whether spoken answers skip cloud ASR and go straight to Gemini Decision 1."""
+        """Whether spoken answers skip cloud ASR and go straight to Gemini Decision 2."""
         return (
             self._context is not None
             and self._context.services.decisions is not None

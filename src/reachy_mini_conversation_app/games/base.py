@@ -103,7 +103,7 @@ class GameServices:
     # Whether Eduardo or Adriana just asked: their voice on the last thing said, then with ``True`` the camera
     # (up to 8 s), as the adults-only checks do. Stories past the kids' limit need it.
     parent_spoke: Callable[[bool], Awaitable[bool]] = _nobody
-    # Ask Gemini Decision 1 about multimodal parts (text, images, audio, video); None when no Gemini key is set.
+    # Ask Gemini Decision 2 about multimodal parts (text, images, audio, video); None when no Gemini key is set.
     decisions: Optional[DecisionAsk] = None
     # Up to the last N seconds of room audio (16 kHz mono WAV, excluding Reachy's own voice), or None.
     recent_audio: Optional[Callable[[float], Optional[bytes]]] = None

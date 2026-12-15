@@ -58,7 +58,7 @@ def test_catalog_recognizes_freeze_dance_in_both_languages() -> None:
 
 @pytest.mark.asyncio
 async def test_staying_frozen_wins_a_star(game: tuple[FakeReachy, GameHost]) -> None:
-    """When Gemini Decision 1 sees no wiggle, the round wins a star and plays a happy move."""
+    """When Gemini Decision 2 sees no wiggle, the round wins a star and plays a happy move."""
     reachy, host = game
     seen_parts: list[Any] = []
 
@@ -96,7 +96,7 @@ async def test_wiggling_gets_playful_laugh_and_no_star(game: tuple[FakeReachy, G
 
 @pytest.mark.asyncio
 async def test_decision_error_degrades_generously(game: tuple[FakeReachy, GameHost]) -> None:
-    """If Gemini Decision 1 fails, Freeze Dance never crashes and gives the kids the benefit of the doubt."""
+    """If Gemini Decision 2 fails, Freeze Dance never crashes and gives the kids the benefit of the doubt."""
     reachy, host = game
 
     async def failing_decisions(parts: Any, questions: dict[str, Any]) -> dict[str, dict[str, Any]]:

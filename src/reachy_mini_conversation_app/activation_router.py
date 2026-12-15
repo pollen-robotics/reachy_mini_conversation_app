@@ -1,4 +1,4 @@
-"""Multimodal activation pre-router using Gemini Decision 1.
+"""Multimodal activation pre-router using Gemini Decision 2.
 
 Runs once when a cloud conversation opens (never in local ambient mode) over the user's request text and
 recent room audio to:
@@ -44,7 +44,7 @@ class ActivationDecision:
 
 
 def build_questions(enabled_skills: list[str]) -> dict[str, dict[str, Any]]:
-    """Build the parallel Gemini Decision 1 questions for the currently enabled skills."""
+    """Build the parallel Gemini Decision 2 questions for the currently enabled skills."""
     questions: dict[str, dict[str, Any]] = {
         "needs_camera": {
             "type": "noul",

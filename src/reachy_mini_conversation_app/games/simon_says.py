@@ -47,7 +47,7 @@ POSES_PER_GAME: Final[int] = 8
 POSE_S: Final[float] = 8.0
 # Untested on real frames: a pose counts at this probability.
 MIN_POSE: Final[float] = 0.6
-# Motion and sound actions are judged by Gemini Decision 1 over short video or audio clips.
+# Motion and sound actions are judged by Gemini Decision 2 over short video or audio clips.
 MIN_ACTION: Final[float] = 0.65
 CLIP_S: Final[float] = 2.0
 CLIP_FPS: Final[float] = 4.0
@@ -136,7 +136,7 @@ POSES: Final[dict[str, Pose]] = {
     "statue": Pose("quédate como una estatua", "freeze like a statue", "standing frozen in a pose like a statue", _child("frozen like a statue in a funny pose"), body=True),
     "superhero": Pose("haz la pose de superhéroe", "do a superhero pose", "standing in a superhero pose: fists on hips, chest out", _child("standing proudly in a superhero pose, fists on hips, chest out"), body=True, label_es="pose de superhéroe", label_en="superhero pose"),
     "flamingo": Pose("haz de flamenco: en un pie, con los brazos abiertos", "be a flamingo: on one foot, arms out", "standing on one foot with both arms stretched out to the sides like a flamingo", _child("standing on one foot with both arms out like a flamingo"), body=True, label_es="flamenco", label_en="flamingo"),
-    # Motion actions: judged from a short video clip by Gemini Decision 1
+    # Motion actions: judged from a short video clip by Gemini Decision 2
     "jump": Pose("salta", "jump up and down", "jumping up and down", _child("jumping happily in the air"), body=True, mode="motion"),
     "spin": Pose("da una vuelta", "spin around", "spinning or turning around in a circle", _child("spinning around with arms out"), body=True, mode="motion"),
     "clap": Pose("aplaude", "clap your hands", "clapping their hands", _child("clapping their hands together"), mode="motion"),
@@ -155,7 +155,7 @@ POSES: Final[dict[str, Pose]] = {
     "pat_head": Pose("date palmaditas en la cabeza", "pat your head", "patting the top of their head with a hand", _child("patting the top of their head"), label_es="palmaditas en la cabeza", label_en="pat your head", mode="motion"),
     "rub_belly": Pose("sóbate la barriga", "rub your tummy", "rubbing their belly in circles with a hand", _child("rubbing their tummy happily"), mode="motion"),
     "peekaboo": Pose("juega al cucú tapándote los ojos", "play peekaboo", "covering and uncovering their eyes with their hands to play peekaboo", _child("playing peekaboo with their hands over their eyes"), label_es="juega al cucú", label_en="play peekaboo", mode="motion"),
-    # Sound actions: judged from a short audio clip by Gemini Decision 1
+    # Sound actions: judged from a short audio clip by Gemini Decision 2
     "roar": Pose("ruge como un león", "roar like a lion", "roaring like a lion", _child("pretending to roar like a lion"), mode="sound"),
     "bark": Pose("ladra como un perrito", "bark like a puppy", "barking like a dog or puppy", _child("pretending to bark like a playful puppy"), mode="sound"),
     "meow": Pose("maúlla como un gatito", "meow like a kitten", "meowing like a cat or kitten", _child("pretending to meow like a little kitten"), mode="sound"),
@@ -386,7 +386,7 @@ class SimonSays(Game):
             return None
 
     async def _look_motion(self, context: GameContext, key: str) -> bool:
-        """Capture short video clips over POSE_S and ask Gemini Decision 1 whether the action happened."""
+        """Capture short video clips over POSE_S and ask Gemini Decision 2 whether the action happened."""
         decisions = context.services.decisions
         if decisions is None:
             return False
@@ -424,7 +424,7 @@ class SimonSays(Game):
         return False
 
     async def _look_sound(self, context: GameContext, key: str) -> bool:
-        """Sample recent room audio over POSE_S and ask Gemini Decision 1 whether the sound was made."""
+        """Sample recent room audio over POSE_S and ask Gemini Decision 2 whether the sound was made."""
         decisions = context.services.decisions
         recent_audio = context.services.recent_audio
         if decisions is None or recent_audio is None:

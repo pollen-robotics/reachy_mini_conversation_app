@@ -1,4 +1,4 @@
-"""Tests for Gemini Decision 1 helper, clip encoders, usage pricing, recent audio capture, and Big Brain audio judge."""
+"""Tests for Gemini Decision 2 helper, clip encoders, usage pricing, recent audio capture, and Big Brain audio judge."""
 
 import io
 import json
@@ -98,8 +98,8 @@ async def test_ask_sends_v1beta_payload_and_records_modality_usage(
         )
 
     assert answers["moved"]["noul"] == pytest.approx(0.88)
-    assert seen[0]["model"] == "gemini-decision-1"
-    cost = estimate_cost("gemini-decision-1", {"input_text": 100, "input_video": 200})
+    assert seen[0]["model"] == "gemini-decision-2"
+    cost = estimate_cost("gemini-decision-2", {"input_text": 100, "input_video": 200})
     assert cost == pytest.approx(300 / 1_000_000 * 0.10)
 
 
@@ -139,7 +139,7 @@ def test_voice_identity_recent_audio_wav_excludes_own_speech(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_big_brain_judge_uses_raw_audio_and_falls_back_to_jev(tmp_path: Path) -> None:
-    """Spoken answers with audio go to Gemini Decision 1 even when ASR is empty; errors fall back to Jev."""
+    """Spoken answers with audio go to Gemini Decision 2 even when ASR is empty; errors fall back to Jev."""
     calls: list[str] = []
 
     async def fake_decisions(parts: Any, questions: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -185,7 +185,7 @@ async def test_big_brain_judge_uses_raw_audio_and_falls_back_to_jev(tmp_path: Pa
     assert ruling_fb is Ruling.RIGHT
     assert calls == ["decisions_err", "jev"]
 
-    # Direct-audio mode (prefer_audio=True) goes straight to Gemini Decision 1 without waiting on transcript matching.
+    # Direct-audio mode (prefer_audio=True) goes straight to Gemini Decision 2 without waiting on transcript matching.
     calls.clear()
     ruling_direct = await judge.rule(
         "c4", "A famous jeweler", ["Tiffany's"], "Tiffany's", spoken=True, audio=b"wav", prefer_audio=True

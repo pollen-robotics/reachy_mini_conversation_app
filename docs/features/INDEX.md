@@ -12,7 +12,7 @@ the implementation.
 | GPT Live provider | [openai-live-provider.md](openai-live-provider.md) | conversation + standby accepted |
 | Household memory | [household-memory.md](household-memory.md) | M1–M2 user accepted; M3 daily tidy-up default off; synthetic Luna review passed; live follow-up pending |
 | Gemini Live provider | [gemini-live-provider.md](gemini-live-provider.md) | in-progress |
-| Gemini Decision 1 (multimodal game judgments) | [gemini-decisions.md](gemini-decisions.md) | in-progress: decisions helper, Action & Sound Simón Dice, Freeze Dance, Big Brain audio judge |
+| Gemini Decision 2 (multimodal game judgments) | [gemini-decisions.md](gemini-decisions.md) | in-progress: decisions helper, Action & Sound Simón Dice, Freeze Dance, Big Brain audio judge |
 | Hybrid runtime | [hybrid-runtime.md](hybrid-runtime.md) | in-progress |
 | Timers and alarms | [timers.md](timers.md) | in-progress: built and tested, living-room try pending |
 | Event-loop watchdog | [loop-watchdog.md](loop-watchdog.md) | in-progress: logs the stack of whatever blocks the asyncio loop for 30 s |

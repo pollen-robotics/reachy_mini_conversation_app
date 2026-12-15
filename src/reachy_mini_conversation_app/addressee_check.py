@@ -137,7 +137,7 @@ _GEMINI_QUESTIONS: Final[dict[str, dict[str, Any]]] = {
 
 
 class GeminiAddresseeCheck:
-    """Multimodal addressee check using Gemini Decision 1 over text, room audio, and a camera frame."""
+    """Multimodal addressee check using Gemini Decision 2 over text, room audio, and a camera frame."""
 
     def __init__(
         self,
