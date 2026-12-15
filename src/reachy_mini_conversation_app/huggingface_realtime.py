@@ -268,6 +268,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._nfc_speech_samples: int = 0
         self._last_speech_start_time: float | None = None
         self._last_speech_samples: int = 0
+        # Tools playing their own audio wait on this; a rebuilt handler takes over the shared deps.
+        deps.conversation_busy = self.conversation_busy
+
+    def conversation_busy(self) -> bool:
+        """Whether the robot is generating or still playing speech, or the user is talking."""
+        robot_speaking = (
+            self._active_response_id is not None
+            or self.playback_pending_frames > 0
+            or self.playback_until > time.monotonic()
+        )
+        return robot_speaking or self._local_speech or self._server_speech
 
     def _start_loading_gestures(self) -> None:
         """Load the gesture model once a reply, usually the greeting, has finished playing.
