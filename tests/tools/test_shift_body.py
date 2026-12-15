@@ -142,9 +142,11 @@ async def test_speech_gesture_and_sweep_after_turn(heading: int) -> None:
     await ShiftBody()(deps, degrees=heading)
     start = manager._now()
     manager._poll_signals(start)
-    manager._update_primary_motion(start)
-    manager._get_primary_pose(start + manager.pending_turn.duration)
-    manager._update_primary_motion(start + 3)
+    for tick in range(301):
+        now = start + tick / 100
+        manager._update_primary_motion(now)
+        manager._get_primary_pose(now)
+    assert manager.pending_turn is None
 
     recording = MagicMock()
     recording.get.return_value.duration = 2.0
