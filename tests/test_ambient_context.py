@@ -271,6 +271,27 @@ def test_rolling_transcript_honors_benchmark_window_sizes(window_seconds: float)
     assert transcript.text() == "still relevant"
 
 
+def test_drain_returns_when_a_finished_task_is_still_in_the_set() -> None:
+    """drain() must not spin on a task that finished before its done callback removed it."""
+
+    async def scenario() -> None:
+        processor = AmbientContextProcessor(vad=SequenceVAD([]), stt=MappingSTT([]), config=processor_config())
+
+        async def finished() -> None:
+            return None
+
+        task = asyncio.create_task(finished())
+        await task
+        processor._transcription_tasks.add(task)  # as if the discard callback had not run yet
+        await processor.drain()
+
+    # The bug never yields to the loop, so only a separate thread can time it out.
+    worker = threading.Thread(target=asyncio.run, args=(scenario(),), daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "drain() spun on a finished task"
+
+
 @pytest.mark.asyncio
 async def test_strategy_a_segments_speech_and_keeps_audio_local() -> None:
     """Continuous STT receives only a copied mono segment and yields context text."""

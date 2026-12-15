@@ -539,8 +539,10 @@ class AmbientContextProcessor:
         """Wait for currently scheduled local STT work to finish."""
         if self._probe_task is not None:
             await asyncio.gather(self._probe_task, return_exceptions=True)
-        while self._transcription_tasks:
-            await asyncio.gather(*tuple(self._transcription_tasks))
+        # A finished task leaves the set only when its done callback runs, and awaiting gather() on finished tasks
+        # never yields to the loop, so looping on the set itself spins forever (2026-12-15: Reachy frozen 2.5 h).
+        while pending := [task for task in self._transcription_tasks if not task.done()]:
+            await asyncio.gather(*pending)
 
     async def context_for_activation(
         self,
