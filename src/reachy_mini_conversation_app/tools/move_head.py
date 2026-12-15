@@ -1,3 +1,4 @@
+import math
 import logging
 from typing import Any, Dict, Tuple, Literal
 
@@ -15,7 +16,7 @@ class MoveHead(Tool):
     """Move head in a given direction."""
 
     name = "move_head"
-    description = "Move your head in a given direction: left, right, up, down or front."
+    description = "Look left, right, up, down or front relative to your body. Side turns stop at ±180° world yaw."
     needs_response = False
     parameters_schema = {
         "type": "object",
@@ -46,9 +47,7 @@ class MoveHead(Tool):
         logger.info("Tool call: move_head direction=%s", direction)
 
         deltas = self.DELTAS.get(direction, self.DELTAS["front"])
-        target = create_head_pose(*deltas, degrees=True)
 
-        # Use new movement manager
         try:
             movement_manager = deps.movement_manager
 
@@ -56,7 +55,16 @@ class MoveHead(Tool):
             current_head_pose = deps.reachy_mini.get_current_head_pose()
             current_head_joints, current_antennas = deps.reachy_mini.get_current_joint_positions()
 
-            # Create goto move
+            pending = movement_manager.pending_turn
+            yaw = current_head_joints[0]
+            if pending is not None:
+                yaw = pending.target_body_yaw
+                current_head_pose = pending.target_head_pose
+                current_antennas = pending.target_antennas
+            # Keep world yaw on the same side of the ±180° wrap as the body.
+            head_yaw = max(-180.0, min(180.0, math.degrees(yaw) + deltas[-1]))
+            target = create_head_pose(*deltas[:-1], yaw=head_yaw, degrees=True)
+
             goto_move = GotoQueueMove(
                 target_head_pose=target,
                 start_head_pose=current_head_pose,
@@ -64,9 +72,9 @@ class MoveHead(Tool):
                 start_antennas=(
                     current_antennas[0],
                     current_antennas[1],
-                ),  # Skip body_yaw
-                target_body_yaw=0,  # Reset body yaw
-                start_body_yaw=current_head_joints[0],  # body_yaw is first in joint positions
+                ),
+                target_body_yaw=yaw,
+                start_body_yaw=yaw,
                 duration=deps.motion_duration_s,
             )
 
