@@ -10,8 +10,6 @@ default_tools = [
   "idle_do_nothing",
   "move_head",
   "go_to_sleep",
-  "remember",
-  "forget",
   "head_tracking",
 ]
 +++

@@ -61,6 +61,9 @@ cache/
 .Trash-*
 .nfs*
 
+# Editor workspace files
+*.code-workspace
+
 # Terminal-mode runtime content
 external_content/external_profiles/*
 !external_content/external_profiles/starter_profile/

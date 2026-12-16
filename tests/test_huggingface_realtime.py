@@ -72,7 +72,7 @@ async def test_local_and_server_vad_keep_listening_until_both_stop(
     connection.__aiter__.side_effect = event_stream
     handler.client = MagicMock()
     handler.client.realtime.connect.return_value.__aenter__.return_value = connection
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
     monkeypatch.setattr(handler, "_send_startup_greeting_prompt", AsyncMock())
     monkeypatch.setattr(type(handler.tool_manager), "start_up", MagicMock())
@@ -197,7 +197,7 @@ async def test_server_session_exit_clears_active_listening(monkeypatch: pytest.M
     await handler.receive((16000, np.zeros(512, dtype=np.int16)))
     timeout = handler._local_speech_timeout
     handler.client = _make_fake_realtime_client(events=(_FakeEvent("input_audio_buffer.speech_started"),))
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
     monkeypatch.setattr(handler, "_send_startup_greeting_prompt", AsyncMock())
     monkeypatch.setattr(type(handler.tool_manager), "start_up", MagicMock())
@@ -373,7 +373,7 @@ def _plain_handler() -> HuggingFaceRealtimeHandler:
 
 def _session_handler(monkeypatch: Any, events: tuple[_FakeEvent, ...]) -> HuggingFaceRealtimeHandler:
     """Build a handler wired to a fake realtime client yielding `events`, ready to run a session."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
     monkeypatch.setattr(hf_mod, "get_session_greeting_prompt", lambda: "")
@@ -398,7 +398,7 @@ def _messages(items: list[Any]) -> list[dict[str, Any]]:
 @pytest.mark.asyncio
 async def test_partial_transcription_appends_incremental_deltas(monkeypatch: Any) -> None:
     """Partial transcription deltas for one item should accumulate in arrival order."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden")
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
@@ -422,7 +422,7 @@ async def test_partial_transcription_appends_incremental_deltas(monkeypatch: Any
 @pytest.mark.asyncio
 async def test_partial_transcription_resets_on_new_item_id(monkeypatch: Any) -> None:
     """A new item_id should drop fragments from the previous item."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden")
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
@@ -466,7 +466,7 @@ async def test_emit_skips_idle_signal_while_response_active(monkeypatch: Any) ->
 @pytest.mark.asyncio
 async def test_parallel_tool_calls_trigger_single_response(monkeypatch: Any) -> None:
     """Parallel tool calls in one turn should yield one response, not one per completed tool."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden")
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
@@ -521,7 +521,7 @@ async def test_run_realtime_session_uses_default_voice_for_lb_allocated_sessions
     monkeypatch: pytest.MonkeyPatch, raw_language: str | None
 ) -> None:
     """Use the backend default speaker when no profile voice is selected for the hf LB."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
     if raw_language is None:
@@ -589,7 +589,7 @@ def test_huggingface_session_speaks_the_language_saved_for_its_profile(
 @pytest.mark.asyncio
 async def test_run_realtime_session_passes_allocated_session_query(monkeypatch: Any) -> None:
     """Hugging Face sessions must forward the allocated session token to the websocket connect call."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
@@ -734,7 +734,7 @@ async def test_build_realtime_client_deployed_resolves_hf_token(
 @pytest.mark.asyncio
 async def test_apply_personality_uses_selected_voice_for_lb_allocated_sessions(monkeypatch: Any) -> None:
     """Live personality updates should honor the selected Qwen CustomVoice speaker."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "new instructions")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "new instructions")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Serena")
     monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session")
 
@@ -762,7 +762,7 @@ async def test_apply_personality_uses_selected_voice_for_lb_allocated_sessions(m
 @pytest.mark.asyncio
 async def test_apply_personality_rearms_the_greeting_for_the_new_personality(monkeypatch: Any) -> None:
     """An accessory swaps personality on a live handler, and the new one introduces itself."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "new instructions")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "new instructions")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Serena")
 
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
@@ -777,7 +777,7 @@ async def test_apply_personality_rearms_the_greeting_for_the_new_personality(mon
 @pytest.mark.asyncio
 async def test_apply_personality_leaves_the_greeting_alone_when_it_fails(monkeypatch: Any) -> None:
     """A personality that could not be resolved must not make the current one greet again."""
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "new instructions")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "new instructions")
 
     def fail_tool_reload(*, force: bool = False) -> None:
         raise RuntimeError("tool reload failed")
@@ -805,7 +805,7 @@ async def test_apply_personality_restores_profile_when_tools_fail(monkeypatch: A
 
     monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "default")
     monkeypatch.setattr(hf_mod, "set_custom_profile", select_profile)
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "new instructions")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "new instructions")
     monkeypatch.setattr(hf_mod.core_tools, "initialize_tools", fail_tool_reload)
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
 
@@ -1282,7 +1282,7 @@ async def test_run_session_response_lifecycle_toggles_done_event(monkeypatch: An
 async def test_applying_a_personality_drops_the_manual_voice(monkeypatch: pytest.MonkeyPatch) -> None:
     """A voice picked from Settings must not follow you into the next personality."""
     handler = _plain_handler()
-    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None, **_: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Serena")
     monkeypatch.setattr(hf_mod.core_tools, "initialize_tools", lambda **_kwargs: None)
     handler._voice_override = "Dylan"
@@ -1317,7 +1317,7 @@ async def test_a_failed_personality_apply_keeps_the_manual_voice(monkeypatch: py
     """Nothing changed, so the voice the user picked is still in effect."""
     handler = _plain_handler()
 
-    def _boom(_instance_path: Any = None) -> str:
+    def _boom(_instance_path: Any = None, **_: Any) -> str:
         raise RuntimeError("profile unreadable")
 
     monkeypatch.setattr(hf_mod, "get_session_instructions", _boom)
@@ -1931,3 +1931,96 @@ async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(mo
     session = handler.connection.session.update.await_args.kwargs["session"]
     assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
     assert "instructions" not in session
+
+
+# ── Long-term memory: where the dreamer's LLM calls go ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_dreamer_prefers_the_speech_server_llm_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A speech server with --enable_llm_proxy serves the dream with the conversation's own LLM."""
+    monkeypatch.setattr(config, "MEMORY_DREAMER_BASE_URL", None)
+    monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", "sk-test")
+    handler = _plain_handler()
+    handler._speech_server_http_base = "http://127.0.0.1:8765"
+    probed: list[str] = []
+
+    async def _probe(base_url: str, api_key: str) -> bool:
+        probed.append(base_url)
+        return True
+
+    monkeypatch.setattr(handler, "_probe_llm_proxy", _probe)
+
+    endpoint = await handler._resolve_dreamer_endpoint()
+
+    assert probed == ["http://127.0.0.1:8765/v1"]
+    assert (endpoint.base_url, endpoint.stateless, endpoint.label) == (
+        "http://127.0.0.1:8765/v1",
+        True,
+        "speech server LLM proxy",
+    )
+    assert endpoint.api_key == "unused"
+
+
+@pytest.mark.asyncio
+async def test_dreamer_falls_back_to_openai_then_hf_router(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No proxy on the speech server (an older or hosted one): an OpenAI key, else the robot's HF token."""
+    monkeypatch.setattr(config, "MEMORY_DREAMER_BASE_URL", None)
+    monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", "sk-test")
+    monkeypatch.setattr(config, "MEMORY_DREAMER_MODEL", None)
+    monkeypatch.setattr(config, "MEMORY_DREAMER_HF_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(config, "HF_TOKEN", "hf_test")
+    handler = _plain_handler()
+    handler._speech_server_http_base = "https://hosted.example.test"
+    monkeypatch.setattr(handler, "_probe_llm_proxy", AsyncMock(return_value=False))
+
+    endpoint = await handler._resolve_dreamer_endpoint()
+    assert (endpoint.base_url, endpoint.api_key, endpoint.label) == (None, "sk-test", "OpenAI")
+
+    monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", None)
+    endpoint = await handler._resolve_dreamer_endpoint()
+    assert endpoint == hf_mod.DreamerEndpoint(
+        hf_mod.HF_ROUTER_BASE_URL, "hf_test", "openai/gpt-oss-120b", True, "Hugging Face Inference Providers"
+    )
+
+    monkeypatch.setattr(config, "MEMORY_DREAMER_HF_MODEL", "off")
+    assert (await handler._resolve_dreamer_endpoint()).api_key is None
+
+
+@pytest.mark.asyncio
+async def test_dreamer_custom_endpoint_wins_without_probing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MEMORY_DREAMER_BASE_URL is an explicit choice: no probe, no proxy."""
+    monkeypatch.setattr(config, "MEMORY_DREAMER_BASE_URL", "http://llm.local/v1")
+    monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", None)
+    handler = _plain_handler()
+    handler._speech_server_http_base = "http://127.0.0.1:8765"
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(handler, "_probe_llm_proxy", probe)
+
+    endpoint = await handler._resolve_dreamer_endpoint()
+    assert (endpoint.base_url, endpoint.api_key, endpoint.label) == (
+        "http://llm.local/v1",
+        "unused",
+        "custom endpoint",
+    )
+    probe.assert_not_called()
+
+
+def test_memory_turns_are_logged_only_while_memory_is_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mobile app's memory switch stops transcript logging at once."""
+    from reachy_mini_conversation_app.memory import MemoryManager
+
+    manager = MemoryManager(tmp_path)
+    manager.new_session()
+    handler = HuggingFaceRealtimeHandler(
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), memory_manager=manager)
+    )
+
+    monkeypatch.setattr(config, "MEMORY_ENABLED", True)
+    handler._log_memory_turn("user", "My dog is called Mochi.")
+    monkeypatch.setattr(config, "MEMORY_ENABLED", False)
+    handler._log_memory_turn("user", "Do not keep this.")
+
+    log = manager.read_current_session_log()
+    assert "Mochi" in log
+    assert "Do not keep this" not in log

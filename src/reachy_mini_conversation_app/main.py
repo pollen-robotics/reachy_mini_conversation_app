@@ -195,12 +195,22 @@ def run(
 
     movement_manager = MovementManager(current_robot=robot)
 
+    # Memory system. Always constructed (cheap: it only ensures its folders) so
+    # the mobile app's memory switch can turn it on mid-run; every use site
+    # checks config.MEMORY_ENABLED live.
+    from reachy_mini_conversation_app.memory import MemoryManager, default_memory_data_dir
+
+    memory_data_dir = default_memory_data_dir(instance_path)
+    memory_manager = MemoryManager(data_dir=memory_data_dir)
+    logger.info("Memory data_dir=%s (enabled=%s)", memory_data_dir, config.MEMORY_ENABLED)
+
     deps = ToolDependencies(
         reachy_mini=robot,
         movement_manager=movement_manager,
         instance_path=instance_path,
         # --no-camera is a hard off; otherwise the persisted vision.* switch decides.
         camera_enabled=not args.no_camera and config.CAMERA_ENABLED,
+        memory_manager=memory_manager,
     )
 
     def build_handler() -> ConversationHandler:
@@ -347,6 +357,9 @@ def run(
     timeout_minutes = resolve_app_timeout_minutes()
     if timeout_minutes is not None:
         _start_inactivity_timeout_thread(timeout_minutes, stream_manager, logger, app_stop_event, run_go_to_sleep_tool)
+
+    # Memory consolidation ("dreaming") runs in the background per session,
+    # launched from huggingface_realtime.py (see DreamScheduler); it never blocks startup.
 
     def poll_stop_event() -> None:
         """Poll the stop event to allow graceful shutdown.

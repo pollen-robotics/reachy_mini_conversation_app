@@ -10,8 +10,6 @@ default_tools = [
   "move_head",
   "go_to_sleep",
   "sweep_look",
-  "remember",
-  "forget",
   "head_tracking",
   "volume_control",
   "robot_status",

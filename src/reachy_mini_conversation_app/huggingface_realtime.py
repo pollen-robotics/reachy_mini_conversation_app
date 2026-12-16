@@ -6,7 +6,7 @@ import base64
 import random
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
+from typing import TYPE_CHECKING, Any, Final, Tuple, Optional, NamedTuple
 from collections import deque
 from collections.abc import Callable
 
@@ -29,6 +29,7 @@ from openai.types.realtime import (
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
 
+from reachy_mini_conversation_app import sounds
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.config import (
     HF_LOCAL_CONNECTION_MODE,
@@ -40,6 +41,7 @@ from reachy_mini_conversation_app.config import (
     parse_hf_realtime_url,
     get_hf_connection_selection,
 )
+from reachy_mini_conversation_app.memory import DEFAULT_DREAMER_MODEL, DreamSummary, DreamScheduler
 from reachy_mini_conversation_app.prompts import (
     get_session_voice,
     get_session_language,
@@ -77,6 +79,36 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+HF_ROUTER_BASE_URL: Final[str] = "https://router.huggingface.co/v1"
+
+
+class DreamerEndpoint(NamedTuple):
+    """Where the dreamer sends its Responses API calls, and how."""
+
+    base_url: str | None
+    api_key: str | None
+    model: str
+    stateless: bool
+    label: str
+
+
+DREAM_START_NOTE: Final[str] = (
+    "[Background event: a soft chime just played. Your memory-consolidation "
+    '"dreaming" process started in the background: you are quietly reprocessing '
+    "your recent conversations into long-term memory. Keep conversing normally; "
+    "do not mention this unless the user asks about the sound or your memory.]"
+)
+DREAM_FAILED_NOTE: Final[str] = (
+    "[Background event: a soft chime just played. Dreaming stopped early: your "
+    "memories are unchanged, and those conversations will be revisited later. Do not "
+    "mention this unless the user asks about the sound or your memory.]"
+)
+DREAM_FINISH_NOTE: Final[str] = (
+    "[Background event: a soft chime just played. Dreaming finished: your "
+    "memories are now up to date. Do not mention this unless the user asks "
+    "about the sound or your memory.]"
+)
 
 _RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
 _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
@@ -198,6 +230,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         self.instance_path = instance_path
         self._voice_override: str | None = None
+        # Background memory consolidation ("dreaming"), launched per session.
+        self._dream_scheduler: DreamScheduler | None = None
+        self._dream_launch_task: asyncio.Task[None] | None = None
+        # HTTP base of the speech server for this session (its LLM proxy lives
+        # under it), learned when the realtime client is built.
+        self._speech_server_http_base: str | None = None
+        self._speech_server_bearer: str | None = None
         self._realtime_connect_query: dict[str, str] = {}
 
         # Debouncing for partial transcripts
@@ -523,7 +562,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Return the Hugging Face OpenAI-compatible session config."""
         return RealtimeSessionCreateRequestParam(
             type="realtime",
-            instructions=get_session_instructions(self.instance_path),
+            instructions=get_session_instructions(self.instance_path, memory_manager=self.deps.memory_manager),
             audio=RealtimeAudioConfigParam(
                 input=RealtimeAudioConfigInputParam(
                     # The OpenAI SDK type only includes 24 kHz PCM, but the HF
@@ -598,7 +637,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         await self.connection.session.update(
             session=RealtimeSessionCreateRequestParam(
                 type="realtime",
-                instructions=get_session_instructions(self.instance_path),
+                instructions=get_session_instructions(self.instance_path, memory_manager=self.deps.memory_manager),
             ),
         )
         logger.info("Refreshed session instructions")
@@ -634,7 +673,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # incoming personality speak with its own.
         self._voice_override = None
         try:
-            instructions = get_session_instructions(self.instance_path)
+            instructions = get_session_instructions(self.instance_path, memory_manager=self.deps.memory_manager)
             voice = self.get_current_voice()
             core_tools.initialize_tools(force=True)
         except Exception as exc:
@@ -1082,6 +1121,187 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 sent = True
 
+    # ── Long-term memory ─────────────────────────────────────────────────────
+
+    def _log_memory_turn(self, role: str, text: str) -> None:
+        """Append one spoken turn to the session log the dreamer will read later."""
+        memory_manager = self.deps.memory_manager
+        if memory_manager is None or not config.MEMORY_ENABLED or not text.strip():
+            return
+        try:
+            memory_manager.log_turn(role, text)
+        except Exception:
+            logger.debug("Failed to log %s turn to memory; continuing.", role, exc_info=True)
+
+    async def _probe_llm_proxy(self, base_url: str, api_key: str) -> bool:
+        """Whether the speech server serves ``/v1/responses`` through its LLM proxy.
+
+        The probe body is not JSON: a live proxy answers 400 before calling its
+        upstream LLM, so the check costs no tokens. 404 or 501 mean no proxy
+        (an older server, ``--enable_llm_proxy`` off, or the chat-completions
+        backend).
+        """
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as http_client:
+                response = await http_client.post(
+                    base_url.rstrip("/") + "/responses",
+                    content=b"probe",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                )
+        except httpx.HTTPError as e:
+            logger.info("[DREAM] Speech server LLM proxy unreachable: %s", e)
+            return False
+        if response.status_code == 400:
+            return True
+        logger.info(
+            "[DREAM] Speech server has no LLM proxy for the dreamer (HTTP %d): %s",
+            response.status_code,
+            response.text[:200],
+        )
+        return False
+
+    async def _resolve_dreamer_endpoint(self) -> DreamerEndpoint:
+        """Pick where the dreamer's LLM calls go.
+
+        1. ``MEMORY_DREAMER_BASE_URL``, when set, wins.
+        2. The speech server's own LLM proxy (``/v1/responses``, s2s
+           ``--enable_llm_proxy``): the conversation's own LLM, run concurrently
+           with it, with no extra key on the robot.
+        3. OpenAI directly, with ``MEMORY_DREAMER_API_KEY`` / ``OPENAI_API_KEY``.
+        4. Hugging Face Inference Providers (``router.huggingface.co``) with the
+           robot's Hugging Face token, the one the hosted speech server already
+           uses; ``MEMORY_DREAMER_HF_MODEL`` picks the model, ``off`` disables it.
+        """
+        model = config.MEMORY_DREAMER_MODEL or DEFAULT_DREAMER_MODEL
+        if config.MEMORY_DREAMER_BASE_URL:
+            return DreamerEndpoint(
+                config.MEMORY_DREAMER_BASE_URL,
+                config.MEMORY_DREAMER_API_KEY or "unused",
+                model,
+                False,
+                "custom endpoint",
+            )
+        if self._speech_server_http_base:
+            proxy_url = self._speech_server_http_base.rstrip("/") + "/v1"
+            proxy_key = self._speech_server_bearer or "unused"
+            if await self._probe_llm_proxy(proxy_url, proxy_key):
+                return DreamerEndpoint(proxy_url, proxy_key, model, True, "speech server LLM proxy")
+        if config.MEMORY_DREAMER_API_KEY:
+            return DreamerEndpoint(None, config.MEMORY_DREAMER_API_KEY, model, False, "OpenAI")
+        hf_model = config.MEMORY_DREAMER_HF_MODEL
+        hf_token = (config.HF_TOKEN or "").strip() or (await asyncio.to_thread(get_token) or "").strip()
+        if hf_model and hf_model.lower() != "off" and hf_token:
+            return DreamerEndpoint(HF_ROUTER_BASE_URL, hf_token, hf_model, True, "Hugging Face Inference Providers")
+        return DreamerEndpoint(None, None, model, False, "none")
+
+    def _start_background_dreaming(self) -> None:
+        """Launch the dream for this session without delaying the conversation."""
+        if self.deps.memory_manager is None:
+            return
+        # _run_realtime_session re-runs on every reconnect; don't launch a second
+        # dream over the same pending logs while the first is still going.
+        if self._dream_launch_task is not None and not self._dream_launch_task.done():
+            return
+        if self._dream_scheduler is not None and self._dream_scheduler.is_running():
+            logger.info("[DREAM] A dream from this session is still running; not starting another.")
+            return
+        self._dream_launch_task = asyncio.create_task(self._launch_dream(), name="dream-launch")
+
+    async def _launch_dream(self) -> None:
+        memory_manager = self.deps.memory_manager
+        if memory_manager is None:
+            return
+        if not memory_manager.list_pending_logs(exclude_session=True):
+            logger.info("[DREAM] No pending logs; skipping background dream.")
+            return
+        endpoint = await self._resolve_dreamer_endpoint()
+        if endpoint.api_key is None:
+            logger.info(
+                "[DREAM] No LLM endpoint for the dreamer (no speech server LLM proxy, no "
+                "MEMORY_DREAMER_API_KEY, no Hugging Face token); transcripts are kept for a later dream."
+            )
+            return
+        logger.info(
+            "[DREAM] Dreamer endpoint: %s (model %r%s).",
+            endpoint.label,
+            endpoint.model,
+            "; the proxy forces the speech server's own model" if endpoint.label == "speech server LLM proxy" else "",
+        )
+
+        loop = asyncio.get_running_loop()
+
+        def on_start() -> None:
+            asyncio.run_coroutine_threadsafe(self._announce_dream_started(), loop)
+
+        def on_finish(summary: DreamSummary) -> None:
+            asyncio.run_coroutine_threadsafe(self._announce_dream_finished(summary), loop)
+
+        self._dream_scheduler = DreamScheduler(
+            memory_manager,
+            model=endpoint.model,
+            api_key=endpoint.api_key,
+            base_url=endpoint.base_url,
+            on_start=on_start,
+            on_finish=on_finish,
+            self_reflect=config.MEMORY_DREAMER_REFLECTION,
+            stateless=endpoint.stateless,
+        )
+        self._dream_scheduler.start()
+
+    async def _announce_dream_started(self) -> None:
+        await self._play_dream_chime("dream_start.wav")
+        await self._inject_background_context(DREAM_START_NOTE)
+
+    async def _announce_dream_finished(self, summary: DreamSummary) -> None:
+        logger.info(
+            "[DREAM] Announcing dream finished: %d log(s), created %d, updated %d, errored=%s.",
+            summary.logs_processed,
+            summary.created,
+            summary.updated,
+            summary.errored,
+        )
+        if not config.MEMORY_ENABLED:
+            return  # turned off mid-dream: the dream stopped, nothing to announce
+        changed = summary.created + summary.updated > 0
+        if changed:
+            # The index in the live prompt predates the dream; without this the
+            # robot hears "up to date" but keeps the old index until next session.
+            try:
+                await self.refresh_instructions()
+            except Exception:
+                logger.warning("[DREAM] Could not refresh instructions after the dream.", exc_info=True)
+        await self._play_dream_chime("dream_end.wav")
+        failed = summary.errored and not changed
+        await self._inject_background_context(DREAM_FAILED_NOTE if failed else DREAM_FINISH_NOTE)
+
+    async def _play_dream_chime(self, filename: str) -> None:
+        robot = getattr(self.deps, "reachy_mini", None)
+        media = getattr(robot, "media", None)
+        if media is None:
+            logger.debug("[DREAM] No media device available; skipping chime %s.", filename)
+            return
+        try:
+            # play_sound blocks until the clip is queued/played, so offload it.
+            await asyncio.to_thread(sounds.play, media, filename)
+        except Exception:
+            logger.warning("[DREAM] Failed to play chime %s.", filename, exc_info=True)
+
+    async def _inject_background_context(self, text: str) -> None:
+        """Add a hidden note to the conversation without asking for a reply."""
+        if not self.connection:
+            logger.debug("[DREAM] No active connection; skipping context injection.")
+            return
+        try:
+            await self.connection.conversation.item.create(
+                item={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            )
+        except (ConnectionClosed, httpx.HTTPError, OSError):
+            logger.warning("[DREAM] Connection closed; could not inject dream context.")
+
     async def _handle_tool_result(self, completed_tool: ToolNotification) -> None:
         """Process the result of a tool call."""
         if completed_tool.error is not None:
@@ -1112,6 +1332,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             )
             tool_result = {"error": "No result returned from tool execution"}
             tool_result_for_model = tool_result
+
+        if self.deps.memory_manager is not None and config.MEMORY_ENABLED and not completed_tool.is_idle_tool_call:
+            try:
+                args = json.loads(completed_tool.args_json_str) if completed_tool.args_json_str else {}
+                self.deps.memory_manager.log_tool_call(
+                    completed_tool.tool_name, args=args, result=tool_result_for_model
+                )
+            except Exception:
+                logger.debug(
+                    "Failed to log tool call '%s' to memory; continuing.", completed_tool.tool_name, exc_info=True
+                )
 
         # Connection may have closed while tool was running
         if not self.connection:
@@ -1280,6 +1511,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except Exception:
                 pass
 
+            memory_manager = self.deps.memory_manager
+            if memory_manager is not None and config.MEMORY_ENABLED:
+                memory_manager.new_session()
+                # Consolidate previous sessions' logs in the background, in
+                # parallel with this conversation.
+                self._start_background_dreaming()
+
             response_sender_task: asyncio.Task[None] | None = None
             try:
                 # Start the background tool manager
@@ -1399,6 +1637,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
+                        self._log_memory_turn("user", transcript)
                         self._turn_had_reaction = False
                         self._play_gesture(transcript, "react")
 
@@ -1422,6 +1661,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             AdditionalOutputs({"role": "assistant", "content": event.transcript})
                         )
                         self._emit_transcript("assistant", event.transcript or "", True)
+                        self._log_memory_turn("assistant", event.transcript or "")
 
                     # Handle audio delta
                     if event.type == "response.output_audio.delta":
@@ -1677,6 +1917,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 configured_bearer_token,
             )
             self._realtime_connect_query = connect_query
+            self._speech_server_http_base = parse_hf_realtime_url(direct_realtime_url).base_url.removesuffix("/v1")
+            self._speech_server_bearer = configured_bearer_token or None
             logger.info("Using direct Hugging Face realtime endpoint %s", direct_realtime_url)
             return client
 
@@ -1718,4 +1960,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             bearer_token,
         )
         self._realtime_connect_query = connect_query
+        http_base_url = payload.get("http_base_url")
+        self._speech_server_http_base = http_base_url if isinstance(http_base_url, str) and http_base_url else None
+        self._speech_server_bearer = bearer_token or None
         return client

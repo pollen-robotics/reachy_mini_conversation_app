@@ -865,7 +865,7 @@ class LocalStream:
             # (the mobile app) shows next to the personality controls.
             register_memory_methods(
                 rpc,
-                instance_path=self._instance_path,
+                memory_manager=self._tool_deps.memory_manager if self._tool_deps is not None else None,
                 set_enabled=self._set_memory_enabled,
                 refresh_instructions=self._refresh_instructions,
             )

@@ -777,7 +777,7 @@ async def test_personality_ops_use_apply_callback() -> None:
 async def test_apply_personality_propagates_restart_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cancellation during backend restart should not be converted into a status string."""
     monkeypatch.setattr(console_mod, "set_custom_profile", lambda _profile: None)
-    monkeypatch.setattr(console_mod, "get_session_instructions", lambda _instance_path=None: "instructions")
+    monkeypatch.setattr(console_mod, "get_session_instructions", lambda _instance_path=None, **_: "instructions")
     monkeypatch.setattr(console_mod, "get_session_voice", lambda default: default)
 
     stream = LocalStream(MagicMock(), MagicMock())

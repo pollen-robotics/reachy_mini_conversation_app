@@ -112,7 +112,8 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `HF_TOKEN` | Optional token for Hugging Face access. Local endpoints receive only this explicitly configured token. |
 | `REACHY_MINI_APP_TIMEOUT_MINUTES` | Minutes of inactivity before Reachy goes to sleep and the app stops. Defaults to `1440` (one day); set to `0` to disable. |
 | `REACHY_MINI_INSTANCE_PATH` | Directory for this instance's data: long-term memory, user personalities and settings. Defaults to `conversation_app` beside the daemon's own config (`~/.config/reachy_mini` on Linux). Data written by an older version inside the installed package is copied over once. |
-| `REACHY_MINI_MEMORY_ENABLED` | Long-term memory. When `false`, remembered facts stay on disk but are not injected into the prompt, and the `remember` / `forget` tools decline. Defaults to `true`. |
+| `REACHY_MINI_MEMORY_ENABLED` | Long-term memory. When `false`, memories stay on disk but are not injected into the prompt, conversations are not logged, no dream runs, and the recall tools decline. Defaults to `true`. |
+| `MEMORY_DREAMER_BASE_URL` / `MEMORY_DREAMER_API_KEY` | Where the dreamer sends its LLM calls. Unset: the speech server's LLM proxy (`--enable_llm_proxy`), else OpenAI when `MEMORY_DREAMER_API_KEY` or `OPENAI_API_KEY` is set, else Hugging Face Inference Providers with the robot's HF token (`MEMORY_DREAMER_HF_MODEL`, default `openai/gpt-oss-120b`, `off` to disable). `MEMORY_DREAMER_MODEL` picks the model (default `gpt-5.4`; the proxy forces the server's own model). |
 | `REACHY_MINI_CAMERA_ENABLED` | Camera tool. `--no-camera` forces it off regardless. Defaults to `true`. |
 
 These variables are the starting value. What you change through the settings UI
@@ -217,8 +218,8 @@ Every bundled profile enables `head_tracking` by default; users can still disabl
 | `head_tracking` | Follow the user's face with the head, or stop following. | Core install only. Requires a daemon with the `vision` extra and a camera. |
 | `go_to_sleep` | Run Reachy's sleep movement and stop the current app after an explicit user request. | Core install only. |
 | `sweep_look` | Sweep Reachy's head left, right, and back to center. | Shared tool, enabled by default in the default profile. |
-| `remember` | Save one short, stable fact about the user for future sessions. | Core install only. Stored in the app instance data directory. |
-| `forget` | Remove a saved memory fact by matching a short query. | Core install only. |
+| `recall_memory` | Read one long-term memory by id, with the memories it links to. | System tool, offered whenever memory is on. |
+| `recall_memories` | Read the memories on a topic and/or discussed in a date range. | System tool, offered whenever memory is on. |
 | `volume_control` | Read or change Reachy's speaker or microphone volume. | Core install only. Uses the daemon REST API. |
 | `robot_status` | Read one status topic: `name`, `software` (version, update available), `wifi` (IP address, network), `account` (Hugging Face sign-in), `imu` (which way the head is tilted, motion, temperature), `apps` (installed apps). | Core install only. Uses the daemon REST API. The update check and the Wi-Fi network details are wireless-version only; the IP address is reported on any robot. |
 | `get_time` | Report the current date and time for a timezone or the user's local time, or the difference between two timezones. | Core install only. Explicit timezone queries work offline. An empty timezone honors an explicit process timezone (`TZ`); otherwise, it estimates the local timezone once per session through [ipwho.is](https://ipwho.is). Lookup failure returns host time with a warning and retries after one minute. |
@@ -228,7 +229,7 @@ Every bundled profile enables `head_tracking` by default; users can still disabl
 | `pollen_robotics_reachy_mini_knowledge_tool__search_docs` | Search the official Reachy Mini FAQ and troubleshooting documentation. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-knowledge-tool`. |
 
 > [!NOTE]
-> `remember`/`forget` facts are stored in `memory.v1.json` inside the app's instance data directory (`~/.local/share/reachy_mini_conversation_app/` by default, or the instance path used by the desktop launcher). `forget` only removes facts matched by query. To reset all remembered facts, delete this file.
+> Long-term memory: the robot only *reads* its memory during a conversation (a short index in its instructions, plus the two recall tools). Between sessions, a background "dreamer" turns the previous conversations' transcripts into memory files. Everything lives in `memory/` inside the app's instance data directory; the mobile app's memory screen lists, deletes or erases it. Design: [docs/memory-system-design.md](docs/memory-system-design.md).
 
 ## Creating and adding tools
 

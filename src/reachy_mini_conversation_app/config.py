@@ -399,6 +399,28 @@ class Config:
     AUTOLOAD_EXTERNAL_TOOLS = _env_flag("AUTOLOAD_EXTERNAL_TOOLS", default=False)
     REACHY_MINI_CUSTOM_PROFILE = LOCKED_PROFILE or os.getenv("REACHY_MINI_CUSTOM_PROFILE")
 
+    # Memory system (MEMORY_ENABLED is defined above). The memory folder lives
+    # in the instance directory unless REACHY_MINI_DATA_DIRECTORY overrides it.
+    _data_dir_env = os.getenv("REACHY_MINI_DATA_DIRECTORY")
+    DATA_DIRECTORY: Path | None = Path(_data_dir_env).expanduser() if _data_dir_env else None
+    # Model used by the dreamer (offline memory consolidation). Falls back to
+    # DEFAULT_DREAMER_MODEL when unset. Realtime-only aliases like "gpt-realtime"
+    # don't work with the Responses API; pick a chat-capable model (e.g. "gpt-5.4")
+    # if you override this.
+    MEMORY_DREAMER_MODEL: str | None = os.getenv("MEMORY_DREAMER_MODEL") or None
+    # Where the dreamer sends its LLM calls. Unset: the speech server's LLM proxy
+    # (its /v1/responses route, concurrent with the voice pipeline), or OpenAI
+    # directly when MEMORY_DREAMER_API_KEY / OPENAI_API_KEY is set.
+    MEMORY_DREAMER_BASE_URL: str | None = os.getenv("MEMORY_DREAMER_BASE_URL") or None
+    MEMORY_DREAMER_API_KEY: str | None = os.getenv("MEMORY_DREAMER_API_KEY") or os.getenv("OPENAI_API_KEY") or None
+    # Last resort: Hugging Face Inference Providers with the robot's HF token.
+    # "off" disables it (transcripts then never leave for a third-party provider).
+    MEMORY_DREAMER_HF_MODEL: str = os.getenv("MEMORY_DREAMER_HF_MODEL", "openai/gpt-oss-120b")
+    # Dev-only: after each dream pass, make one extra LLM call asking the dreamer to
+    # reflect on its run and print that to the terminal. Off by default (it is not
+    # stored or acted on, so it is pure cost in production).
+    MEMORY_DREAMER_REFLECTION: bool = _env_flag("MEMORY_DREAMER_REFLECTION", default=False)
+
     logger.debug(f"Custom Profile: {REACHY_MINI_CUSTOM_PROFILE}")
 
     def __init__(self) -> None:
@@ -494,6 +516,13 @@ def refresh_runtime_config_from_env() -> None:
         os.getenv(REALTIME_TRANSCRIPTION_LANGUAGE_ENV)
     )
     config.HF_TOKEN = os.getenv("HF_TOKEN")
+    data_dir_env = os.getenv("REACHY_MINI_DATA_DIRECTORY")
+    config.DATA_DIRECTORY = Path(data_dir_env).expanduser() if data_dir_env else None
+    config.MEMORY_DREAMER_MODEL = os.getenv("MEMORY_DREAMER_MODEL") or None
+    config.MEMORY_DREAMER_BASE_URL = os.getenv("MEMORY_DREAMER_BASE_URL") or None
+    config.MEMORY_DREAMER_API_KEY = os.getenv("MEMORY_DREAMER_API_KEY") or os.getenv("OPENAI_API_KEY") or None
+    config.MEMORY_DREAMER_HF_MODEL = os.getenv("MEMORY_DREAMER_HF_MODEL", "openai/gpt-oss-120b")
+    config.MEMORY_DREAMER_REFLECTION = _env_flag("MEMORY_DREAMER_REFLECTION", default=False)
     config.REACHY_MINI_CUSTOM_PROFILE = LOCKED_PROFILE or os.getenv("REACHY_MINI_CUSTOM_PROFILE")
     config.MEMORY_ENABLED = _env_flag(MEMORY_ENABLED_ENV, default=True)
     config.CAMERA_ENABLED = _env_flag(CAMERA_ENABLED_ENV, default=True)
