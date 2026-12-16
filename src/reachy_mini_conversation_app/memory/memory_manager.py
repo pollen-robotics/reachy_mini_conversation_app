@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import json
+import time
 import shutil
 import logging
 import tempfile
@@ -22,6 +23,8 @@ from reachy_mini_conversation_app.memory.frontmatter import (
 logger = logging.getLogger(__name__)
 
 MAX_DREAM_ATTEMPTS = 3
+# A reconnect within this many seconds of the last logged line continues the same log.
+SESSION_CONTINUE_S = 600.0
 ALLOWED_KINDS = {"fact", "preference", "event", "skill", "relationship", "goal", "other"}
 # The 3-hex suffix keeps the slug/date split unambiguous.
 _MEMORY_ID_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_[a-z0-9][a-z0-9_-]*_[0-9a-f]{3}$")
@@ -185,8 +188,20 @@ class MemoryManager:
         except Exception as e:
             logger.warning("Failed to rebuild missing active_memory.md: %s", e)
 
-    def new_session(self) -> None:
-        """Rotate the live session log file."""
+    def new_session(self, *, continue_within_s: float = SESSION_CONTINUE_S) -> None:
+        """Rotate the live session log file, unless the conversation just reconnected.
+
+        A websocket drop or a personality change reconnects the realtime session
+        within seconds. Rotating then would cut one conversation in two and let
+        a dream start mid-chat over its first half, so a log written to less
+        than ``continue_within_s`` ago is kept.
+        """
+        current = self._session_log_path
+        if current is not None and continue_within_s > 0 and current.is_file():
+            idle_s = time.time() - current.stat().st_mtime
+            if idle_s < continue_within_s:
+                logger.info("MemoryManager continues session %s (last line %.0f s ago).", current.name, idle_s)
+                return
         self._start_session_log()
         logger.info(
             "MemoryManager new session: %s",

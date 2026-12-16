@@ -99,6 +99,11 @@ DREAM_START_NOTE: Final[str] = (
     "your recent conversations into long-term memory. Keep conversing normally; "
     "do not mention this unless the user asks about the sound or your memory.]"
 )
+DREAM_FAILED_NOTE: Final[str] = (
+    "[Background event: a soft chime just played. Dreaming stopped early: your "
+    "memories are unchanged, and those conversations will be revisited later. Do not "
+    "mention this unless the user asks about the sound or your memory.]"
+)
 DREAM_FINISH_NOTE: Final[str] = (
     "[Background event: a soft chime just played. Dreaming finished: your "
     "memories are now up to date. Do not mention this unless the user asks "
@@ -1255,8 +1260,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             summary.updated,
             summary.errored,
         )
+        if not config.MEMORY_ENABLED:
+            return  # turned off mid-dream: the dream stopped, nothing to announce
+        changed = summary.created + summary.updated > 0
+        if changed:
+            # The index in the live prompt predates the dream; without this the
+            # robot hears "up to date" but keeps the old index until next session.
+            try:
+                await self.refresh_instructions()
+            except Exception:
+                logger.warning("[DREAM] Could not refresh instructions after the dream.", exc_info=True)
         await self._play_dream_chime("dream_end.wav")
-        await self._inject_background_context(DREAM_FINISH_NOTE)
+        failed = summary.errored and not changed
+        await self._inject_background_context(DREAM_FAILED_NOTE if failed else DREAM_FINISH_NOTE)
 
     async def _play_dream_chime(self, filename: str) -> None:
         robot = getattr(self.deps, "reachy_mini", None)

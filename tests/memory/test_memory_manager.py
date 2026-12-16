@@ -141,10 +141,10 @@ class TestSessionLog:
         assert "user: Hi" in text
 
     def test_new_session_rotates(self, manager: MemoryManager) -> None:
-        """Rotating the session reserves a fresh pending log path."""
+        """Rotating the session (after the reconnect window) reserves a fresh pending log path."""
         first = manager.session_log_path
         manager.log_turn("user", "first session")  # force lazy create
-        manager.new_session()
+        manager.new_session(continue_within_s=0)
         second = manager.session_log_path
         manager.log_turn("user", "second session")  # force lazy create
         assert first != second
@@ -514,3 +514,17 @@ def test_tool_log_drops_images_and_recalled_bodies(tmp_path: Path) -> None:
     assert "2026-12-01_dog-mochi_a1b" in log
     assert "<5000 chars omitted>" in log
     assert max(len(line) for line in log.splitlines()) < 2_000
+
+
+def test_a_quick_reconnect_continues_the_same_log(tmp_path: Path) -> None:
+    """A reconnect seconds later must not cut the conversation in two (and trigger a dream mid-chat)."""
+    mgr = MemoryManager(tmp_path)
+    mgr.new_session()
+    mgr.log_turn("user", "Hello")
+    first = mgr.session_log_path
+
+    mgr.new_session()
+    assert mgr.session_log_path == first
+
+    mgr.new_session(continue_within_s=0)
+    assert mgr.session_log_path != first
