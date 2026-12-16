@@ -185,3 +185,21 @@ def test_methods_fail_cleanly_without_a_store() -> None:
     error = _rpc_call(_client(None), "memory.list")["error"]
 
     assert error["data"]["reason"] == "memory_unavailable"
+
+
+def test_forget_also_removes_the_versions_it_replaced(tmp_path: Path) -> None:
+    """Superseded memories are hidden from the list, so forgetting must take them along."""
+    manager = _manager(tmp_path)
+    manager.write_memory(
+        "2026-12-12_reply-language_e5f",
+        "Prefers replies in English again.",
+        kind="preference",
+        tags=["language"],
+        sources=["2026-12-12_09-00.log"],
+        supersedes=FRENCH_ID,
+    )
+    manager.update_memory(FRENCH_ID, frontmatter_updates={"superseded_by": "2026-12-12_reply-language_e5f"})
+
+    _rpc_call(_client(manager), "memory.forget", {"id": "2026-12-12_reply-language_e5f"})
+
+    assert [m["id"] for m in manager.list_memories(include_superseded=True)] == [DOG_ID]

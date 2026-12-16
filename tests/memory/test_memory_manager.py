@@ -561,3 +561,34 @@ def test_important_section_is_capped(tmp_path: Path) -> None:
     assert important.count("- [") == IMPORTANT_LIMIT
     assert f"pin {IMPORTANT_LIMIT + 4}" in important  # the newest pins stay
     assert "pin 0" not in important
+
+
+def test_facts_from_the_former_memory_are_imported_once_and_erased(tmp_path: Path) -> None:
+    """Colleagues' robots hold facts from main's remember tool: hand them to the dreamer, and erase them on erase."""
+    import json as _json
+
+    (tmp_path / "memory.v1.json").write_text(
+        _json.dumps(
+            {
+                "schema_version": 1,
+                "facts": [
+                    {"id": "m_1", "text": "Has a dog named Mochi", "createdAt": 1_765_000_000_000},
+                    {"id": "m_2", "text": "Prefers French", "createdAt": 1_765_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mgr = MemoryManager(tmp_path)
+
+    [log_name] = mgr.list_pending_logs(exclude_session=True)
+    assert log_name.endswith("_00-00_imported-facts.log")
+    text = mgr.read_pending_log(log_name)
+    assert "user: Something you saved about me earlier: Has a dog named Mochi" in text
+    assert not (tmp_path / "memory.v1.json").exists()
+
+    MemoryManager(tmp_path)  # a second start imports nothing new
+    assert len(mgr.list_pending_logs(exclude_session=True)) == 1
+
+    mgr.clear()
+    assert not (tmp_path / "memory.v1.json.imported").exists()

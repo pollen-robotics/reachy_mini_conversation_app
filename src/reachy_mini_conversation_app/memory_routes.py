@@ -98,6 +98,17 @@ def register_memory_methods(
             target = matches[0] if len(matches) == 1 else None
         if target is None or not manager.delete_memory(target["id"]):
             return None
+        # The versions it replaced go too: hidden from the list, they would
+        # otherwise keep what the user asked to forget.
+        everything = manager.list_memories(include_superseded=True)
+        doomed = {target["id"]}
+        while True:
+            older = {m["id"] for m in everything if m.get("superseded_by") in doomed and m["id"] not in doomed}
+            if not older:
+                break
+            for memory_id in older:
+                manager.delete_memory(memory_id)
+            doomed |= older
         rebuild_index(manager)
         return target
 

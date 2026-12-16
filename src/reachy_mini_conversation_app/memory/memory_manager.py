@@ -23,6 +23,8 @@ from reachy_mini_conversation_app.memory.frontmatter import (
 logger = logging.getLogger(__name__)
 
 MAX_DREAM_ATTEMPTS = 3
+# The former remember/forget store, in the app instance directory.
+LEGACY_FACTS_FILENAME = "memory.v1.json"
 # A reconnect within this many seconds of the last logged line continues the same log.
 SESSION_CONTINUE_S = 600.0
 ALLOWED_KINDS = {"fact", "preference", "event", "skill", "relationship", "goal", "other"}
@@ -154,6 +156,7 @@ class MemoryManager:
         self._generation = 0
         self._ensure_dirs()
         self._migrate_legacy_layout()
+        self._import_legacy_facts()
         self._ensure_index()
         self._start_session_log()
         logger.info("MemoryManager initialized: data_dir=%s", data_dir)
@@ -188,6 +191,40 @@ class MemoryManager:
                 logger.info("Removed legacy archive/ directory")
             except OSError as e:
                 logger.warning("Failed to remove legacy archive/: %s", e)
+
+    def _import_legacy_facts(self) -> None:
+        """Hand facts saved by the former ``remember`` tool to the next dream, once.
+
+        Main's earlier memory kept up to 60 short facts in ``memory.v1.json``
+        beside the app's settings. Each fact becomes a user line in a pending
+        log dated the day it was saved, so the dreamer folds it in like any
+        conversation; the file is then renamed ``.imported`` (erase deletes it).
+        """
+        legacy = self._data_dir / LEGACY_FACTS_FILENAME
+        if not legacy.is_file():
+            return
+        try:
+            facts = json.loads(legacy.read_text(encoding="utf-8")).get("facts") or []
+        except (OSError, ValueError, AttributeError) as e:
+            logger.warning("Could not read legacy memory facts %s: %s", legacy, e)
+            return
+        by_day: dict[str, list[str]] = {}
+        for fact in facts:
+            if not isinstance(fact, dict) or not str(fact.get("text") or "").strip():
+                continue
+            created_ms = fact.get("createdAt")
+            when = (
+                datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc)
+                if isinstance(created_ms, (int, float))
+                else _now_utc()
+            )
+            by_day.setdefault(when.strftime("%Y-%m-%d"), []).append(" ".join(str(fact["text"]).split()))
+        for day, texts in sorted(by_day.items()):
+            lines = [f"--- session {day} 00:00 UTC (facts kept by the previous memory, imported) ---", ""]
+            lines += [f"00:00:00 user: Something you saved about me earlier: {text}" for text in texts]
+            _atomic_write(self._pending_logs_dir / f"{day}_00-00_imported-facts.log", "\n".join(lines) + "\n")
+        legacy.rename(legacy.with_name(LEGACY_FACTS_FILENAME + ".imported"))
+        logger.info("Imported %d legacy memory fact(s) for the next dream.", sum(len(t) for t in by_day.values()))
 
     def _ensure_index(self) -> None:
         if self._active_path.exists():
@@ -530,6 +567,8 @@ class MemoryManager:
                     if path.is_file():
                         path.unlink(missing_ok=True)
             (self._logs_dir / "attempts.json").unlink(missing_ok=True)
+            for legacy in (LEGACY_FACTS_FILENAME, LEGACY_FACTS_FILENAME + ".imported"):
+                (self._data_dir / legacy).unlink(missing_ok=True)
             self._atomic_write_active("")
 
     def find_related_memories(
