@@ -94,6 +94,20 @@ def _memory_ids_in(value: Any) -> set[str]:
     return found
 
 
+def _clean_tags(tags: Any) -> list[str]:
+    """Tags as the index uses them: lowercase single tokens, no duplicates.
+
+    A tag becomes a heading in the index, so whitespace and newlines inside one
+    turn into hyphens; empty tags are dropped.
+    """
+    out: list[str] = []
+    for tag in tags if isinstance(tags, list) else []:
+        cleaned = "-".join(str(tag).lower().split()).strip("-")
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
 def default_memory_data_dir(instance_path: str | Path | None) -> Path:
     """Folder that holds ``memory/``: the override, else the app instance folder.
 
@@ -323,7 +337,7 @@ class MemoryManager:
         return count
 
     def _memory_path(self, memory_id: str) -> Path:
-        if not _MEMORY_ID_PATTERN.match(memory_id):
+        if not _MEMORY_ID_PATTERN.fullmatch(memory_id):
             raise ValueError(
                 f"invalid memory id: {memory_id!r}. Expected format: YYYY-MM-DD_<slug>_<3-hex>, ASCII lowercase."
             )
@@ -376,7 +390,7 @@ class MemoryManager:
             "created": (created or _now_utc()).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "sources": list(sources or []),
             "kind": kind,
-            "tags": list(tags),
+            "tags": _clean_tags(tags),
             "related_to": list(related_to or []),
             "pinned": bool(pinned),
             "supersedes": supersedes,
@@ -408,6 +422,8 @@ class MemoryManager:
             if new_kind is not None and new_kind not in ALLOWED_KINDS:
                 raise ValueError(f"invalid kind: {new_kind!r}")
             meta.update(frontmatter_updates)
+            if "tags" in frontmatter_updates:
+                meta["tags"] = _clean_tags(frontmatter_updates["tags"])
         meta["id"] = memory_id  # never let callers rename via update
         new_body = (body if body is not None else existing_body).strip() + "\n"
         path = self._memory_path(memory_id)

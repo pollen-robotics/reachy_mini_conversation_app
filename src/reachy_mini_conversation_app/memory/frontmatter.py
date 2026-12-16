@@ -1,6 +1,7 @@
 """Minimal YAML-like frontmatter parser for atomic memory files."""
 
 from __future__ import annotations
+import json
 from typing import Any
 
 
@@ -17,7 +18,14 @@ def _parse_scalar(raw: str) -> Any:
         return True
     if value.lower() == "false":
         return False
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        # Written with json.dumps (escaped quotes, newlines); older files used
+        # plain double quotes, which json reads the same way when they parse.
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value[1:-1]
+    if len(value) >= 2 and value[0] == value[-1] == "'":
         return value[1:-1]
     return value
 
@@ -26,6 +34,14 @@ def _parse_inline_list(raw: str) -> list[Any]:
     value = raw.strip()
     if not (value.startswith("[") and value.endswith("]")):
         raise ValueError(f"expected inline list, got: {raw!r}")
+    # Lists are written as JSON arrays (valid YAML flow style), so an item may
+    # hold a comma or a quote. Older files wrote bare items: split those.
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list):
+        return parsed
     inner = value[1:-1].strip()
     if not inner:
         return []
@@ -74,9 +90,11 @@ def _dump_scalar(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     text = str(value)
-    # Quote if it contains reserved characters or could be misread as another type.
-    if any(ch in text for ch in [":", "#", "[", "]", ","]) or text.lower() in {"true", "false", "null", "~", ""}:
-        return f'"{text}"'
+    # Quote (JSON-escaped, so quotes and newlines survive) when the text holds a
+    # reserved character, could be misread as another type, or has edge spaces.
+    reserved = any(ch in text for ch in [":", "#", "[", "]", ",", '"', "'", "\n", "\r"])
+    if reserved or text != text.strip() or text.lower() in {"true", "false", "null", "~", ""}:
+        return json.dumps(text, ensure_ascii=False)
     return text
 
 
@@ -85,8 +103,7 @@ def dump_frontmatter(meta: dict[str, Any], body: str) -> str:
     lines = [FRONTMATTER_FENCE]
     for key, value in meta.items():
         if isinstance(value, list):
-            items = ", ".join(_dump_scalar(item) for item in value)
-            lines.append(f"{key}: [{items}]")
+            lines.append(f"{key}: {json.dumps(value, ensure_ascii=False)}")
         else:
             lines.append(f"{key}: {_dump_scalar(value)}")
     lines.append(FRONTMATTER_FENCE)

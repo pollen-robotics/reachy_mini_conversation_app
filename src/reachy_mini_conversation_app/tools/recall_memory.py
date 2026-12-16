@@ -64,8 +64,8 @@ class RecallMemory(Tool):
         for rid in related_ids:
             try:
                 related_payload.append(present_memory(manager.read_memory(rid)))
-            except FileNotFoundError:
-                logger.warning("recall_memory: related %s missing", rid)
+            except (FileNotFoundError, ValueError):
+                logger.warning("recall_memory: related %s missing or malformed", rid)
 
         return {
             "memory": present_memory(target),

@@ -528,3 +528,15 @@ def test_a_quick_reconnect_continues_the_same_log(tmp_path: Path) -> None:
 
     mgr.new_session(continue_within_s=0)
     assert mgr.session_log_path != first
+
+
+def test_ids_and_tags_are_checked_strictly(tmp_path: Path) -> None:
+    """A trailing newline is not a valid id, and a tag with a newline becomes one clean token."""
+    mgr = MemoryManager(tmp_path)
+    with pytest.raises(ValueError):
+        mgr.write_memory("2026-12-16_name_a1b\n", "x", kind="fact", tags=["t"])
+
+    mgr.write_memory("2026-12-16_name_a1b", "Name.", kind="fact", tags=["Family\nTies", "family-ties", " "])
+
+    [memory] = mgr.list_memories()
+    assert memory["tags"] == ["family-ties"]

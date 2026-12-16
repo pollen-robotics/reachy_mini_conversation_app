@@ -120,8 +120,8 @@ class RecallMemories(Tool):
         for entry in matches[:limit]:
             try:
                 bundle.append(present_memory(manager.read_memory(entry["id"])))
-            except FileNotFoundError:
-                logger.warning("recall_memories: indexed memory %s missing on disk", entry["id"])
+            except (FileNotFoundError, ValueError):
+                logger.warning("recall_memories: indexed memory %s missing or malformed", entry["id"])
 
         return {
             "tag": tag,

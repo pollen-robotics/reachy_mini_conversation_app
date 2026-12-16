@@ -68,3 +68,31 @@ class TestDump:
         parsed_meta, parsed_body = parse_frontmatter(text)
         assert parsed_meta == meta
         assert parsed_body.strip() == "The body."
+
+
+def test_awkward_values_survive_a_round_trip() -> None:
+    """Commas, quotes and newlines inside values must not corrupt the file (review of 16 Dec)."""
+    from reachy_mini_conversation_app.memory.frontmatter import dump_frontmatter, parse_frontmatter
+
+    meta = {
+        "id": "2026-12-16_food_a1b",
+        "tags": ["food, cooking", 'say "hi"', "a\nb"],
+        "note": 'He said: "no"',
+        "created": "2026-12-16T10:00:00Z",
+        "pinned": False,
+        "supersedes": None,
+    }
+    parsed, body = parse_frontmatter(dump_frontmatter(meta, "Body.\n"))
+
+    assert parsed == meta
+    assert body.strip() == "Body."
+
+
+def test_older_unquoted_lists_still_parse() -> None:
+    """Files written before the JSON lists keep working."""
+    from reachy_mini_conversation_app.memory.frontmatter import parse_frontmatter
+
+    parsed, _ = parse_frontmatter('---\ntags: [chess, openings]\nsources: ["2026-04-14_09-15.log"]\n---\nBody\n')
+
+    assert parsed["tags"] == ["chess", "openings"]
+    assert parsed["sources"] == ["2026-04-14_09-15.log"]
