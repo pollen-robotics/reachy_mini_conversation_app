@@ -1320,7 +1320,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if self.deps.memory_manager is not None and config.MEMORY_ENABLED and not completed_tool.is_idle_tool_call:
             try:
                 args = json.loads(completed_tool.args_json_str) if completed_tool.args_json_str else {}
-                self.deps.memory_manager.log_tool_call(completed_tool.tool_name, args=args, result=tool_result)
+                self.deps.memory_manager.log_tool_call(
+                    completed_tool.tool_name, args=args, result=tool_result_for_model
+                )
             except Exception:
                 logger.debug(
                     "Failed to log tool call '%s' to memory; continuing.", completed_tool.tool_name, exc_info=True

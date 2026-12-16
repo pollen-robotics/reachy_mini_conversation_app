@@ -494,3 +494,23 @@ class TestMemoryBlock:
         assert "chess" in block.lower()
         assert "recall_memory" in block
         assert "recall_memories" in block
+
+
+def test_tool_log_drops_images_and_recalled_bodies(tmp_path: Path) -> None:
+    """Transcripts must not keep photos, nor the text of memories a recall returned."""
+    mgr = MemoryManager(tmp_path)
+    mgr.new_session()
+    mgr.log_tool_call("camera", args={"question": "what do you see"}, result={"b64_im": "A" * 50_000, "ok": True})
+    mgr.log_tool_call(
+        "recall_memories",
+        args={"tag": "pets"},
+        result={"memories": [{"id": "2026-12-01_dog-mochi_a1b", "body": "Has a dog named Mochi."}]},
+    )
+    mgr.log_tool_call("search", args={}, result={"page": "x" * 5_000})
+
+    log = mgr.read_current_session_log()
+    assert "AAAA" not in log
+    assert "Mochi" not in log
+    assert "2026-12-01_dog-mochi_a1b" in log
+    assert "<5000 chars omitted>" in log
+    assert max(len(line) for line in log.splitlines()) < 2_000

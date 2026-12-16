@@ -54,6 +54,40 @@ def _one_line_summary(body: str) -> str:
     return ""
 
 
+_LOG_VALUE_MAX_CHARS = 500
+_LOG_LINE_MAX_CHARS = 1500
+
+
+def _clip(text: str, limit: int = _LOG_LINE_MAX_CHARS) -> str:
+    return text if len(text) <= limit else text[:limit] + f"... <{len(text) - limit} chars cut>"
+
+
+def _without_long_values(value: Any) -> Any:
+    """Copy ``value`` with long strings (images, pages) replaced by a short marker."""
+    if isinstance(value, dict):
+        return {k: _without_long_values(v) for k, v in value.items() if k != "b64_im"}
+    if isinstance(value, list):
+        return [_without_long_values(v) for v in value]
+    if isinstance(value, str) and len(value) > _LOG_VALUE_MAX_CHARS:
+        return f"<{len(value)} chars omitted>"
+    return value
+
+
+def _memory_ids_in(value: Any) -> set[str]:
+    """Every memory id found anywhere in a recall tool's result."""
+    found: set[str] = set()
+    if isinstance(value, dict):
+        mem_id = value.get("id")
+        if isinstance(mem_id, str) and _MEMORY_ID_PATTERN.fullmatch(mem_id):
+            found.add(mem_id)
+        for v in value.values():
+            found |= _memory_ids_in(v)
+    elif isinstance(value, list):
+        for v in value:
+            found |= _memory_ids_in(v)
+    return found
+
+
 def default_memory_data_dir(instance_path: str | Path | None) -> Path:
     """Folder that holds ``memory/``: the override, else the app instance folder.
 
@@ -179,10 +213,19 @@ class MemoryManager:
         args: dict[str, Any] | None = None,
         result: dict[str, Any] | None = None,
     ) -> None:
-        """Log a completed tool call."""
+        """Log a completed tool call, in a form safe to keep and to send to the dreamer.
+
+        Recall results are logged as the ids they returned, never the memory
+        bodies: a memory the user deleted must not come back from a transcript.
+        Long values (a camera frame in base64, a web page) are cut out.
+        """
         ts = _now_utc().strftime("%H:%M:%S")
-        args_str = json.dumps(args or {}, ensure_ascii=False)
-        result_str = json.dumps(result or {}, ensure_ascii=False)
+        args_str = _clip(json.dumps(args or {}, ensure_ascii=False))
+        if tool_name.startswith("recall_"):
+            loggable: Any = {"recalled_ids": sorted(_memory_ids_in(result or {}))}
+        else:
+            loggable = _without_long_values(result or {})
+        result_str = _clip(json.dumps(loggable, ensure_ascii=False))
         self._append_log(f"{ts} tool: {tool_name}({args_str}) -> {result_str}")
 
     def read_current_session_log(self) -> str:
