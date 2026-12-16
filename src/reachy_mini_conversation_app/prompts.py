@@ -1,19 +1,28 @@
-import re
-import sys
+"""Resolve active profile prompts, voice and language settings."""
+
 import logging
 from typing import Any
 from pathlib import Path
 from datetime import datetime, timezone
 
-from reachy_mini_conversation_app.config import DEFAULT_PROFILES_DIRECTORY, config, get_default_voice_for_backend
+from reachy_mini_conversation_app.config import HF_SPEECH_LANGUAGES, config, get_default_voice
+from reachy_mini_conversation_app.profile_store import (
+    DEFAULT_PROFILE_NAME,
+    ProfileDefinition,
+    ProfileFormatError,
+    read_profile,
+    canonical_profile_name,
+    read_packaged_default_profile,
+)
+from reachy_mini_conversation_app.profile_voices import read_profile_voice
 
 
 logger = logging.getLogger(__name__)
 
-
-PROMPTS_LIBRARY_DIRECTORY = Path(__file__).parent / "prompts"
-INSTRUCTIONS_FILENAME = "instructions.txt"
-VOICE_FILENAME = "voice.txt"
+DEFAULT_GREETING_PROMPT = (
+    "Start the conversation now with a brief, spontaneous greeting in character. "
+    "Keep it to one sentence, invite the user in naturally, and vary the wording each time."
+)
 
 
 def _current_date_line() -> str:
@@ -21,10 +30,9 @@ def _current_date_line() -> str:
 
     LLMs don't reliably know today's date; this gives them an anchor so they can
     resolve "yesterday" / "a few weeks ago" into concrete dates for recall_memories.
-    UTC is used deliberately so it matches the memory system's clock: session logs
-    and memory event dates are all UTC (see memory/dates.py). [Caveat: in a non-UTC
-    timezone, near local midnight "today" can differ from the user's wall-clock day.]
-    Best-effort: any failure degrades to "unknown" rather than crashing.
+    UTC matches the memory system's clock: session logs and memory event dates are
+    all UTC (see memory/dates.py). Near local midnight "today" can differ from the
+    user's wall-clock day. Any failure degrades to "unknown" rather than crashing.
     """
     try:
         return f"The current date is {datetime.now(timezone.utc).strftime('%Y-%m-%d')} (UTC)."
@@ -33,118 +41,85 @@ def _current_date_line() -> str:
         return "The current date is unknown."
 
 
-def _expand_prompt_includes(content: str) -> str:
-    """Expand [<name>] placeholders with content from prompts library files.
+def _active_profile() -> ProfileDefinition:
+    return read_profile(config.REACHY_MINI_CUSTOM_PROFILE)
 
-    Args:
-        content: The template content with [<name>] placeholders
 
-    Returns:
-        Expanded content with placeholders replaced by file contents
+def get_session_language() -> str:
+    """Return the language saved for the active profile, else the one saved for all profiles."""
+    profile_name = canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE)
+    return config.PROFILE_LANGUAGES.get(profile_name, config.REALTIME_TRANSCRIPTION_LANGUAGE)
 
+
+def get_session_instructions(instance_path: str | Path | None = None, memory_manager: Any | None = None) -> str:
+    """Return instructions for the active profile with its language, the date and the memory index.
+
+    ``instance_path`` is kept for callers that still pass it; memory now comes
+    from ``memory_manager`` (the dreamer-curated index, see memory/), appended
+    only while ``config.MEMORY_ENABLED`` is on.
     """
-    # Pattern to match [<name>] where name is a valid file stem (alphanumeric, underscores, hyphens)
-    # pattern = re.compile(r'^\[([a-zA-Z0-9_-]+)\]$')
-    # Allow slashes for subdirectories
-    pattern = re.compile(r"^\[([a-zA-Z0-9/_-]+)\]$")
-
-    lines = content.split("\n")
-    expanded_lines = []
-
-    for line in lines:
-        stripped = line.strip()
-        match = pattern.match(stripped)
-
-        if match:
-            # Extract the name from [<name>]
-            template_name = match.group(1)
-            template_file = PROMPTS_LIBRARY_DIRECTORY / f"{template_name}.txt"
-
-            try:
-                if template_file.exists():
-                    template_content = template_file.read_text(encoding="utf-8").rstrip()
-                    expanded_lines.append(template_content)
-                    logger.debug("Expanded template: [%s]", template_name)
-                else:
-                    logger.warning("Template file not found: %s, keeping placeholder", template_file)
-                    expanded_lines.append(line)
-            except Exception as e:
-                logger.warning("Failed to read template '%s': %s, keeping placeholder", template_name, e)
-                expanded_lines.append(line)
-        else:
-            expanded_lines.append(line)
-
-    return "\n".join(expanded_lines)
-
-
-def get_session_instructions(memory_manager: Any | None = None) -> str:
-    """Get session instructions, loading from REACHY_MINI_CUSTOM_PROFILE if set.
-
-    Args:
-        memory_manager: Optional MemoryManager instance. When provided and active
-            memory is non-empty, the memory block is appended to the instructions.
-
-    """
-    profile = config.REACHY_MINI_CUSTOM_PROFILE
-    if not profile:
-        logger.info(f"Loading default prompt from {PROMPTS_LIBRARY_DIRECTORY / 'default_prompt.txt'}")
-        instructions_file = PROMPTS_LIBRARY_DIRECTORY / "default_prompt.txt"
-    else:
-        if config.PROFILES_DIRECTORY != DEFAULT_PROFILES_DIRECTORY:
-            logger.info(
-                "Loading prompt from external profile '%s' (root=%s)",
-                profile,
-                config.PROFILES_DIRECTORY,
-            )
-        else:
-            logger.info(f"Loading prompt from profile '{profile}'")
-        instructions_file = config.resolve_profile_dir(profile) / INSTRUCTIONS_FILENAME
-
+    selected_profile = config.REACHY_MINI_CUSTOM_PROFILE
+    profile_name = selected_profile or DEFAULT_PROFILE_NAME
     try:
-        if instructions_file.exists():
-            instructions = instructions_file.read_text(encoding="utf-8").strip()
-            if instructions:
-                # Expand [<name>] placeholders with content from prompts library
-                expanded_instructions = _expand_prompt_includes(instructions)
+        profile = _active_profile()
+        instructions = profile.instructions.strip()
+    except (FileNotFoundError, ProfileFormatError) as exc:
+        logger.warning("Failed to load profile %r: %s", profile_name, exc)
+        instructions = ""
 
-                # Anchor the model to today's date (for date-aware recall).
-                expanded_instructions += "\n\n" + _current_date_line()
+    if not instructions and selected_profile and selected_profile != DEFAULT_PROFILE_NAME:
+        logger.warning("Using bundled default instructions because profile %r is incomplete", selected_profile)
+        try:
+            instructions = read_packaged_default_profile().instructions.strip()
+        except (FileNotFoundError, ProfileFormatError) as exc:
+            raise RuntimeError("Default profile has no usable instructions") from exc
+    if not instructions:
+        raise RuntimeError("Default profile has no usable instructions")
 
-                # Append persistent memory block if available
-                if memory_manager is not None:
-                    try:
-                        memory_block = memory_manager.get_memory_block()
-                        if memory_block:
-                            expanded_instructions += memory_block
-                    except Exception as e:
-                        logger.warning("Failed to inject memory block: %s", e)
+    # The backend forces speech recognition and synthesis to this language, but not the model's replies.
+    language = get_session_language()
+    if language != "auto":
+        language_name = next(
+            (choice.name for choice in HF_SPEECH_LANGUAGES if choice.code == language),
+            f"the language with ISO 639-1 code {language!r}",
+        )
+        instructions = (
+            f"{instructions}\n\nSpeak only {language_name}, starting with your first greeting, "
+            "whatever language these instructions are written in."
+        )
 
-                return expanded_instructions
-            logger.error(f"Profile '{profile}' has empty {INSTRUCTIONS_FILENAME}")
-            sys.exit(1)
-        logger.error(f"Profile {profile} has no {INSTRUCTIONS_FILENAME}")
-        sys.exit(1)
-    except Exception as e:
-        logger.error(f"Failed to load instructions from profile '{profile}': {e}")
-        sys.exit(1)
+    if memory_manager is not None and config.MEMORY_ENABLED:
+        # Anchor the model to today's date, so recall_memories can turn
+        # "yesterday" or "last week" into a date range.
+        instructions += "\n\n" + _current_date_line()
+        try:
+            memory_block = memory_manager.get_memory_block()
+        except Exception as e:
+            logger.warning("Failed to inject memory block: %s", e)
+        else:
+            if memory_block:
+                instructions += memory_block
+    return instructions
 
 
 def get_session_voice(default: str | None = None) -> str:
-    """Resolve the voice to use for the session.
+    """Return the active profile's effective voice, or the backend default.
 
-    If a custom profile is selected and contains a voice.txt, return its
-    trimmed content; otherwise return the provided default or the active
-    backend default voice.
+    The instance-local override wins over the voice the profile document
+    authors; see :mod:`profile_voices`.
     """
-    fallback = get_default_voice_for_backend() if default is None else default
-    profile = config.REACHY_MINI_CUSTOM_PROFILE
-    if not profile:
-        return fallback
+    fallback = get_default_voice() if default is None else default
     try:
-        voice_file = config.resolve_profile_dir(profile) / VOICE_FILENAME
-        if voice_file.exists():
-            voice = voice_file.read_text(encoding="utf-8").strip()
-            return voice or fallback
-    except Exception:
-        pass
-    return fallback
+        return read_profile_voice(config.REACHY_MINI_CUSTOM_PROFILE, config.INSTANCE_PATH) or fallback
+    except (FileNotFoundError, ProfileFormatError, OSError, RuntimeError) as exc:
+        logger.warning("Failed to load the active profile voice: %s", exc)
+        return fallback
+
+
+def get_session_greeting_prompt() -> str:
+    """Return the active profile greeting prompt or the app default."""
+    try:
+        return _active_profile().greeting or DEFAULT_GREETING_PROMPT
+    except (FileNotFoundError, ProfileFormatError) as exc:
+        logger.warning("Failed to load the active profile greeting: %s", exc)
+        return DEFAULT_GREETING_PROMPT

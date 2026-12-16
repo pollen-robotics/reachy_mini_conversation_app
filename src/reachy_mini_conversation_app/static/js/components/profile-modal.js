@@ -1,25 +1,50 @@
-/** Modal to collect name + instructions for a new custom personality. Returns { name, instructions } or null. */
+/** Modal to create or edit a personality. */
 
-import { h } from "../ui.js";
+import { h, prettifyProfileName } from "../ui.js";
 
 const NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
 /**
- * @param {{ signal?: AbortSignal }} [options]
- * @returns {Promise<{ name: string, instructions: string }|null>}
+ * @param {{
+ *   mode?: "create" | "edit",
+ *   initial?: {
+ *     name?: string, instructions?: string, greeting?: string,
+ *     voice?: string, usesDefaultVoice?: boolean,
+ *   },
+ *   voices?: string[],
+ *   signal?: AbortSignal,
+ * }} [options]
+ * @returns {Promise<{
+ *   name: string, instructions: string, greeting: string, voice: string,
+ * }|null>}
  */
-export function openCustomProfileModal({ signal } = {}) {
+export function openProfileModal({ mode = "create", initial = {}, voices = [], signal } = {}) {
+  const isEdit = mode === "edit";
+
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(null);
+      return;
+    }
+
+    const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const overlay = buildOverlay();
-    const dialog = buildDialog();
+    const dialog = buildDialog({ isEdit, initial, voices });
     overlay.appendChild(dialog);
     document.body.appendChild(overlay);
 
-    // Focus the first text input on next paint so the user can type immediately.
-    requestAnimationFrame(() => dialog.querySelector("input")?.focus());
+    // Focus the first editable field on next paint (the name in create mode, the textarea in edit).
+    requestAnimationFrame(() => {
+      const target = isEdit ? dialog.querySelector("textarea") : dialog.querySelector("input");
+      target?.focus();
+    });
 
+    let settled = false;
     function close(value) {
+      if (settled) return;
+      settled = true;
       cleanup();
+      if (returnFocus?.isConnected) returnFocus.focus();
       resolve(value);
     }
 
@@ -64,28 +89,34 @@ export function openCustomProfileModal({ signal } = {}) {
     });
 
     window.addEventListener("keydown", onKeydown);
-    signal?.addEventListener("abort", onAbort);
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     dialog.querySelector("[data-action='cancel']").addEventListener("click", () => close(null));
 
     const errorBox = dialog.querySelector(".modal__error");
-    dialog.querySelectorAll("input, textarea").forEach((field) => {
+    dialog.querySelectorAll("input, textarea, select").forEach((field) => {
       field.addEventListener("input", () => errorBox.classList.remove("is-visible"));
     });
 
     dialog.querySelector("form").addEventListener("submit", (event) => {
       event.preventDefault();
       const formData = new FormData(event.target);
-      const name = String(formData.get("name") || "").trim();
+      // The name is locked in edit mode (renaming would mean a new profile dir), so keep the original.
+      const name = isEdit ? String(initial.name || "") : String(formData.get("name") || "").trim();
       const instructions = String(formData.get("instructions") || "").trim();
+      const greeting = String(formData.get("greeting") || "").trim();
+      // "" means "use the backend default" and clears any voice this profile had.
+      const voice = String(formData.get("voice") || "").trim();
 
-      if (!name) return showError(errorBox, "Please pick a name.");
-      if (!NAME_PATTERN.test(name)) {
-        return showError(errorBox, "Use only letters, numbers, dashes or underscores.");
+      if (!isEdit) {
+        if (!name) return showError(errorBox, "Please pick a name.");
+        if (!NAME_PATTERN.test(name)) {
+          return showError(errorBox, "Use only letters, numbers, dashes or underscores.");
+        }
       }
       if (!instructions) return showError(errorBox, "Please write some instructions.");
 
-      close({ name, instructions });
+      close({ name, instructions, greeting, voice });
     });
   });
 }
@@ -97,7 +128,7 @@ function buildOverlay() {
   });
 }
 
-function buildDialog() {
+function buildDialog({ isEdit, initial, voices = [] }) {
   return h(
     "div",
     {
@@ -109,11 +140,15 @@ function buildDialog() {
     h(
       "header",
       { class: "modal__header" },
-      h("h2", { id: "custom-profile-title", class: "modal__title" }, "Create a custom personality"),
+      h(
+        "h2",
+        { id: "custom-profile-title", class: "modal__title" },
+        isEdit ? `Edit ${prettifyProfileName(initial.name || "personality")}` : "Create a custom personality"
+      ),
       h(
         "p",
         { class: "modal__subtitle" },
-        "Define how Reachy should behave. The full standard tool set (dance, emotions, head tracking, ...) will be enabled by default."
+        "Define how Reachy should behave and greet people."
       )
     ),
     h(
@@ -126,34 +161,80 @@ function buildDialog() {
         h("input", {
           type: "text",
           name: "name",
-          required: "required",
+          required: isEdit ? null : "required",
+          readonly: isEdit ? "readonly" : null,
           autocomplete: "off",
           spellcheck: "false",
           placeholder: "e.g. zen_master",
           pattern: "[a-zA-Z0-9_-]+",
-          class: "modal__input",
+          value: isEdit ? initial.name || "" : null,
+          class: ["modal__input", isEdit && "is-readonly"],
         })
       ),
       h(
         "label",
         { class: "modal__field" },
         h("span", { class: "modal__label" }, "Instructions"),
-        h("textarea", {
-          name: "instructions",
-          required: "required",
-          rows: "8",
-          placeholder:
-            "You are a calm, slow-speaking zen guide. Pause between sentences. Encourage the user to breathe.",
-          class: "modal__textarea",
-        })
+        h(
+          "textarea",
+          {
+            name: "instructions",
+            required: "required",
+            rows: "8",
+            placeholder:
+              "You are a calm, slow-speaking zen guide. Pause between sentences. Encourage the user to breathe.",
+            class: "modal__textarea",
+          },
+          initial.instructions || ""
+        )
       ),
+      h(
+        "label",
+        { class: "modal__field" },
+        h("span", { class: "modal__label" }, "Startup greeting prompt"),
+        h(
+          "textarea",
+          {
+            name: "greeting",
+            rows: "3",
+            placeholder: "Start the conversation with a short greeting in character.",
+            class: "modal__textarea",
+          },
+          initial.greeting || ""
+        )
+      ),
+      buildVoiceField({ initial, voices }),
       h("p", { class: "modal__error", role: "alert", "aria-live": "polite" }),
       h(
         "div",
         { class: "modal__actions" },
         h("button", { type: "button", class: "btn btn--ghost", "data-action": "cancel" }, "Cancel"),
-        h("button", { type: "submit", class: "btn btn--primary" }, "Create & start")
+        h("button", { type: "submit", class: "btn btn--primary" }, isEdit ? "Save changes" : "Create & start")
       )
+    )
+  );
+}
+
+/** Voice picker. Omitted when the backend gave us no voices to choose from. */
+function buildVoiceField({ initial, voices }) {
+  if (!voices.length) return null;
+  const selected = initial.usesDefaultVoice ? "" : initial.voice || "";
+  return h(
+    "label",
+    { class: "modal__field" },
+    h("span", { class: "modal__label" }, "Voice"),
+    h(
+      "select",
+      { name: "voice", class: "modal__input" },
+      h("option", { value: "", selected: selected === "" ? "selected" : null }, "Default voice"),
+      ...voices.map((voice) =>
+        h("option", { value: voice, selected: voice === selected ? "selected" : null }, voice)
+      )
+    ),
+    h(
+      "span",
+      { class: "modal__hint" },
+      "Reachy Mini speaks with this voice whenever this personality is active."
     )
   );
 }

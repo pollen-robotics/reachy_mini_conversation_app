@@ -1,10 +1,8 @@
-"""Movement system with sequential primary moves and additive secondary moves.
+"""Movement system driving sequential primary moves.
 
 Design overview
 - Primary moves (emotions, dances, goto, breathing) are mutually exclusive and run
   sequentially.
-- Secondary moves (speech sway, face tracking) are additive offsets applied on top
-  of the current primary pose.
 - There is a single control point to the robot: `ReachyMini.set_target`.
 - The control loop runs near 100 Hz and is phase-aligned via a monotonic clock.
 - Idle behaviour starts an infinite `BreathingMove` after a short inactivity delay
@@ -15,18 +13,13 @@ Threading model
   commands.
 - Other threads communicate via a command queue (enqueue moves, mark activity,
   toggle listening).
-- Secondary offset producers set pending values guarded by locks; the worker
-  snaps them atomically.
 
 Units and frames
-- Secondary offsets are interpreted as metres for x/y/z and radians for
-  roll/pitch/yaw in the world frame (unless noted by `compose_world_offset`).
 - Antennas and `body_yaw` are in radians.
-- Head pose composition uses `compose_world_offset(primary_head, secondary_head)`;
-  the secondary offset must therefore be expressed in the world frame.
 
 Safety
 - Listening freezes antennas, then blends them back on unfreeze.
+- While listening, a pose left behind by a cut-off move glides slowly back to rest (`SettleMove`).
 - Interpolations and blends are used to avoid jumps at all times.
 - `set_target` errors are rate-limited in logs.
 """
@@ -46,10 +39,8 @@ from numpy.typing import NDArray
 from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.move import Move
-from reachy_mini.utils.interpolation import (
-    compose_world_offset,
-    linear_pose_interpolation,
-)
+from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
+from reachy_mini_conversation_app.dance_emotion_moves import EmotionQueueMove
 
 
 logger = logging.getLogger(__name__)
@@ -59,6 +50,17 @@ CONTROL_LOOP_FREQUENCY_HZ = 60.0  # Hz - Target frequency for the movement contr
 
 # Type definitions
 FullBodyPose = Tuple[NDArray[np.float32], Tuple[float, float], float]  # (head_pose_4x4, antennas, body_yaw)
+
+REST_ANTENNAS = (-0.1745, 0.1745)  # ~10° offset to reduce shaking
+# While the robot listens, a held pose returns to rest at these average speeds: slow, so the motors stay quiet
+# near the microphones. The minimum-jerk profile peaks at about twice the average.
+SETTLE_HEAD_DEG_PER_S = 8.0
+SETTLE_HEAD_MM_PER_S = 10.0
+SETTLE_ANTENNA_DEG_PER_S = 45.0
+SETTLE_BODY_DEG_PER_S = 10.0
+SETTLE_MIN_SECONDS = 1.0
+SETTLE_MAX_SECONDS = 4.0
+MOVE_BLEND_SECONDS = 0.6
 
 
 class BreathingMove(Move):  # type: ignore
@@ -132,33 +134,63 @@ class BreathingMove(Move):  # type: ignore
         return (head_pose, antennas, 0.0)
 
 
-def combine_full_body(primary_pose: FullBodyPose, secondary_pose: FullBodyPose) -> FullBodyPose:
-    """Combine primary and secondary full body poses.
+def _minimum_jerk(progress: float) -> float:
+    """Minimum-jerk easing of 0..1."""
+    p = min(1.0, max(0.0, progress))
+    return p**3 * (10.0 - 15.0 * p + 6.0 * p**2)
 
-    Args:
-        primary_pose: (head_pose, antennas, body_yaw) - primary move
-        secondary_pose: (head_pose, antennas, body_yaw) - secondary offsets
 
-    Returns:
-        Combined full body pose (head_pose, antennas, body_yaw)
-
-    """
-    primary_head, primary_antennas, primary_body_yaw = primary_pose
-    secondary_head, secondary_antennas, secondary_body_yaw = secondary_pose
-
-    # Combine head poses using compose_world_offset; the secondary pose must be an
-    # offset expressed in the world frame (T_off_world) applied to the absolute
-    # primary transform (T_abs).
-    combined_head = compose_world_offset(primary_head, secondary_head, reorthonormalize=False)
-
-    # Sum antennas and body_yaw
-    combined_antennas = (
-        primary_antennas[0] + secondary_antennas[0],
-        primary_antennas[1] + secondary_antennas[1],
+def blend_full_body_pose(start: FullBodyPose, target: FullBodyPose, progress: float) -> FullBodyPose:
+    """Interpolate from ``start`` to ``target``."""
+    eased = _minimum_jerk(progress)
+    head = linear_pose_interpolation(np.asarray(start[0]), np.asarray(target[0]), eased)
+    antennas = (
+        (1.0 - eased) * start[1][0] + eased * target[1][0],
+        (1.0 - eased) * start[1][1] + eased * target[1][1],
     )
-    combined_body_yaw = primary_body_yaw + secondary_body_yaw
+    return head, antennas, (1.0 - eased) * start[2] + eased * target[2]
 
-    return (combined_head, combined_antennas, combined_body_yaw)
+
+def _settle_seconds(pose: FullBodyPose) -> float:
+    """Return how long a slow glide from ``pose`` back to rest takes, or 0.0 when it is already there."""
+    head, antennas, body_yaw = pose
+    head_degrees = float(np.degrees(np.arccos(np.clip((np.trace(head[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))))
+    head_mm = float(np.linalg.norm(head[:3, 3])) * 1000.0
+    antenna_degrees = float(np.degrees(np.max(np.abs(np.asarray(antennas) - np.asarray(REST_ANTENNAS)))))
+    body_degrees = abs(float(np.degrees(body_yaw)))
+    if head_degrees < 1.0 and head_mm < 1.0 and antenna_degrees < 2.0 and body_degrees < 1.0:
+        return 0.0
+    seconds = max(
+        head_degrees / SETTLE_HEAD_DEG_PER_S,
+        head_mm / SETTLE_HEAD_MM_PER_S,
+        antenna_degrees / SETTLE_ANTENNA_DEG_PER_S,
+        body_degrees / SETTLE_BODY_DEG_PER_S,
+    )
+    return float(np.clip(seconds, SETTLE_MIN_SECONDS, SETTLE_MAX_SECONDS))
+
+
+class SettleMove(Move):  # type: ignore
+    """Glide from a held pose back to rest, starting and stopping gently, while the robot listens."""
+
+    def __init__(self, start: FullBodyPose) -> None:
+        """Glide from ``start`` to the rest pose; the duration grows with the distance (see ``_settle_seconds``)."""
+        self._start_head = np.asarray(start[0], dtype=np.float64).copy()
+        self._start_antennas = np.asarray(start[1], dtype=np.float64)
+        self._start_body_yaw = float(start[2])
+        self._rest_head = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+        self._duration = _settle_seconds(start)
+
+    @property
+    def duration(self) -> float:
+        """Length of the glide in seconds."""
+        return self._duration
+
+    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+        """Evaluate the glide at time t."""
+        eased = _minimum_jerk(t / self._duration) if self._duration > 0 else 1.0
+        head = linear_pose_interpolation(self._start_head, self._rest_head, eased)
+        antennas = (1.0 - eased) * self._start_antennas + eased * np.asarray(REST_ANTENNAS)
+        return head, antennas, (1.0 - eased) * self._start_body_yaw
 
 
 def clone_full_body_pose(pose: FullBodyPose) -> FullBodyPose:
@@ -175,16 +207,6 @@ class MovementState:
     current_move: Move | None = None
     move_start_time: float | None = None
     last_activity_time: float = 0.0
-
-    # Secondary move state (offsets)
-    face_tracking_offsets: Tuple[float, float, float, float, float, float] = (
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-    )
 
     # Status flags
     last_primary_pose: FullBodyPose | None = None
@@ -214,15 +236,15 @@ class LoopFrequencyStats:
 
 
 class MovementManager:
-    """Coordinate sequential moves, additive offsets, and robot output at 100 Hz.
+    """Coordinate sequential moves and robot output at 100 Hz.
 
     Responsibilities:
-    - Own a real-time loop that samples the current primary move (if any), fuses
-      secondary offsets, and calls `set_target` exactly once per tick.
+    - Own a real-time loop that samples the current primary move (if any) and calls
+      `set_target` exactly once per tick.
     - Start an idle `BreathingMove` after `idle_inactivity_delay` when not
       listening and no moves are queued.
-    - Expose thread-safe APIs so other threads can enqueue moves, mark activity,
-      or feed secondary offsets without touching internal state.
+    - Expose thread-safe APIs so other threads can enqueue moves or mark activity
+      without touching internal state.
 
     Timing:
     - All elapsed-time calculations rely on `time.monotonic()` through `self._now`
@@ -231,18 +253,15 @@ class MovementManager:
 
     Concurrency:
     - External threads communicate via `_command_queue` messages.
-    - Secondary offsets are staged via dirty flags guarded by locks and consumed
-      atomically inside the worker loop.
     """
 
     def __init__(
         self,
         current_robot: ReachyMini,
-        camera_worker: "Any" = None,
     ):
         """Initialize movement manager."""
         self.current_robot = current_robot
-        self.camera_worker = camera_worker
+        self._head_tracking = False
 
         # Single timing source for durations
         self._now = time.monotonic
@@ -255,6 +274,8 @@ class MovementManager:
 
         # Move queue (primary moves)
         self.move_queue: deque[Move] = deque()
+        self._gesture: Move | None = None
+        self._blend: tuple[Move, FullBodyPose] | None = None
 
         # Configuration
         self.idle_inactivity_delay = 0.3  # seconds
@@ -264,32 +285,21 @@ class MovementManager:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._is_listening = False
+        # Speaking pauses tracking; the captured look-at pose anchors queued moves.
+        self._is_speaking = False
+        self._track_anchor: NDArray[np.float64] | None = None
         self._last_commanded_pose: FullBodyPose = clone_full_body_pose(self.state.last_primary_pose)
         self._listening_antennas: Tuple[float, float] = self._last_commanded_pose[1]
         self._antenna_unfreeze_blend = 1.0
         self._antenna_blend_duration = 0.4  # seconds to blend back after listening
         self._last_listening_blend_time = self._now()
         self._breathing_active = False  # true when breathing move is running or queued
-        self._listening_debounce_s = 0.15
-        self._last_listening_toggle_time = self._now()
         self._last_set_target_err = 0.0
         self._set_target_err_interval = 1.0  # seconds between error logs
         self._set_target_err_suppressed = 0
-        self._cached_secondary_offsets: tuple[float, ...] = ()  # force miss on first call
-        self._cached_secondary_pose: FullBodyPose = (np.eye(4, dtype=np.float32), (0.0, 0.0), 0.0)
 
         # Cross-thread signalling
         self._command_queue: "Queue[Tuple[str, Any]]" = Queue()
-        self._face_offsets_lock = threading.Lock()
-        self._pending_face_offsets: Tuple[float, float, float, float, float, float] = (
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        )
-        self._face_offsets_dirty = False
 
         self._shared_state_lock = threading.Lock()
         self._shared_last_activity_time = self.state.last_activity_time
@@ -305,6 +315,14 @@ class MovementManager:
         control loop remains the sole mutator of movement state.
         """
         self._command_queue.put(("queue_move", move))
+
+    def play_gesture(self, move: Move) -> None:
+        """Play a speech gesture now, unless a move other than breathing is already playing or queued."""
+        self._command_queue.put(("play_gesture", move))
+
+    def cancel_gesture(self) -> None:
+        """Stop the speech gesture, playing or queued, and leave every other move alone."""
+        self._command_queue.put(("cancel_gesture", None))
 
     def clear_move_queue(self) -> None:
         """Stop the active move and discard any queued primary moves.
@@ -342,33 +360,29 @@ class MovementManager:
 
         Thread-safe: the change is posted to the worker command queue.
         """
-        with self._shared_state_lock:
-            if self._shared_is_listening == listening:
-                return
         self._command_queue.put(("set_listening", listening))
 
-    def _poll_signals(self, current_time: float) -> None:
-        """Apply queued commands and pending offset updates."""
-        self._apply_pending_offsets()
+    def set_head_tracking(self, enabled: bool) -> None:
+        """Start or stop following the user's face; thread-safe via the command queue."""
+        self._command_queue.put(("set_head_tracking", enabled))
 
+    def set_speaking(self, speaking: bool) -> None:
+        """Pause head tracking while the assistant speaks, resume it afterwards.
+
+        On speaking, the current look-at pose is captured as an anchor so queued
+        moves stay on the user; when speaking stops the head is handed back to
+        daemon tracking. Thread-safe: posted to the worker command queue.
+        """
+        self._command_queue.put(("set_speaking", speaking))
+
+    def _poll_signals(self, current_time: float) -> None:
+        """Apply queued commands."""
         while True:
             try:
                 command, payload = self._command_queue.get_nowait()
             except Empty:
                 break
             self._handle_command(command, payload, current_time)
-
-    def _apply_pending_offsets(self) -> None:
-        """Apply the most recent face offset update."""
-        face_offsets: Tuple[float, float, float, float, float, float] | None = None
-        with self._face_offsets_lock:
-            if self._face_offsets_dirty:
-                face_offsets = self._pending_face_offsets
-                self._face_offsets_dirty = False
-
-        if face_offsets is not None:
-            self.state.face_tracking_offsets = face_offsets
-            self.state.update_activity()
 
     def _handle_command(self, command: str, payload: Any, current_time: float) -> None:
         """Handle a single cross-thread command."""
@@ -391,6 +405,23 @@ class MovementManager:
                 )
             else:
                 logger.warning("Ignored queue_move command with invalid payload: %s", payload)
+        elif command == "play_gesture":
+            if any(
+                move is not None and not isinstance(move, (BreathingMove, SettleMove))
+                for move in (self.state.current_move, *self.move_queue)
+            ):
+                return
+            self._gesture = payload
+            self.move_queue.append(payload)
+            self.state.update_activity()
+        elif command == "cancel_gesture":
+            if self._gesture in self.move_queue:
+                self.move_queue.remove(self._gesture)
+            elif self._gesture is not None and self.state.current_move is self._gesture:
+                self.state.current_move = None
+                self.state.move_start_time = None
+                self.state.update_activity()
+            self._gesture = None
         elif command == "clear_queue":
             self.move_queue.clear()
             self.state.current_move = None
@@ -409,10 +440,6 @@ class MovementManager:
         elif command == "set_listening":
             desired_state = bool(payload)
             now = self._now()
-            if now - self._last_listening_toggle_time < self._listening_debounce_s:
-                return
-            self._last_listening_toggle_time = now
-
             if self._is_listening == desired_state:
                 return
 
@@ -429,6 +456,38 @@ class MovementManager:
                 # Unfreeze: restart blending from frozen pose
                 self._antenna_unfreeze_blend = 0.0
             self.state.update_activity()
+        elif command == "set_head_tracking":
+            enabled = bool(payload)
+            if self._head_tracking == enabled:
+                return
+            self._head_tracking = enabled
+            self._track_anchor = None
+            # set_speaking is gated off while disabled, so its state would go stale across a toggle.
+            self._is_speaking = False
+            try:
+                if enabled:
+                    self.current_robot.start_head_tracking(weight=1.0)
+                else:
+                    self.current_robot.stop_head_tracking()
+            except Exception as e:
+                logger.warning("Head-tracking toggle failed: %s", e)
+        elif command == "set_speaking":
+            if not self._head_tracking:
+                return
+            speaking = bool(payload)
+            if self._is_speaking == speaking:
+                return
+            self._is_speaking = speaking
+            try:
+                if speaking and self.current_robot.get_tracked_face(wait=False).detected:
+                    # Pause only once a face is locked, else speech blocks acquisition.
+                    self._track_anchor = self.current_robot.get_current_head_pose()
+                    self.current_robot.start_head_tracking(weight=0.0)
+                elif not speaking:
+                    self._track_anchor = None
+                    self.current_robot.start_head_tracking(weight=1.0)
+            except Exception as e:
+                logger.warning("Head-tracking speaking handoff failed: %s", e)
         else:
             logger.warning("Unknown command received by MovementManager: %s", command)
 
@@ -440,16 +499,25 @@ class MovementManager:
 
     def _manage_move_queue(self, current_time: float) -> None:
         """Manage the primary move queue (sequential execution)."""
-        if self.state.current_move is None or (
-            self.state.move_start_time is not None
-            and current_time - self.state.move_start_time >= self.state.current_move.duration
+        if (
+            self.state.current_move is None
+            or (isinstance(self.state.current_move, SettleMove) and self.move_queue)
+            or (
+                self.state.move_start_time is not None
+                and current_time - self.state.move_start_time >= self.state.current_move.duration
+            )
         ):
             self.state.current_move = None
             self.state.move_start_time = None
 
             if self.move_queue:
-                self.state.current_move = self.move_queue.popleft()
+                move = self.move_queue.popleft()
+                self.state.current_move = move
                 self.state.move_start_time = current_time
+                if isinstance(move, (BreathingMove, SettleMove)) or self.state.last_primary_pose is None:
+                    self._blend = None
+                else:
+                    self._blend = (move, clone_full_body_pose(self.state.last_primary_pose))
                 # Any real move cancels breathing mode flag
                 self._breathing_active = isinstance(self.state.current_move, BreathingMove)
                 logger.debug(f"Starting new move, duration: {self.state.current_move.duration}s")
@@ -514,6 +582,13 @@ class MovementManager:
                 antennas_tuple,
                 float(body_yaw),
             )
+            if self._blend is not None and self._blend[0] is self.state.current_move:
+                if move_time < MOVE_BLEND_SECONDS:
+                    primary_full_body_pose = blend_full_body_pose(
+                        self._blend[1], primary_full_body_pose, move_time / MOVE_BLEND_SECONDS
+                    )
+                else:
+                    self._blend = None
 
             self.state.last_primary_pose = clone_full_body_pose(primary_full_body_pose)
         # Otherwise reuse the last primary pose so we avoid jumps between moves
@@ -524,40 +599,33 @@ class MovementManager:
             primary_full_body_pose = (neutral_head_pose, (0.0, 0.0), 0.0)
             self.state.last_primary_pose = clone_full_body_pose(primary_full_body_pose)
 
+        # Speaking pauses tracking: hold the look-at anchor, overlay emotions on it, dance from neutral.
+        if self._track_anchor is not None:
+            head_pose, antennas, body_yaw = primary_full_body_pose
+            move = self.state.current_move
+            if move is None:
+                head_pose = self._track_anchor.copy()
+            elif isinstance(move, EmotionQueueMove):
+                head_pose = compose_world_offset(self._track_anchor, head_pose)
+            primary_full_body_pose = (head_pose, antennas, body_yaw)
+
         return primary_full_body_pose
 
-    def _get_secondary_pose(self) -> FullBodyPose:
-        """Get the secondary full body pose from face tracking offsets."""
-        current_offsets = self.state.face_tracking_offsets
-
-        # Skip expensive create_head_pose if offsets unchanged since last tick
-        if current_offsets == self._cached_secondary_offsets:
-            return self._cached_secondary_pose
-
-        secondary_head_pose = create_head_pose(
-            x=current_offsets[0],
-            y=current_offsets[1],
-            z=current_offsets[2],
-            roll=current_offsets[3],
-            pitch=current_offsets[4],
-            yaw=current_offsets[5],
-            degrees=False,
-            mm=False,
-        )
-        self._cached_secondary_offsets = current_offsets
-        self._cached_secondary_pose = (secondary_head_pose, (0.0, 0.0), 0.0)
-        return self._cached_secondary_pose
-
-    def _compose_full_body_pose(self, current_time: float) -> FullBodyPose:
-        """Compose primary and secondary poses into a single command pose."""
-        primary = self._get_primary_pose(current_time)
-        secondary = self._get_secondary_pose()
-        return combine_full_body(primary, secondary)
+    def _manage_listening_settle(self, current_time: float) -> None:
+        """While listening with nothing playing, glide a pose left away from rest back to it, slowly."""
+        if not self._is_listening or self.state.current_move is not None or self.move_queue:
+            return
+        settle = SettleMove(self._last_commanded_pose)
+        if settle.duration > 0:
+            self.state.current_move = settle
+            self.state.move_start_time = current_time
+            logger.debug("Settling back to rest over %.1f s while listening", settle.duration)
 
     def _update_primary_motion(self, current_time: float) -> None:
         """Advance queue state and idle behaviours for this tick."""
         self._manage_move_queue(current_time)
         self._manage_breathing(current_time)
+        self._manage_listening_settle(current_time)
 
     def _calculate_blended_antennas(self, target_antennas: Tuple[float, float]) -> Tuple[float, float]:
         """Blend target antennas with listening freeze state and update blending."""
@@ -570,6 +638,8 @@ class MovementManager:
         self._last_listening_blend_time = now
 
         if listening:
+            if isinstance(self.state.current_move, SettleMove):
+                listening_antennas = self._listening_antennas = (float(target_antennas[0]), float(target_antennas[1]))
             antennas_cmd = listening_antennas
             new_blend = 0.0
         else:
@@ -598,7 +668,7 @@ class MovementManager:
     def _issue_control_command(
         self, head: NDArray[np.float32], antennas: Tuple[float, float], body_yaw: float
     ) -> None:
-        """Send the fused pose to the robot with throttled error logging."""
+        """Send the pose to the robot with throttled error logging."""
         try:
             self.current_robot.set_target(head=head, antennas=antennas, body_yaw=body_yaw)
         except Exception as e:
@@ -670,16 +740,6 @@ class MovementManager:
         )
         stats.reset()
 
-    def _update_face_tracking(self, current_time: float) -> None:
-        """Get face tracking offsets from camera worker thread."""
-        if self.camera_worker is not None:
-            # Get face tracking offsets from camera worker thread
-            offsets = self.camera_worker.get_face_tracking_offsets()
-            self.state.face_tracking_offsets = offsets
-        else:
-            # No camera worker, use neutral offsets
-            self.state.face_tracking_offsets = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-
     def start(self) -> None:
         """Start the worker thread that drives the 100 Hz control loop."""
         if self._thread is not None and self._thread.is_alive():
@@ -690,16 +750,19 @@ class MovementManager:
         self._thread.start()
         logger.debug("Move worker started")
 
-    def stop(self) -> None:
+    def stop(self, reset_to_neutral: bool = True) -> None:
         """Request the worker thread to stop and wait for it to exit.
 
-        Before stopping, resets the robot to a neutral position.
+        Optionally resets the robot to a neutral position after stopping.
         """
         if self._thread is None or not self._thread.is_alive():
             logger.debug("Move worker not running; stop() ignored")
             return
 
-        logger.info("Stopping movement manager and resetting to neutral position...")
+        if reset_to_neutral:
+            logger.info("Stopping movement manager and resetting to neutral position...")
+        else:
+            logger.info("Stopping movement manager...")
 
         # Clear any queued moves and stop current move
         self.clear_move_queue()
@@ -710,6 +773,15 @@ class MovementManager:
             self._thread.join()
             self._thread = None
         logger.debug("Move worker stopped")
+
+        if self._head_tracking:
+            try:
+                self.current_robot.stop_head_tracking()
+            except Exception as e:
+                logger.warning("Failed to stop head tracking: %s", e)
+
+        if not reset_to_neutral:
+            return
 
         # Reset to neutral position using goto_target (same approach as wake_up)
         try:
@@ -766,10 +838,7 @@ class MovementManager:
         }
 
     def working_loop(self) -> None:
-        """Control loop main movements - reproduces main_works.py control architecture.
-
-        Single set_target() call with pose fusion.
-        """
+        """Run the primary-move control loop with a single set_target() call per tick."""
         logger.debug("Starting enhanced movement control loop (100Hz)")
 
         loop_count = 0
@@ -785,30 +854,27 @@ class MovementManager:
                 freq_stats = self._update_frequency_stats(loop_start, prev_loop_start, freq_stats)
             prev_loop_start = loop_start
 
-            # 1) Poll external commands and apply pending offsets (atomic snapshot)
+            # 1) Poll external commands
             self._poll_signals(loop_start)
 
             # 2) Manage the primary move queue (start new move, end finished move, breathing)
             self._update_primary_motion(loop_start)
 
-            # 3) Update vision-based secondary offsets
-            self._update_face_tracking(loop_start)
+            # 3) Build the primary full-body pose for this tick
+            head, antennas, body_yaw = self._get_primary_pose(loop_start)
 
-            # 4) Build primary and secondary full-body poses, then fuse them
-            head, antennas, body_yaw = self._compose_full_body_pose(loop_start)
-
-            # 5) Apply listening antenna freeze or blend-back
+            # 4) Apply listening antenna freeze or blend-back
             antennas_cmd = self._calculate_blended_antennas(antennas)
 
-            # 6) Single set_target call - the only control point
+            # 5) Single set_target call - the only control point
             self._issue_control_command(head, antennas_cmd, body_yaw)
 
-            # 7) Adaptive sleep to align to next tick, then publish shared state
+            # 6) Adaptive sleep to align to next tick, then publish shared state
             sleep_time, freq_stats = self._schedule_next_tick(loop_start, freq_stats)
             self._publish_shared_state()
             self._record_frequency_snapshot(freq_stats)
 
-            # 8) Periodic telemetry on loop frequency
+            # 7) Periodic telemetry on loop frequency
             self._maybe_log_frequency(loop_count, print_interval_loops, freq_stats)
 
             if sleep_time > 0:

@@ -1,16 +1,9 @@
-/** Shared constants for the modern web UI. Keep backend strings in sync with config.py. */
-
-export const BACKENDS = Object.freeze({
-  HUGGINGFACE: "huggingface",
-  OPENAI: "openai",
-  GEMINI: "gemini",
-});
-
-export const BUILT_IN_DEFAULT_OPTION = "(built-in default)";
+/** Shared constants for the modern web UI. */
 
 export const AVATAR_BY_PROFILE = Object.freeze({
   bored_teenager: "bored-teenager.svg",
   captain_circuit: "captain-circuit.svg",
+  chef_bot_appetit: "chef-bot-appetit.svg",
   chess_coach: "chess-coach.svg",
   cosmic_kitchen: "cosmic-kitchen.svg",
   default: "default.svg",
@@ -19,6 +12,7 @@ export const AVATAR_BY_PROFILE = Object.freeze({
   mars_rover: "mars-rover.svg",
   nature_documentarian: "nature-doc.svg",
   noir_detective: "noir-detective.svg",
+  queen_antennette: "queen-antennette.svg",
   sorry_bro: "sorry-bro.svg",
   time_traveler: "time-traveler.svg",
   victorian_butler: "victorian-butler.svg",
@@ -48,7 +42,12 @@ export const ROUTES = Object.freeze({
   TALK: "#/",
   PERSONALITIES: "#/personalities",
   SETTINGS: "#/settings",
+  TOOLS: "#/tools",
+  ACCESSORY: "#/accessory",
 });
+
+// localStorage key; "1" shows response latencies in the conversation panel.
+export const SHOW_LATENCIES_KEY = "reachy-mini-conversation.show-latencies";
 
 export function avatarFor(profileName) {
   const file = AVATAR_BY_PROFILE[profileName] || AVATAR_BY_PROFILE.default;

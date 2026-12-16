@@ -54,6 +54,24 @@ def _one_line_summary(body: str) -> str:
     return ""
 
 
+def default_memory_data_dir(instance_path: str | Path | None) -> Path:
+    """Folder that holds ``memory/``: the override, else the app instance folder.
+
+    ``REACHY_MINI_DATA_DIRECTORY`` wins; otherwise memory sits beside the app's
+    other user data (settings, profiles) in its instance directory, or in the
+    XDG data home when the app runs without one.
+    """
+    from reachy_mini_conversation_app.config import config
+
+    if config.DATA_DIRECTORY is not None:
+        return Path(config.DATA_DIRECTORY)
+    if instance_path is not None:
+        return Path(instance_path).expanduser()
+    data_home = os.getenv("XDG_DATA_HOME")
+    data_root = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    return data_root / "reachy_mini_conversation_app"
+
+
 class MemoryManager:
     """Owns on-disk memory storage for the conversation app."""
 
@@ -325,6 +343,35 @@ class MemoryManager:
                 }
             )
         return out
+
+    def delete_memory(self, memory_id: str) -> bool:
+        """Delete one memory file (user request from settings). Returns whether it existed.
+
+        The dreamer stays the only *author* of memories; deletion is the one
+        user-driven write, and ``os.remove`` is atomic, so no lock is needed.
+        Memories that pointed at it keep a dangling id, which readers skip.
+        """
+        try:
+            path = self._memory_path(memory_id)
+        except ValueError:
+            return False
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def clear(self) -> None:
+        """Erase everything the robot remembers: memories, index and transcripts.
+
+        Logs go too, so a later dream cannot rebuild what the user erased. The
+        open session keeps logging into a fresh file after this.
+        """
+        for folder in (self._memories_dir, self._pending_logs_dir, self._processed_logs_dir):
+            for path in folder.glob("*"):
+                if path.is_file():
+                    path.unlink(missing_ok=True)
+        self._atomic_write_active("")
 
     def find_related_memories(
         self,

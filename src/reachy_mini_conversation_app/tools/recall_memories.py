@@ -9,6 +9,7 @@ import logging
 from typing import Any, Dict
 from datetime import datetime, timezone
 
+from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.memory.dates import event_date, source_dates, present_memory
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
@@ -85,7 +86,7 @@ class RecallMemories(Tool):
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
         """Return up to ``limit`` memories matching the given filters, newest first."""
-        if deps.memory_manager is None:
+        if deps.memory_manager is None or not config.MEMORY_ENABLED:
             return {"status": "memory_disabled"}
 
         tag = (kwargs.get("tag") or "").strip() or None

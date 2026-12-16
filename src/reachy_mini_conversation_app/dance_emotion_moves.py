@@ -6,10 +6,13 @@ and executed sequentially by the MovementManager.
 
 from __future__ import annotations
 import logging
+import threading
 from typing import Tuple
 
 import numpy as np
 from numpy.typing import NDArray
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from reachy_mini.motion.move import Move
 from reachy_mini.motion.recorded_move import RecordedMoves
@@ -17,6 +20,28 @@ from reachy_mini_dances_library.dance_move import DanceMove
 
 
 logger = logging.getLogger(__name__)
+EMOTIONS_DATASET = "pollen-robotics/reachy-mini-emotions-library"
+_emotions_library: RecordedMoves | None = None
+_emotions_library_lock = threading.Lock()
+
+
+def emotions_library() -> RecordedMoves:
+    """Return the recorded emotions, downloaded and loaded once and shared by play_emotion and gestures.
+
+    The first call downloads the dataset, so it must not run at import. The lock keeps two threads, such as the
+    gesture model loading while play_emotion runs, from loading their own copy.
+    """
+    global _emotions_library
+    with _emotions_library_lock:
+        if _emotions_library is None:
+            try:
+                snapshot_download(EMOTIONS_DATASET, repo_type="dataset", local_files_only=True)
+            except LocalEntryNotFoundError:
+                # The dataset is public. RecordedMoves would download it with the stored token, which the Hub refuses
+                # once it has expired, and reachy-mini before 1.12 cannot be told to send none.
+                snapshot_download(EMOTIONS_DATASET, repo_type="dataset", token=False)
+            _emotions_library = RecordedMoves(EMOTIONS_DATASET)
+        return _emotions_library
 
 
 class DanceQueueMove(Move):  # type: ignore

@@ -1,25 +1,24 @@
 from __future__ import annotations
 import asyncio
-from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
 import pytest
 import uvicorn
 import pytest_asyncio
-from starlette.routing import Mount
 from starlette.responses import PlainTextResponse
-from starlette.applications import Starlette
 
 
-pytest.importorskip("mcp.server.fastmcp")
+pytest.importorskip("mcp.server")
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 
 from reachy_mini_conversation_app.mcp_client import (
+    RemoteToolSpec,
     McpTransportError,
     McpToolTimeoutError,
     RemoteMcpToolClient,
     RemoteMcpServerConfig,
+    McpToolInvocationError,
 )
 
 
@@ -40,7 +39,7 @@ class _BearerAuthMiddleware:
 
 
 def _build_local_mcp_app(required_token: str) -> object:
-    mcp_server = FastMCP("Reachy Test MCP", stateless_http=True, json_response=True)
+    mcp_server = MCPServer("Reachy Test MCP")
 
     @mcp_server.tool()
     def echo_text(message: str) -> dict[str, str]:
@@ -53,14 +52,7 @@ def _build_local_mcp_app(required_token: str) -> object:
         await asyncio.sleep(delay_s)
         return {"echo": message}
 
-    mcp_app = mcp_server.streamable_http_app()
-
-    @asynccontextmanager
-    async def lifespan(_: Starlette) -> AsyncIterator[None]:
-        async with mcp_server.session_manager.run():
-            yield
-
-    app = Starlette(routes=[Mount("/", app=mcp_app)], lifespan=lifespan)
+    app = mcp_server.streamable_http_app(json_response=True, stateless_http=True)
     return _BearerAuthMiddleware(app, required_token)
 
 
@@ -104,6 +96,47 @@ async def local_mcp_server(unused_tcp_port: int) -> AsyncIterator[tuple[str, str
     finally:
         server.should_exit = True
         await task
+
+
+@pytest.mark.asyncio
+async def test_remote_mcp_tool_client_calls_known_tool_without_discovery(
+    local_mcp_server: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cached tool spec should let the first call skip remote discovery."""
+    server_url, token = local_mcp_server
+    client = RemoteMcpToolClient(
+        RemoteMcpServerConfig(
+            alias="gradio_docs",
+            url=server_url,
+            headers={"Authorization": f"Bearer {token}"},
+            request_timeout_s=2.0,
+            tool_timeout_s=1.0,
+        ),
+        known_tools=[
+            RemoteToolSpec(
+                server_alias="gradio_docs",
+                remote_name="echo_text",
+                namespaced_name="gradio_docs__echo_text",
+                description="Echo text",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {"message": {"type": "string"}},
+                    "required": ["message"],
+                },
+            )
+        ],
+    )
+
+    async def _fail_list_tool_specs() -> list[RemoteToolSpec]:
+        raise AssertionError("discovery should not run")
+
+    monkeypatch.setattr(client, "list_tool_specs", _fail_list_tool_specs)
+
+    result = await client.call_tool("gradio_docs__echo_text", {"message": "hello"})
+
+    assert result["status"] == "ok"
+    assert result["structured_content"] == {"echo": "hello"}
 
 
 @pytest.mark.asyncio
@@ -157,5 +190,37 @@ async def test_remote_mcp_tool_client_discovers_calls_and_handles_timeout(
             tool_timeout_s=1.0,
         )
     )
-    with pytest.raises(McpTransportError, match="Failed to discover MCP tools"):
+    with pytest.raises(McpTransportError, match="Failed to discover MCP tools") as discovery_error:
         await unauthorized_client.list_tool_specs()
+    assert "TaskGroup" not in str(discovery_error.value)
+    assert "HTTP 401 Unauthorized. Check the server's token." in str(discovery_error.value)
+    assert "Server returned an error response" not in str(discovery_error.value)
+
+
+@pytest.mark.asyncio
+async def test_remote_mcp_tool_client_call_error_names_its_cause(local_mcp_server: tuple[str, str]) -> None:
+    """A rejected call reports the server's error, not the SDK's task group wrapper."""
+    server_url, _token = local_mcp_server
+    client = RemoteMcpToolClient(
+        RemoteMcpServerConfig(
+            alias="gradio_docs",
+            url=server_url,
+            headers={"Authorization": "Bearer wrong-token"},
+            request_timeout_s=2.0,
+            tool_timeout_s=1.0,
+        ),
+        known_tools=[
+            RemoteToolSpec(
+                server_alias="gradio_docs",
+                remote_name="echo_text",
+                namespaced_name="gradio_docs__echo_text",
+                description="Echo text",
+                parameters_schema={"type": "object", "properties": {"message": {"type": "string"}}},
+            )
+        ],
+    )
+
+    with pytest.raises(McpToolInvocationError, match="from 'gradio_docs'") as call_error:
+        await client.call_tool("gradio_docs__echo_text", {"message": "hello"})
+    assert "TaskGroup" not in str(call_error.value)
+    assert "HTTP 401 Unauthorized" in str(call_error.value)

@@ -3,6 +3,7 @@
 import logging
 from typing import Any, Dict
 
+from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.memory.dates import present_memory
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
@@ -38,7 +39,7 @@ class RecallMemory(Tool):
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
         """Return the target memory + its related_to bundle."""
-        if deps.memory_manager is None:
+        if deps.memory_manager is None or not config.MEMORY_ENABLED:
             return {"status": "memory_disabled"}
 
         memory_id = (kwargs.get("id") or "").strip()
