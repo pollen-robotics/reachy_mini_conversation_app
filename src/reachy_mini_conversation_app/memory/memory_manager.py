@@ -7,9 +7,11 @@ import json
 import shutil
 import logging
 import tempfile
-from typing import Any
+import threading
+from typing import Any, Iterator
 from pathlib import Path
 from datetime import datetime, timezone
+from contextlib import contextmanager
 
 from reachy_mini_conversation_app.memory.frontmatter import (
     dump_frontmatter,
@@ -107,6 +109,10 @@ def default_memory_data_dir(instance_path: str | Path | None) -> Path:
     return data_root / "reachy_mini_conversation_app"
 
 
+class DreamCancelled(RuntimeError):
+    """The user erased memory or turned it off while a dream was running."""
+
+
 class MemoryManager:
     """Owns on-disk memory storage for the conversation app."""
 
@@ -121,6 +127,14 @@ class MemoryManager:
         self._processed_logs_dir = self._logs_dir / "processed"
         self._session_log_path: Path | None = None
         self._session_log_header: str = ""
+        # One dream at a time per store, whichever handler launched it (a backend
+        # restart builds a new handler over the same MemoryManager).
+        self._dreaming = threading.Lock()
+        # Erase and "memory off" bump the generation; a dream started under an
+        # older one stops before its next write. Writes and erase share a lock,
+        # so a check and its write cannot straddle an erase.
+        self._write_lock = threading.RLock()
+        self._generation = 0
         self._ensure_dirs()
         self._migrate_legacy_layout()
         self._ensure_index()
@@ -414,6 +428,32 @@ class MemoryManager:
             )
         return out
 
+    @property
+    def generation(self) -> int:
+        """Counter bumped by every erase or cancel; dreams compare it before writing."""
+        return self._generation
+
+    def cancel_dreams(self) -> None:
+        """Stop any running dream before its next write (memory turned off)."""
+        with self._write_lock:
+            self._generation += 1
+
+    @contextmanager
+    def dream_write(self, generation: int) -> Iterator[None]:
+        """Hold the write lock for one dreamer write; raise if the dream was cancelled."""
+        with self._write_lock:
+            if generation != self._generation:
+                raise DreamCancelled("memory was erased or turned off during the dream")
+            yield
+
+    def try_begin_dream(self) -> bool:
+        """Claim the store for one dream; False when another dream is running."""
+        return self._dreaming.acquire(blocking=False)
+
+    def end_dream(self) -> None:
+        """Release the claim taken by ``try_begin_dream``."""
+        self._dreaming.release()
+
     def delete_memory(self, memory_id: str) -> bool:
         """Delete one memory file (user request from settings). Returns whether it existed.
 
@@ -425,10 +465,11 @@ class MemoryManager:
             path = self._memory_path(memory_id)
         except ValueError:
             return False
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            return False
+        with self._write_lock:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return False
         return True
 
     def clear(self) -> None:
@@ -437,17 +478,19 @@ class MemoryManager:
         Logs go too, so a later dream cannot rebuild what the user erased. The
         open session keeps logging into a fresh file after this.
         """
-        for folder in (
-            self._memories_dir,
-            self._pending_logs_dir,
-            self._processed_logs_dir,
-            self._logs_dir / "failed",
-        ):
-            for path in folder.glob("*"):
-                if path.is_file():
-                    path.unlink(missing_ok=True)
-        (self._logs_dir / "attempts.json").unlink(missing_ok=True)
-        self._atomic_write_active("")
+        with self._write_lock:
+            self._generation += 1
+            for folder in (
+                self._memories_dir,
+                self._pending_logs_dir,
+                self._processed_logs_dir,
+                self._logs_dir / "failed",
+            ):
+                for path in folder.glob("*"):
+                    if path.is_file():
+                        path.unlink(missing_ok=True)
+            (self._logs_dir / "attempts.json").unlink(missing_ok=True)
+            self._atomic_write_active("")
 
     def find_related_memories(
         self,

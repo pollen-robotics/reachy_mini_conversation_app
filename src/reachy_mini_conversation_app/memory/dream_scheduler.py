@@ -73,11 +73,22 @@ class DreamScheduler:
         if not pending:
             logger.info("[DREAM] No pending logs; skipping background dream.")
             return False
+        # One dream per store at a time, across handlers (a backend restart
+        # builds a new handler and scheduler over the same MemoryManager).
+        if not self._manager.try_begin_dream():
+            logger.info("[DREAM] Another dream is running on this memory; not starting one.")
+            return False
 
         logger.info("[DREAM] Launching background dream over %d pending log(s).", len(pending))
-        self._thread = threading.Thread(target=self._run, name="dream-scheduler", daemon=True)
+        self._thread = threading.Thread(target=self._run_claimed, name="dream-scheduler", daemon=True)
         self._thread.start()
         return True
+
+    def _run_claimed(self) -> None:
+        try:
+            self._run()
+        finally:
+            self._manager.end_dream()
 
     def is_running(self) -> bool:
         """Whether a dream thread is currently alive."""

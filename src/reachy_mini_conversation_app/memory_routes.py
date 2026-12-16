@@ -131,6 +131,9 @@ def register_memory_methods(
         if not isinstance(enabled, bool):
             raise JsonRpcError("enabled must be a boolean", reason="invalid_params", code=-32602)
         set_enabled(enabled)
+        if not enabled and memory_manager is not None:
+            # A dream running now stops before its next write.
+            memory_manager.cancel_dreams()
         return {"enabled": config.MEMORY_ENABLED, "applied_live": await _refresh()}
 
     rpc.register("memory.list", _list)

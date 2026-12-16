@@ -15,6 +15,7 @@ from reachy_mini_conversation_app.memory.index_renderer import rebuild_index
 from reachy_mini_conversation_app.memory.memory_manager import (
     ALLOWED_KINDS,
     MemoryManager,
+    DreamCancelled,
 )
 
 
@@ -41,6 +42,9 @@ class DreamerUnavailableError(DreamerEndpointError):
 # 404 (no route), 405, and 501 (the s2s LLM proxy disabled, or a server running
 # the chat-completions backend).
 _UNAVAILABLE_STATUSES = (404, 405, 501)
+
+# Dreamer tools that change the store; they run under MemoryManager.dream_write.
+_WRITING_TOOLS = frozenset({"write_memory", "update_memory", "mark_discussed"})
 
 
 DREAMER_SYSTEM_PROMPT = """\
@@ -401,6 +405,7 @@ class Dreamer:
         self.self_reflect = self_reflect
         self.stateless = stateless
         self._include_encrypted_reasoning = stateless
+        self._generation = manager.generation
         self.client = client if client is not None else OpenAI(api_key=api_key, base_url=base_url)
 
     def _create_response(self, **kwargs: Any) -> Any:
@@ -424,7 +429,19 @@ class Dreamer:
             raise
 
     def run(self) -> list[DreamLogStats]:
-        """Run a full dream pass and return the per-log stats list."""
+        """Run a full dream pass and return the per-log stats list.
+
+        Stops at once, without marking logs or rebuilding the index, when the
+        user erases memory or turns it off mid-pass (``DreamCancelled``).
+        """
+        self._generation = self.manager.generation
+        try:
+            return self._run()
+        except DreamCancelled:
+            logger.info("[DREAM] Memory was erased or turned off; dream stopped, nothing more written.")
+            return []
+
+    def _run(self) -> list[DreamLogStats]:
         pending = self.manager.list_pending_logs(exclude_session=True)
         if not pending:
             logger.info("[DREAM] No pending logs; skipping dream pass.")
@@ -461,7 +478,8 @@ class Dreamer:
                 logger.info("[DREAM] %s: tool errors fed back to the model: %s", filename, stats.tool_errors)
             if not stats.errors:
                 try:
-                    self.manager.mark_log_processed(filename)
+                    with self.manager.dream_write(self._generation):
+                        self.manager.mark_log_processed(filename)
                     logger.info("[DREAM] Marked %s as processed.", filename)
                 except Exception as e:
                     logger.exception("[DREAM] Failed to mark %s processed: %s", filename, e)
@@ -476,7 +494,8 @@ class Dreamer:
                 )
             # Rebuild after every log, so an app stopped mid-pass still shows
             # in the index what was already written.
-            rendered = rebuild_index(self.manager)
+            with self.manager.dream_write(self._generation):
+                rendered = rebuild_index(self.manager)
             logger.debug("[DREAM] Rebuilt active_memory.md (%d chars).", len(rendered))
 
         total = time.monotonic() - t_run0
@@ -642,7 +661,13 @@ class Dreamer:
             return {"error": f"unknown tool: {name}"}, False
         t0 = time.monotonic()
         try:
-            result = handler(args, stats)
+            if name in _WRITING_TOOLS:
+                with self.manager.dream_write(self._generation):
+                    result = handler(args, stats)
+            else:
+                result = handler(args, stats)
+        except DreamCancelled:
+            raise
         except Exception as e:
             stats.record_tool(name, time.monotonic() - t0)
             logger.exception("[DREAM] tool %s raised: %s", name, e)

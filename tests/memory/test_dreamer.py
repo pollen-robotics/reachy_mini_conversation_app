@@ -350,3 +350,27 @@ def test_endpoint_without_responses_route_keeps_logs_pending(manager: MemoryMana
 
     assert dreamer.run() == []
     assert manager.list_pending_logs(exclude_session=True) == ["2026-04-14_09-15.log"]
+
+
+def test_erase_during_a_dream_stops_it_before_the_next_write(manager: MemoryManager) -> None:
+    """The user erases memory while the dreamer is thinking: nothing it planned may land afterwards."""
+
+    def on_create(_input: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        manager.clear()  # the user taps "erase" in the mobile app mid-dream
+        return [
+            _call_item(
+                "write_memory",
+                {
+                    "id": "2026-04-14_name_abc",
+                    "body": "The user's name is Rémi.",
+                    "kind": "fact",
+                    "tags": ["identity"],
+                },
+            )
+        ]
+
+    fake = _FakeClient(responses=_FakeResponses(on_create=on_create))
+
+    assert Dreamer(manager, model="m", client=fake).run() == []  # type: ignore[arg-type]
+    assert manager.list_memories() == []
+    assert manager.get_memory_block() == ""

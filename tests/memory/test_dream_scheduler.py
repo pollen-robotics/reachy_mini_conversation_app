@@ -109,3 +109,28 @@ def test_summary_from_stats_folds_multiple_logs() -> None:
     assert summary.created == 4
     assert summary.updated == 2
     assert summary.errored is True
+
+
+def test_only_one_dream_per_store_across_schedulers(manager_with_pending: MemoryManager) -> None:
+    """A restarted handler's scheduler must not dream the same logs while the first one runs."""
+    release = threading.Event()
+
+    class _SlowDreamer(_StubDreamer):
+        def run(self) -> list[DreamLogStats]:
+            release.wait(timeout=5.0)
+            return []
+
+    first, first_events = _make_scheduler(manager_with_pending, _SlowDreamer())
+    second, second_events = _make_scheduler(manager_with_pending, _StubDreamer())
+
+    assert first.start() is True
+    assert second.start() is False
+    release.set()
+    assert first_events["done"].wait(timeout=5.0)
+    assert second_events["order"] == []
+    first._thread.join(timeout=5.0)  # type: ignore[union-attr]
+
+    # Once the first dream is over, the store can be claimed again.
+    third, third_events = _make_scheduler(manager_with_pending, _StubDreamer())
+    assert third.start() is True
+    assert third_events["done"].wait(timeout=5.0)
