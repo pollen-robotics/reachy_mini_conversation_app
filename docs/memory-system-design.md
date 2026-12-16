@@ -18,7 +18,7 @@ and pulls full details on demand with recall tools.
 ## Storage layout
 
 ```
-$DATA_DIRECTORY/memory/                 [default: ~/.reachy_mini/data/memory]
+<instance dir>/memory/                  [REACHY_MINI_DATA_DIRECTORY overrides the parent]
 ├── active_memory.md
 ├── memories/
 │   └── YYYY-MM-DD_<slug>_<hex3>.md
@@ -94,7 +94,7 @@ Both return the model-facing view: `created` stripped, `dates_discussed` added.
 ## (Day) Dreaming
 
 Runs on a daemon thread per session [`DreamScheduler`], launched from
-`base_realtime.py` right after the session opens, so it never blocks startup. The
+`huggingface_realtime.py` right after the session opens, so it never blocks startup. The
 dreamer [`memory/dreamer.py`] is a synchronous LLM agent with its own tools
 [`find_related_memories`, `list_existing_memories`, `read_memory`, `write_memory`,
 `update_memory`]. For each pending log it extracts atomic memories, then rebuilds
@@ -115,17 +115,43 @@ conversation at each [via `conversation.item.create`, with no forced response, t
 same mechanism as the idle signal], telling the robot it just consolidated memories.
 So if asked "what was that sound?" it can explain, but it never raises it unprompted.
 
+## Where the dreamer's LLM calls go
+
+The dreamer speaks the OpenAI Responses API. At each session start the handler picks
+its endpoint, in this order:
+
+1. `MEMORY_DREAMER_BASE_URL`, when set.
+2. **The speech server's LLM proxy.** speech-to-speech started with
+   `--enable_llm_proxy --llm_backend responses-api` serves `POST /v1/responses` next to
+   the realtime socket. Those calls never touch the voice pipeline's queues, so the
+   dream runs fully concurrent with the conversation, on the conversation's own LLM,
+   with no key on the robot. A probe with a non-JSON body tells a live proxy (400,
+   answered before any upstream call, so free) from none (404 or 501). The proxy
+   forces the server's model and `store=false`, so the dreamer runs stateless there:
+   full history each turn, with encrypted reasoning replayed.
+3. OpenAI directly, with `MEMORY_DREAMER_API_KEY` [or `OPENAI_API_KEY`].
+
+With none of these, no dream runs and the logs wait in `pending/`. An endpoint that
+rejects the key or has no Responses route stops the pass and keeps the logs.
+
+The earlier out-of-band route [`response.create` with `conversation="none"` on the
+realtime socket, branch `dream-via-oob`] shares the single response slot of the live
+conversation in speech-to-speech, so a dream had to pause the conversation. The proxy
+replaces it.
+
 ## Configuration
 
-- `REACHY_MINI_MEMORY_ENABLED` [default true]: master switch.
-- `REACHY_MINI_DATA_DIRECTORY` [default `~/.reachy_mini/data`]: where everything lives.
-- `MEMORY_DREAMER_MODEL` [default `gpt-5.4`]: the dreamer's chat model. It must be a
-  Responses-API model, not a realtime alias.
-- `OPENAI_API_KEY`: used by the dreamer [the live audio backend is separate].
+- `REACHY_MINI_MEMORY_ENABLED` [default true]: master switch, read live (the mobile
+  app's memory switch): when off, nothing is logged, injected, dreamed or recalled.
+- `REACHY_MINI_DATA_DIRECTORY` [default: the app instance directory]: parent of `memory/`.
+- `MEMORY_DREAMER_MODEL` [default `gpt-5.4`]: the dreamer's model on a direct endpoint.
+  It must be a Responses-API model, not a realtime alias. The proxy ignores it.
+- `MEMORY_DREAMER_BASE_URL`, `MEMORY_DREAMER_API_KEY` [or `OPENAI_API_KEY`]: see above.
 - `MEMORY_DREAMER_REFLECTION` [default false, dev-only]: make one extra LLM call per
   dream that prints a self-critique to the terminal. Off in production [pure cost].
 
 ## Privacy
 
-Logs contain full transcripts. Set `REACHY_MINI_MEMORY_ENABLED=false`, or delete the
-data directory, to opt out.
+Logs contain full transcripts. Turn memory off in the mobile app [or set
+`REACHY_MINI_MEMORY_ENABLED=false`] to stop logging; the mobile app's "erase memory"
+deletes memories, the index and every transcript.
