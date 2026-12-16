@@ -48,6 +48,7 @@ class DreamScheduler:
         on_start: Callable[[], None],
         on_finish: Callable[[DreamSummary], None],
         self_reflect: bool = False,
+        stateless: bool = False,
         dreamer_factory: Callable[[], Dreamer] | None = None,
     ) -> None:
         """Initialize the scheduler. Pass ``dreamer_factory`` in tests to stub the dreamer."""
@@ -58,6 +59,7 @@ class DreamScheduler:
         self._on_start = on_start
         self._on_finish = on_finish
         self._self_reflect = self_reflect
+        self._stateless = stateless
         self._dreamer_factory = dreamer_factory
         self._thread: threading.Thread | None = None
 
@@ -98,6 +100,7 @@ class DreamScheduler:
                     api_key=self._api_key,
                     base_url=self._base_url,
                     self_reflect=self._self_reflect,
+                    stateless=self._stateless,
                 )
             stats = dreamer.run()
             summary = DreamSummary.from_stats(stats)

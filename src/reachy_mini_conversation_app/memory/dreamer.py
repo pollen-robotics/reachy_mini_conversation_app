@@ -9,7 +9,7 @@ import logging
 from typing import Any, Callable
 from dataclasses import field, dataclass
 
-from openai import OpenAI, APIStatusError, AuthenticationError
+from openai import OpenAI, APIStatusError, BadRequestError, AuthenticationError
 
 from reachy_mini_conversation_app.memory.index_renderer import rebuild_index
 from reachy_mini_conversation_app.memory.memory_manager import (
@@ -25,8 +25,22 @@ logger = logging.getLogger(__name__)
 DEFAULT_DREAMER_MODEL = "gpt-5.4"
 
 
-class DreamerAuthError(RuntimeError):
+class DreamerEndpointError(RuntimeError):
+    """The dreamer's endpoint cannot serve this pass; pending logs are kept."""
+
+
+class DreamerAuthError(DreamerEndpointError):
     """The dreamer's endpoint rejected the configured credentials."""
+
+
+class DreamerUnavailableError(DreamerEndpointError):
+    """The endpoint has no Responses route (e.g. a speech server without --enable_llm_proxy)."""
+
+
+# Status codes meaning "this endpoint does not serve /v1/responses at all":
+# 404 (no route), 405, and 501 (the s2s LLM proxy disabled, or a server running
+# the chat-completions backend).
+_UNAVAILABLE_STATUSES = (404, 405, 501)
 
 
 DREAMER_SYSTEM_PROMPT = """\
@@ -368,13 +382,42 @@ class Dreamer:
         client: OpenAI | None = None,
         max_tool_calls_per_log: int = 40,
         self_reflect: bool = False,
+        stateless: bool = False,
     ) -> None:
-        """Initialize the dreamer."""
+        """Initialize the dreamer.
+
+        ``stateless`` sends ``store=False`` and asks for encrypted reasoning, so
+        each turn carries its whole history. The speech server's LLM proxy
+        forces ``store=False``; without the encrypted reasoning, a reasoning
+        model's replayed ``reasoning`` items would point at nothing stored.
+        """
         self.manager = manager
         self.model = model
         self.max_tool_calls_per_log = max_tool_calls_per_log
         self.self_reflect = self_reflect
+        self.stateless = stateless
+        self._include_encrypted_reasoning = stateless
         self.client = client if client is not None else OpenAI(api_key=api_key, base_url=base_url)
+
+    def _create_response(self, **kwargs: Any) -> Any:
+        """Call ``responses.create`` with the stateless options when enabled.
+
+        A non-reasoning model rejects ``include=["reasoning.encrypted_content"]``;
+        then retry once without it and stop asking for the rest of the pass.
+        """
+        if self.stateless:
+            kwargs["store"] = False
+            if self._include_encrypted_reasoning:
+                kwargs["include"] = ["reasoning.encrypted_content"]
+        try:
+            return self.client.responses.create(**kwargs)
+        except BadRequestError as e:
+            if "include" in kwargs and ("encrypted" in str(e).lower() or "reasoning" in str(e).lower()):
+                logger.info("[DREAM] Model has no encrypted reasoning; continuing without it.")
+                self._include_encrypted_reasoning = False
+                kwargs.pop("include")
+                return self.client.responses.create(**kwargs)
+            raise
 
     def run(self) -> list[DreamLogStats]:
         """Run a full dream pass and return the per-log stats list."""
@@ -393,9 +436,18 @@ class Dreamer:
                 logger.error(
                     "[DREAM] Memory consolidation skipped: the configured key was rejected by "
                     "the model endpoint (%s). The dreamer needs OpenAI Responses API access "
-                    "(scope 'api.responses.write'); point MEMORY_DREAMER_MODEL/OPENAI_API_KEY at "
+                    "(scope 'api.responses.write'); point MEMORY_DREAMER_API_KEY at "
                     "a key that has it. Pending logs are kept for a later pass; the live "
                     "conversation is unaffected.",
+                    e,
+                )
+                break
+            except DreamerUnavailableError as e:
+                logger.error(
+                    "[DREAM] Memory consolidation skipped: the endpoint has no /v1/responses route "
+                    "(%s). For the speech server, start it with --enable_llm_proxy and "
+                    "--llm_backend responses-api, or set MEMORY_DREAMER_API_KEY. Pending logs are "
+                    "kept for a later pass; the live conversation is unaffected.",
                     e,
                 )
                 break
@@ -482,10 +534,10 @@ class Dreamer:
         for iteration in range(self.max_tool_calls_per_log + 1):
             t_llm = time.monotonic()
             try:
-                response = self.client.responses.create(
+                response = self._create_response(
                     model=self.model,
-                    input=input_items,  # type: ignore[arg-type]
-                    tools=DREAMER_TOOL_SPECS,  # type: ignore[arg-type]
+                    input=input_items,
+                    tools=DREAMER_TOOL_SPECS,
                 )
             except AuthenticationError as e:
                 stats.record_llm(time.monotonic() - t_llm)
@@ -494,6 +546,8 @@ class Dreamer:
                 stats.record_llm(time.monotonic() - t_llm)
                 if e.status_code in (401, 403):
                     raise DreamerAuthError(str(e)) from e
+                if e.status_code in _UNAVAILABLE_STATUSES:
+                    raise DreamerUnavailableError(str(e)) from e
                 logger.exception("[DREAM] LLM call failed on %s: %s", filename, e)
                 stats.errors.append(f"llm_call: {e}")
                 break
@@ -666,7 +720,7 @@ class Dreamer:
             stats_block=stats_block,
         )
         try:
-            response = self.client.responses.create(
+            response = self._create_response(
                 model=self.model,
                 input=[
                     {
@@ -720,6 +774,7 @@ def run_dream_pass(
     base_url: str | None = None,
     client: OpenAI | None = None,
     self_reflect: bool = False,
+    stateless: bool = False,
 ) -> list[DreamLogStats]:
     """Run one dream pass with an explicit, env, or default dreamer model."""
     resolved_model = model or os.getenv("MEMORY_DREAMER_MODEL") or DEFAULT_DREAMER_MODEL
@@ -730,5 +785,6 @@ def run_dream_pass(
         base_url=base_url,
         client=client,
         self_reflect=self_reflect,
+        stateless=stateless,
     )
     return dreamer.run()

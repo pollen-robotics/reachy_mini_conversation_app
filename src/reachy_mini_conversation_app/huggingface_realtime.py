@@ -214,6 +214,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._voice_override: str | None = None
         # Background memory consolidation ("dreaming"), launched per session.
         self._dream_scheduler: DreamScheduler | None = None
+        self._dream_launch_task: asyncio.Task[None] | None = None
         # HTTP base of the speech server for this session (its LLM proxy lives
         # under it), learned when the realtime client is built.
         self._speech_server_http_base: str | None = None
@@ -1114,40 +1115,79 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         except Exception:
             logger.debug("Failed to log %s turn to memory; continuing.", role, exc_info=True)
 
-    def _dreamer_endpoint(self) -> tuple[str | None, str | None, str]:
-        """Pick where the dreamer's LLM calls go: (base_url, api_key, label).
+    async def _probe_llm_proxy(self, base_url: str, api_key: str) -> bool:
+        """Whether the speech server serves ``/v1/responses`` through its LLM proxy.
+
+        The probe body is not JSON: a live proxy answers 400 before calling its
+        upstream LLM, so the check costs no tokens. 404 or 501 mean no proxy
+        (an older server, ``--enable_llm_proxy`` off, or the chat-completions
+        backend).
+        """
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as http_client:
+                response = await http_client.post(
+                    base_url.rstrip("/") + "/responses",
+                    content=b"probe",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                )
+        except httpx.HTTPError as e:
+            logger.info("[DREAM] Speech server LLM proxy unreachable: %s", e)
+            return False
+        if response.status_code == 400:
+            return True
+        logger.info(
+            "[DREAM] Speech server has no LLM proxy for the dreamer (HTTP %d): %s",
+            response.status_code,
+            response.text[:200],
+        )
+        return False
+
+    async def _resolve_dreamer_endpoint(self) -> tuple[str | None, str | None, bool, str]:
+        """Pick where the dreamer's LLM calls go: (base_url, api_key, stateless, label).
 
         1. ``MEMORY_DREAMER_BASE_URL``, when set, wins.
-        2. Otherwise an OpenAI key (``MEMORY_DREAMER_API_KEY`` / ``OPENAI_API_KEY``)
-           sends it to OpenAI directly.
-        3. Otherwise the speech server's own LLM proxy (``/v1/responses``,
-           s2s ``--enable_llm_proxy``): the same LLM as the conversation, run
-           concurrently with it, with no key on the robot.
+        2. The speech server's own LLM proxy (``/v1/responses``, s2s
+           ``--enable_llm_proxy``): the conversation's own LLM, run concurrently
+           with it, with no extra key on the robot.
+        3. OpenAI directly, with ``MEMORY_DREAMER_API_KEY`` / ``OPENAI_API_KEY``.
         """
         if config.MEMORY_DREAMER_BASE_URL:
-            return config.MEMORY_DREAMER_BASE_URL, config.MEMORY_DREAMER_API_KEY or "unused", "custom endpoint"
-        if config.MEMORY_DREAMER_API_KEY:
-            return None, config.MEMORY_DREAMER_API_KEY, "OpenAI"
+            return config.MEMORY_DREAMER_BASE_URL, config.MEMORY_DREAMER_API_KEY or "unused", False, "custom endpoint"
         if self._speech_server_http_base:
-            return (
-                self._speech_server_http_base.rstrip("/") + "/v1",
-                self._speech_server_bearer or "unused",
-                "speech server LLM proxy",
-            )
-        return None, None, "none"
+            proxy_url = self._speech_server_http_base.rstrip("/") + "/v1"
+            proxy_key = self._speech_server_bearer or "unused"
+            if await self._probe_llm_proxy(proxy_url, proxy_key):
+                return proxy_url, proxy_key, True, "speech server LLM proxy"
+        if config.MEMORY_DREAMER_API_KEY:
+            return None, config.MEMORY_DREAMER_API_KEY, False, "OpenAI"
+        return None, None, False, "none"
 
     def _start_background_dreaming(self) -> None:
-        memory_manager = self.deps.memory_manager
-        if memory_manager is None:
+        """Launch the dream for this session without delaying the conversation."""
+        if self.deps.memory_manager is None:
             return
         # _run_realtime_session re-runs on every reconnect; don't launch a second
         # dream over the same pending logs while the first is still going.
+        if self._dream_launch_task is not None and not self._dream_launch_task.done():
+            return
         if self._dream_scheduler is not None and self._dream_scheduler.is_running():
             logger.info("[DREAM] A dream from this session is still running; not starting another.")
             return
-        base_url, api_key, label = self._dreamer_endpoint()
+        self._dream_launch_task = asyncio.create_task(self._launch_dream(), name="dream-launch")
+
+    async def _launch_dream(self) -> None:
+        memory_manager = self.deps.memory_manager
+        if memory_manager is None:
+            return
+        if not memory_manager.list_pending_logs(exclude_session=True):
+            logger.info("[DREAM] No pending logs; skipping background dream.")
+            return
+        base_url, api_key, stateless, label = await self._resolve_dreamer_endpoint()
         if api_key is None:
-            logger.info("[DREAM] No LLM endpoint for the dreamer; skipping background dreaming.")
+            logger.info(
+                "[DREAM] No LLM endpoint for the dreamer (no speech server LLM proxy, no "
+                "MEMORY_DREAMER_API_KEY); transcripts are kept for a later dream."
+            )
             return
 
         model = config.MEMORY_DREAMER_MODEL or DEFAULT_DREAMER_MODEL
@@ -1155,7 +1195,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             "[DREAM] Dreamer endpoint: %s (model %r%s).",
             label,
             model,
-            ", forced to the server's model by the proxy" if label == "speech server LLM proxy" else "",
+            "; the proxy forces the speech server's own model" if stateless else "",
         )
 
         loop = asyncio.get_running_loop()
@@ -1174,6 +1214,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             on_start=on_start,
             on_finish=on_finish,
             self_reflect=config.MEMORY_DREAMER_REFLECTION,
+            stateless=stateless,
         )
         self._dream_scheduler.start()
 

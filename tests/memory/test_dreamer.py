@@ -271,3 +271,63 @@ class TestRunDreamPass:
         fake = _FakeClient(responses=_FakeResponses(on_create=lambda _i: [_msg_item("done")]))
         run_dream_pass(manager, client=fake)
         assert fake.responses.calls[0]["model"] == "custom-model"
+
+
+def _status_error(status: int, message: str) -> Exception:
+    """Build the OpenAI SDK error a real endpoint raises for ``status``."""
+    import httpx
+    from openai import APIStatusError, BadRequestError
+
+    request = httpx.Request("POST", "http://127.0.0.1:8765/v1/responses")
+    response = httpx.Response(status, request=request, json={"error": {"message": message}})
+    cls = BadRequestError if status == 400 else APIStatusError
+    return cls(message, response=response, body={"error": {"message": message}})
+
+
+def test_stateless_dreamer_sends_store_false_and_encrypted_reasoning(manager: MemoryManager) -> None:
+    """Through the speech server's proxy (store forced off) each turn must carry its reasoning."""
+    fake = _FakeResponses(on_create=lambda _input: [_msg_item("Nothing to keep.")])
+    dreamer = Dreamer(manager, model="m", client=_FakeClient(responses=fake), stateless=True)  # type: ignore[arg-type]
+
+    dreamer.run()
+
+    assert fake.calls, "the dreamer made no LLM call"
+    assert all(call["store"] is False for call in fake.calls)
+    assert all(call["include"] == ["reasoning.encrypted_content"] for call in fake.calls)
+
+
+def test_stateless_dreamer_drops_encrypted_reasoning_for_non_reasoning_models(manager: MemoryManager) -> None:
+    """A model without reasoning rejects the include; retry once without it and keep going."""
+    calls: list[dict[str, Any]] = []
+
+    class _Responses:
+        def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            if "include" in kwargs:
+                raise _status_error(400, "Encrypted content is not supported with this model.")
+
+            class _Resp:
+                output = [_msg_item("Nothing to keep.")]
+
+            return _Resp()
+
+    dreamer = Dreamer(manager, model="m", client=_FakeClient(responses=_Responses()), stateless=True)  # type: ignore[arg-type]
+
+    stats = dreamer.run()
+
+    assert [("include" in c) for c in calls] == [True, False]
+    assert stats and not stats[0].errors
+    assert manager.list_pending_logs(exclude_session=True) == []
+
+
+def test_endpoint_without_responses_route_keeps_logs_pending(manager: MemoryManager) -> None:
+    """A speech server without the LLM proxy (501) must not lose the transcripts."""
+
+    class _Responses:
+        def create(self, **kwargs: Any) -> Any:
+            raise _status_error(501, "The LLM proxy is disabled.")
+
+    dreamer = Dreamer(manager, model="m", client=_FakeClient(responses=_Responses()))  # type: ignore[arg-type]
+
+    assert dreamer.run() == []
+    assert manager.list_pending_logs(exclude_session=True) == ["2026-04-14_09-15.log"]

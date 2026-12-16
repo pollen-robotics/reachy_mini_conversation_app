@@ -1931,3 +1931,77 @@ async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(mo
     session = handler.connection.session.update.await_args.kwargs["session"]
     assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
     assert "instructions" not in session
+
+
+# ── Long-term memory: where the dreamer's LLM calls go ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_dreamer_prefers_the_speech_server_llm_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A speech server with --enable_llm_proxy serves the dream with the conversation's own LLM."""
+    monkeypatch.setattr(config, "MEMORY_DREAMER_BASE_URL", None)
+    monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", "sk-test")
+    handler = _plain_handler()
+    handler._speech_server_http_base = "http://127.0.0.1:8765"
+    probed: list[str] = []
+
+    async def _probe(base_url: str, api_key: str) -> bool:
+        probed.append(base_url)
+        return True
+
+    monkeypatch.setattr(handler, "_probe_llm_proxy", _probe)
+
+    base_url, api_key, stateless, label = await handler._resolve_dreamer_endpoint()
+
+    assert probed == ["http://127.0.0.1:8765/v1"]
+    assert (base_url, stateless, label) == ("http://127.0.0.1:8765/v1", True, "speech server LLM proxy")
+    assert api_key == "unused"
+
+
+@pytest.mark.asyncio
+async def test_dreamer_falls_back_to_openai_without_a_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No proxy on the speech server (an older or hosted one): a configured OpenAI key still dreams."""
+    monkeypatch.setattr(config, "MEMORY_DREAMER_BASE_URL", None)
+    monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", "sk-test")
+    handler = _plain_handler()
+    handler._speech_server_http_base = "https://hosted.example.test"
+    monkeypatch.setattr(handler, "_probe_llm_proxy", AsyncMock(return_value=False))
+
+    assert await handler._resolve_dreamer_endpoint() == (None, "sk-test", False, "OpenAI")
+
+    monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", None)
+    assert await handler._resolve_dreamer_endpoint() == (None, None, False, "none")
+
+
+@pytest.mark.asyncio
+async def test_dreamer_custom_endpoint_wins_without_probing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MEMORY_DREAMER_BASE_URL is an explicit choice: no probe, no proxy."""
+    monkeypatch.setattr(config, "MEMORY_DREAMER_BASE_URL", "http://llm.local/v1")
+    monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", None)
+    handler = _plain_handler()
+    handler._speech_server_http_base = "http://127.0.0.1:8765"
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(handler, "_probe_llm_proxy", probe)
+
+    assert await handler._resolve_dreamer_endpoint() == ("http://llm.local/v1", "unused", False, "custom endpoint")
+    probe.assert_not_called()
+
+
+def test_memory_turns_are_logged_only_while_memory_is_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mobile app's memory switch stops transcript logging at once."""
+    from reachy_mini_conversation_app.memory import MemoryManager
+
+    manager = MemoryManager(tmp_path)
+    manager.new_session()
+    handler = HuggingFaceRealtimeHandler(
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), memory_manager=manager)
+    )
+
+    monkeypatch.setattr(config, "MEMORY_ENABLED", True)
+    handler._log_memory_turn("user", "My dog is called Mochi.")
+    monkeypatch.setattr(config, "MEMORY_ENABLED", False)
+    handler._log_memory_turn("user", "Do not keep this.")
+
+    log = manager.read_current_session_log()
+    assert "Mochi" in log
+    assert "Do not keep this" not in log
