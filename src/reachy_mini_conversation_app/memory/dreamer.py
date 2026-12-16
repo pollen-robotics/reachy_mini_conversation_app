@@ -562,22 +562,18 @@ class Dreamer:
         existing = self.manager.list_memories(include_superseded=False)
         summaries = (
             "\n".join(
-                f"- [{m['id']}] ({m['kind']}, tags={m['tags']}, discussed={','.join(event_dates(m)) or '?'}) "
-                f"{m['summary']}"
+                f"- [{m['id']}] ({m['kind']}, tags={m['tags']}, discussed={','.join(event_dates(m)) or '?'}"
+                f"{', pinned' if m.get('pinned') else ''}) {m['summary']}"
                 for m in existing
             )
             or "(none yet)"
         )
 
-        try:
-            index_text = self.manager.active_memory_path.read_text(encoding="utf-8")
-        except OSError:
-            index_text = "(index not yet built)"
-
+        # The index is a tiered view of these same summaries; sending both
+        # doubled the prompt of every round of the loop, so only these go.
         user_message = (
             f"## Pending log: {filename}\n\n"
-            f"--- current index ---\n{index_text}\n\n"
-            f"--- existing memory summaries ({len(existing)}) ---\n{summaries}\n\n"
+            f"--- existing memories ({len(existing)}): id, kind, tags, dates discussed, TL;DR ---\n{summaries}\n\n"
             f"--- log contents ---\n{log_content}\n\n"
             f"Process this log. Call tools as needed. When you are done, respond with a one-paragraph plain-text summary."
         )
