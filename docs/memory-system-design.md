@@ -130,6 +130,10 @@ its endpoint, in this order:
    forces the server's model and `store=false`, so the dreamer runs stateless there:
    full history each turn, with encrypted reasoning replayed.
 3. OpenAI directly, with `MEMORY_DREAMER_API_KEY` [or `OPENAI_API_KEY`].
+4. Hugging Face Inference Providers [`router.huggingface.co/v1`, Responses API] with the
+   robot's Hugging Face token, the one the hosted speech server already uses. Model:
+   `MEMORY_DREAMER_HF_MODEL` [default `openai/gpt-oss-120b`]; `off` disables this route,
+   so transcripts never go to a third-party provider.
 
 With none of these, no dream runs and the logs wait in `pending/`. An endpoint that
 rejects the key or has no Responses route stops the pass and keeps the logs.

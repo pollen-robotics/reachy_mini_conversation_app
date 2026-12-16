@@ -113,6 +113,7 @@ def test_refresh_runtime_config_reloads_runtime_fields(tmp_path: Path, monkeypat
     monkeypatch.setenv("MEMORY_DREAMER_MODEL", "test-dreamer-model")
     monkeypatch.setenv("MEMORY_DREAMER_REFLECTION", "true")
     monkeypatch.setenv("MEMORY_DREAMER_BASE_URL", "http://127.0.0.1:8765/v1")
+    monkeypatch.setenv("MEMORY_DREAMER_HF_MODEL", "off")
 
     monkeypatch.setattr(config_mod.config, "HF_TOKEN", None)
     monkeypatch.setattr(config_mod.config, "MEMORY_ENABLED", True)
@@ -129,6 +130,7 @@ def test_refresh_runtime_config_reloads_runtime_fields(tmp_path: Path, monkeypat
     assert config_mod.config.MEMORY_DREAMER_MODEL == "test-dreamer-model"
     assert config_mod.config.MEMORY_DREAMER_REFLECTION is True
     assert config_mod.config.MEMORY_DREAMER_BASE_URL == "http://127.0.0.1:8765/v1"
+    assert config_mod.config.MEMORY_DREAMER_HF_MODEL == "off"
 
 
 @pytest.mark.parametrize(

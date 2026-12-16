@@ -113,7 +113,7 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `REACHY_MINI_APP_TIMEOUT_MINUTES` | Minutes of inactivity before Reachy goes to sleep and the app stops. Defaults to `1440` (one day); set to `0` to disable. |
 | `REACHY_MINI_INSTANCE_PATH` | Directory for this instance's data: long-term memory, user personalities and settings. Defaults to `conversation_app` beside the daemon's own config (`~/.config/reachy_mini` on Linux). Data written by an older version inside the installed package is copied over once. |
 | `REACHY_MINI_MEMORY_ENABLED` | Long-term memory. When `false`, memories stay on disk but are not injected into the prompt, conversations are not logged, no dream runs, and the recall tools decline. Defaults to `true`. |
-| `MEMORY_DREAMER_BASE_URL` / `MEMORY_DREAMER_API_KEY` | Where the dreamer sends its LLM calls. Unset: the speech server's LLM proxy (`--enable_llm_proxy`), else OpenAI when `MEMORY_DREAMER_API_KEY` or `OPENAI_API_KEY` is set. `MEMORY_DREAMER_MODEL` picks the model (default `gpt-5.4`; the proxy forces the server's own model). |
+| `MEMORY_DREAMER_BASE_URL` / `MEMORY_DREAMER_API_KEY` | Where the dreamer sends its LLM calls. Unset: the speech server's LLM proxy (`--enable_llm_proxy`), else OpenAI when `MEMORY_DREAMER_API_KEY` or `OPENAI_API_KEY` is set, else Hugging Face Inference Providers with the robot's HF token (`MEMORY_DREAMER_HF_MODEL`, default `openai/gpt-oss-120b`, `off` to disable). `MEMORY_DREAMER_MODEL` picks the model (default `gpt-5.4`; the proxy forces the server's own model). |
 | `REACHY_MINI_CAMERA_ENABLED` | Camera tool. `--no-camera` forces it off regardless. Defaults to `true`. |
 
 These variables are the starting value. What you change through the settings UI

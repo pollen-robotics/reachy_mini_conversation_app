@@ -6,7 +6,7 @@ import base64
 import random
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
+from typing import TYPE_CHECKING, Any, Final, Tuple, Optional, NamedTuple
 from collections import deque
 from collections.abc import Callable
 
@@ -79,6 +79,19 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+HF_ROUTER_BASE_URL: Final[str] = "https://router.huggingface.co/v1"
+
+
+class DreamerEndpoint(NamedTuple):
+    """Where the dreamer sends its Responses API calls, and how."""
+
+    base_url: str | None
+    api_key: str | None
+    model: str
+    stateless: bool
+    label: str
+
 
 DREAM_START_NOTE: Final[str] = (
     "[Background event: a soft chime just played. Your memory-consolidation "
@@ -1142,25 +1155,39 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         return False
 
-    async def _resolve_dreamer_endpoint(self) -> tuple[str | None, str | None, bool, str]:
-        """Pick where the dreamer's LLM calls go: (base_url, api_key, stateless, label).
+    async def _resolve_dreamer_endpoint(self) -> DreamerEndpoint:
+        """Pick where the dreamer's LLM calls go.
 
         1. ``MEMORY_DREAMER_BASE_URL``, when set, wins.
         2. The speech server's own LLM proxy (``/v1/responses``, s2s
            ``--enable_llm_proxy``): the conversation's own LLM, run concurrently
            with it, with no extra key on the robot.
         3. OpenAI directly, with ``MEMORY_DREAMER_API_KEY`` / ``OPENAI_API_KEY``.
+        4. Hugging Face Inference Providers (``router.huggingface.co``) with the
+           robot's Hugging Face token, the one the hosted speech server already
+           uses; ``MEMORY_DREAMER_HF_MODEL`` picks the model, ``off`` disables it.
         """
+        model = config.MEMORY_DREAMER_MODEL or DEFAULT_DREAMER_MODEL
         if config.MEMORY_DREAMER_BASE_URL:
-            return config.MEMORY_DREAMER_BASE_URL, config.MEMORY_DREAMER_API_KEY or "unused", False, "custom endpoint"
+            return DreamerEndpoint(
+                config.MEMORY_DREAMER_BASE_URL,
+                config.MEMORY_DREAMER_API_KEY or "unused",
+                model,
+                False,
+                "custom endpoint",
+            )
         if self._speech_server_http_base:
             proxy_url = self._speech_server_http_base.rstrip("/") + "/v1"
             proxy_key = self._speech_server_bearer or "unused"
             if await self._probe_llm_proxy(proxy_url, proxy_key):
-                return proxy_url, proxy_key, True, "speech server LLM proxy"
+                return DreamerEndpoint(proxy_url, proxy_key, model, True, "speech server LLM proxy")
         if config.MEMORY_DREAMER_API_KEY:
-            return None, config.MEMORY_DREAMER_API_KEY, False, "OpenAI"
-        return None, None, False, "none"
+            return DreamerEndpoint(None, config.MEMORY_DREAMER_API_KEY, model, False, "OpenAI")
+        hf_model = config.MEMORY_DREAMER_HF_MODEL
+        hf_token = (config.HF_TOKEN or "").strip() or (await asyncio.to_thread(get_token) or "").strip()
+        if hf_model and hf_model.lower() != "off" and hf_token:
+            return DreamerEndpoint(HF_ROUTER_BASE_URL, hf_token, hf_model, True, "Hugging Face Inference Providers")
+        return DreamerEndpoint(None, None, model, False, "none")
 
     def _start_background_dreaming(self) -> None:
         """Launch the dream for this session without delaying the conversation."""
@@ -1182,20 +1209,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if not memory_manager.list_pending_logs(exclude_session=True):
             logger.info("[DREAM] No pending logs; skipping background dream.")
             return
-        base_url, api_key, stateless, label = await self._resolve_dreamer_endpoint()
-        if api_key is None:
+        endpoint = await self._resolve_dreamer_endpoint()
+        if endpoint.api_key is None:
             logger.info(
                 "[DREAM] No LLM endpoint for the dreamer (no speech server LLM proxy, no "
-                "MEMORY_DREAMER_API_KEY); transcripts are kept for a later dream."
+                "MEMORY_DREAMER_API_KEY, no Hugging Face token); transcripts are kept for a later dream."
             )
             return
-
-        model = config.MEMORY_DREAMER_MODEL or DEFAULT_DREAMER_MODEL
         logger.info(
             "[DREAM] Dreamer endpoint: %s (model %r%s).",
-            label,
-            model,
-            "; the proxy forces the speech server's own model" if stateless else "",
+            endpoint.label,
+            endpoint.model,
+            "; the proxy forces the speech server's own model" if endpoint.label == "speech server LLM proxy" else "",
         )
 
         loop = asyncio.get_running_loop()
@@ -1208,13 +1233,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         self._dream_scheduler = DreamScheduler(
             memory_manager,
-            model=model,
-            api_key=api_key,
-            base_url=base_url,
+            model=endpoint.model,
+            api_key=endpoint.api_key,
+            base_url=endpoint.base_url,
             on_start=on_start,
             on_finish=on_finish,
             self_reflect=config.MEMORY_DREAMER_REFLECTION,
-            stateless=stateless,
+            stateless=endpoint.stateless,
         )
         self._dream_scheduler.start()
 

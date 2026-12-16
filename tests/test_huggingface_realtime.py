@@ -1951,26 +1951,40 @@ async def test_dreamer_prefers_the_speech_server_llm_proxy(monkeypatch: pytest.M
 
     monkeypatch.setattr(handler, "_probe_llm_proxy", _probe)
 
-    base_url, api_key, stateless, label = await handler._resolve_dreamer_endpoint()
+    endpoint = await handler._resolve_dreamer_endpoint()
 
     assert probed == ["http://127.0.0.1:8765/v1"]
-    assert (base_url, stateless, label) == ("http://127.0.0.1:8765/v1", True, "speech server LLM proxy")
-    assert api_key == "unused"
+    assert (endpoint.base_url, endpoint.stateless, endpoint.label) == (
+        "http://127.0.0.1:8765/v1",
+        True,
+        "speech server LLM proxy",
+    )
+    assert endpoint.api_key == "unused"
 
 
 @pytest.mark.asyncio
-async def test_dreamer_falls_back_to_openai_without_a_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No proxy on the speech server (an older or hosted one): a configured OpenAI key still dreams."""
+async def test_dreamer_falls_back_to_openai_then_hf_router(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No proxy on the speech server (an older or hosted one): an OpenAI key, else the robot's HF token."""
     monkeypatch.setattr(config, "MEMORY_DREAMER_BASE_URL", None)
     monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", "sk-test")
+    monkeypatch.setattr(config, "MEMORY_DREAMER_MODEL", None)
+    monkeypatch.setattr(config, "MEMORY_DREAMER_HF_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(config, "HF_TOKEN", "hf_test")
     handler = _plain_handler()
     handler._speech_server_http_base = "https://hosted.example.test"
     monkeypatch.setattr(handler, "_probe_llm_proxy", AsyncMock(return_value=False))
 
-    assert await handler._resolve_dreamer_endpoint() == (None, "sk-test", False, "OpenAI")
+    endpoint = await handler._resolve_dreamer_endpoint()
+    assert (endpoint.base_url, endpoint.api_key, endpoint.label) == (None, "sk-test", "OpenAI")
 
     monkeypatch.setattr(config, "MEMORY_DREAMER_API_KEY", None)
-    assert await handler._resolve_dreamer_endpoint() == (None, None, False, "none")
+    endpoint = await handler._resolve_dreamer_endpoint()
+    assert endpoint == hf_mod.DreamerEndpoint(
+        hf_mod.HF_ROUTER_BASE_URL, "hf_test", "openai/gpt-oss-120b", True, "Hugging Face Inference Providers"
+    )
+
+    monkeypatch.setattr(config, "MEMORY_DREAMER_HF_MODEL", "off")
+    assert (await handler._resolve_dreamer_endpoint()).api_key is None
 
 
 @pytest.mark.asyncio
@@ -1983,7 +1997,12 @@ async def test_dreamer_custom_endpoint_wins_without_probing(monkeypatch: pytest.
     probe = AsyncMock(return_value=True)
     monkeypatch.setattr(handler, "_probe_llm_proxy", probe)
 
-    assert await handler._resolve_dreamer_endpoint() == ("http://llm.local/v1", "unused", False, "custom endpoint")
+    endpoint = await handler._resolve_dreamer_endpoint()
+    assert (endpoint.base_url, endpoint.api_key, endpoint.label) == (
+        "http://llm.local/v1",
+        "unused",
+        "custom endpoint",
+    )
     probe.assert_not_called()
 
 
