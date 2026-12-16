@@ -1,6 +1,7 @@
 """Tests for the Dreamer — uses a scripted fake OpenAI client."""
 
 from __future__ import annotations
+import json
 from typing import Any, Callable
 from pathlib import Path
 from dataclasses import field, dataclass
@@ -190,8 +191,8 @@ class TestDreamerSingleLog:
         assert "Queen's Gambit" in mem["body"]
         assert "2026-04-14_09-15.log" in mem["frontmatter"].get("sources", [])
 
-    def test_errors_keep_log_in_pending(self, manager: MemoryManager) -> None:
-        """If a tool call raises, the log must stay in pending/ for retry."""
+    def test_tool_errors_are_feedback_not_a_failed_log(self, manager: MemoryManager) -> None:
+        """A bad tool call goes back to the model; the log is done, or the next dream would duplicate it."""
         steps: list[list[dict[str, Any]]] = [
             [
                 _call_item(
@@ -210,8 +211,26 @@ class TestDreamerSingleLog:
         fake = _FakeClient(responses=_FakeResponses(on_create=lambda _i: steps.pop(0)))
         [stats] = Dreamer(manager, model="fake-model", client=fake).run()
 
-        assert stats.errors
-        assert (manager.pending_logs_dir / "2026-04-14_09-15.log").is_file()
+        assert stats.errors == []
+        assert stats.tool_errors
+        assert "invalid memory id" in json.dumps(fake.responses.calls[-1]["input"][-2])
+        assert manager.list_pending_logs(exclude_session=True) == []
+
+    def test_failed_llm_calls_retire_a_log_after_three_attempts(self, manager: MemoryManager) -> None:
+        """A log the endpoint keeps failing on is retried twice, then moved to logs/failed/."""
+
+        class _Broken:
+            def create(self, **kwargs: Any) -> Any:
+                raise RuntimeError("context length exceeded")
+
+        for attempt in (1, 2):
+            [stats] = Dreamer(manager, model="m", client=_FakeClient(responses=_Broken())).run()  # type: ignore[arg-type]
+            assert stats.errors
+            assert manager.list_pending_logs(exclude_session=True) == ["2026-04-14_09-15.log"], attempt
+
+        Dreamer(manager, model="m", client=_FakeClient(responses=_Broken())).run()  # type: ignore[arg-type]
+        assert manager.list_pending_logs(exclude_session=True) == []
+        assert (manager.pending_logs_dir.parent / "failed" / "2026-04-14_09-15.log").is_file()
 
     def test_empty_pending_skips_llm(self, tmp_path: Path) -> None:
         """No pending logs → no LLM calls."""

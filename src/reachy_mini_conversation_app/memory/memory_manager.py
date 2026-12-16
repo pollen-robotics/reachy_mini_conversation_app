@@ -19,6 +19,7 @@ from reachy_mini_conversation_app.memory.frontmatter import (
 
 logger = logging.getLogger(__name__)
 
+MAX_DREAM_ATTEMPTS = 3
 ALLOWED_KINDS = {"fact", "preference", "event", "skill", "relationship", "goal", "other"}
 # The 3-hex suffix keeps the slug/date split unambiguous.
 _MEMORY_ID_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_[a-z0-9][a-z0-9_-]*_[0-9a-f]{3}$")
@@ -266,6 +267,32 @@ class MemoryManager:
             raise FileNotFoundError(f"pending log not found: {filename}")
         shutil.move(str(src), str(dst))
 
+    def record_failed_dream(self, filename: str) -> int:
+        """Count one failed dream over a pending log; retire it after a few attempts.
+
+        A log the endpoint keeps failing on (too long, malformed) would otherwise
+        be retried, and paid for, at every session start. After
+        ``MAX_DREAM_ATTEMPTS`` it moves to ``logs/failed/``, kept for inspection.
+        Returns the number of attempts so far.
+        """
+        attempts_path = self._logs_dir / "attempts.json"
+        try:
+            attempts: dict[str, int] = json.loads(attempts_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            attempts = {}
+        count = int(attempts.get(filename, 0)) + 1
+        attempts[filename] = count
+        if count >= MAX_DREAM_ATTEMPTS:
+            failed_dir = self._logs_dir / "failed"
+            failed_dir.mkdir(parents=True, exist_ok=True)
+            src = self._pending_logs_dir / filename
+            if src.is_file():
+                shutil.move(str(src), str(failed_dir / filename))
+                logger.warning("[DREAM] %s failed %d times; moved to logs/failed/.", filename, count)
+            attempts.pop(filename, None)
+        _atomic_write(attempts_path, json.dumps(attempts, indent=1))
+        return count
+
     def _memory_path(self, memory_id: str) -> Path:
         if not _MEMORY_ID_PATTERN.match(memory_id):
             raise ValueError(
@@ -410,10 +437,16 @@ class MemoryManager:
         Logs go too, so a later dream cannot rebuild what the user erased. The
         open session keeps logging into a fresh file after this.
         """
-        for folder in (self._memories_dir, self._pending_logs_dir, self._processed_logs_dir):
+        for folder in (
+            self._memories_dir,
+            self._pending_logs_dir,
+            self._processed_logs_dir,
+            self._logs_dir / "failed",
+        ):
             for path in folder.glob("*"):
                 if path.is_file():
                     path.unlink(missing_ok=True)
+        (self._logs_dir / "attempts.json").unlink(missing_ok=True)
         self._atomic_write_active("")
 
     def find_related_memories(

@@ -321,7 +321,11 @@ class DreamLogStats:
     llm_durations_s: list[float] = field(default_factory=list)
     created: int = 0
     updated: int = 0
+    # Errors that make the log worth retrying (the LLM call failed): it stays pending.
     errors: list[str] = field(default_factory=list)
+    # Tool errors are returned to the model as feedback; they never fail the log,
+    # or the next dream would redo it and duplicate what was already written.
+    tool_errors: list[str] = field(default_factory=list)
 
     def record_tool(self, name: str, elapsed: float) -> None:
         """Record one invocation of a dreamer tool with its wall-clock."""
@@ -453,6 +457,8 @@ class Dreamer:
                 break
             stats_list.append(stats)
             logger.info(stats.one_line())
+            if stats.tool_errors:
+                logger.info("[DREAM] %s: tool errors fed back to the model: %s", filename, stats.tool_errors)
             if not stats.errors:
                 try:
                     self.manager.mark_log_processed(filename)
@@ -461,14 +467,17 @@ class Dreamer:
                     logger.exception("[DREAM] Failed to mark %s processed: %s", filename, e)
                     stats.errors.append(f"mark_log_processed: {e}")
             else:
+                attempts = self.manager.record_failed_dream(filename)
                 logger.warning(
-                    "[DREAM] %s left in pending/ due to errors: %s",
+                    "[DREAM] %s left in pending/ after attempt %d due to errors: %s",
                     filename,
+                    attempts,
                     stats.errors,
                 )
-
-        rendered = rebuild_index(self.manager)
-        logger.info("[DREAM] Rebuilt active_memory.md (%d chars).", len(rendered))
+            # Rebuild after every log, so an app stopped mid-pass still shows
+            # in the index what was already written.
+            rendered = rebuild_index(self.manager)
+            logger.debug("[DREAM] Rebuilt active_memory.md (%d chars).", len(rendered))
 
         total = time.monotonic() - t_run0
         if self.self_reflect:
@@ -581,7 +590,7 @@ class Dreamer:
                         }
                     )
                     if not ok:
-                        stats.errors.append(f"tool {item_dict.get('name')}: {tool_result.get('error')}")
+                        stats.tool_errors.append(f"tool {item_dict.get('name')}: {tool_result.get('error')}")
                 elif item_type == "message":
                     text_chunks = []
                     for chunk in item_dict.get("content", []) or []:
@@ -605,8 +614,9 @@ class Dreamer:
             if not did_call_tool:
                 break
         else:
-            stats.errors.append(f"max_tool_calls_per_log ({self.max_tool_calls_per_log}) exceeded")
-            logger.error("[DREAM] %s: tool-call budget exceeded", filename)
+            # What was written so far stays; redoing the log would duplicate it.
+            stats.tool_errors.append(f"max_tool_calls_per_log ({self.max_tool_calls_per_log}) exceeded")
+            logger.warning("[DREAM] %s: tool-call budget exceeded; keeping what was written.", filename)
 
         stats.duration_s = time.monotonic() - t0
         return stats
