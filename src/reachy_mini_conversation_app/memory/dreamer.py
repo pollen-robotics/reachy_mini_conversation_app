@@ -11,6 +11,7 @@ from dataclasses import field, dataclass
 
 from openai import OpenAI, APIStatusError, BadRequestError, AuthenticationError
 
+from reachy_mini_conversation_app.memory.dates import event_dates
 from reachy_mini_conversation_app.memory.index_renderer import rebuild_index
 from reachy_mini_conversation_app.memory.memory_manager import (
     ALLOWED_KINDS,
@@ -93,12 +94,12 @@ You and the live robot are one companion — write each memory in the first
 person, as that companion remembering, not as a detached observer. Say "I" for
 yourself (the assistant/robot) and name the user when you know who they are
 (otherwise "my user"). Warmth and a little affection are welcome; this is a
-companion, not a case file. Prefer "Rémi asked me to count my memories and I
+companion, not a case file. Prefer "Alex asked me to count my memories and I
 proposed sampling" over the cold "The user asked the assistant to count
 memories." Keep citing the source log lines and timestamps as required below —
 only the *voice* changes, not the evidence.
 
-## Rules (follow all six)
+## Rules (follow all seven)
 
 1. **Atomicity** — One memory = one `kind` + one primary topic. If your draft
    covers two, split it into two memories.
@@ -109,7 +110,9 @@ only the *voice* changes, not the evidence.
 3. **Evidence** — You choose how to represent each fact. Direct quotes from
    the log are self-justifying. Paraphrase and compression are fine *provided
    you state (in your reasoning messages) which log lines back them*. Never
-   synthesise across memories — use `related_to` instead.
+   synthesise across memories — use `related_to` instead. A fact about the
+   user must rest on the user's own lines: what I (the robot) said, or what a
+   tool returned, is context, never evidence about the user.
 4. **Conflict** — If new info contradicts an existing memory, create a new
    one and set `supersedes=<old_id>`, then update the old with
    `superseded_by=<new_id>`. Never silently overwrite.
@@ -138,6 +141,10 @@ only the *voice* changes, not the evidence.
    - Stray tokens that look like content but are likely transcription
      artefacts (isolated foreign-language words, single-word utterances,
      background speech).
+7. **Dates** — A memory's dates are the conversations it came from (its
+   `sources`). The runner adds this log to every memory you write or update.
+   When this log discusses an existing memory again and you have nothing to
+   change, call `mark_discussed(ids=[...])` so its dates stay true.
 
 ## Workflow for each log
 
@@ -170,17 +177,30 @@ Per-log statistics:
 Please reflect honestly on this run (short, specific, concrete):
 
 1. Were the available tools sufficient? Any task you wanted to do but couldn't?
-2. Did the six rules (atomicity, overlap-first, evidence, conflict, pin,
-   utility) fit the material? Any rule that was ambiguous or missing?
+2. Did the seven rules (atomicity, overlap-first, evidence, conflict, pin,
+   utility, dates) fit the material? Any rule that was ambiguous or missing?
 3. Any tool call you repeated unnecessarily — a sign a helper tool is missing?
 4. One concrete improvement you'd suggest for the next run.
 
-Your reply is printed to the terminal logger for Rémi to read between
+Your reply is printed to the terminal logger for the developer to read between
 sessions. It is NOT stored in memory and NOT acted on automatically.
 """
 
 
 DREAMER_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "mark_discussed",
+        "description": (
+            "Record that this log discussed existing memories again, with nothing to change in them. "
+            "Adds this log to their sources, so the date they were discussed stays true."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+            "required": ["ids"],
+        },
+    },
     {
         "type": "function",
         "name": "list_existing_memories",
@@ -330,6 +350,7 @@ class DreamLogStats:
     # Tool errors are returned to the model as feedback; they never fail the log,
     # or the next dream would redo it and duplicate what was already written.
     tool_errors: list[str] = field(default_factory=list)
+    discussed: int = 0
 
     def record_tool(self, name: str, elapsed: float) -> None:
         """Record one invocation of a dreamer tool with its wall-clock."""
@@ -366,6 +387,8 @@ class DreamLogStats:
         parts = [f"{name}×{count} ({sum(self.tool_durations_s[name]):.2f}s)" for name, count in sorted(counts.items())]
         tools_str = ", ".join(parts) if parts else "(no tool calls)"
         outcome = f"created {self.created}, updated {self.updated}"
+        if self.discussed:
+            outcome += f", re-discussed {self.discussed}"
         if self.errors:
             outcome += f", errors {len(self.errors)}"
         return (
@@ -375,6 +398,16 @@ class DreamLogStats:
             f"overhead {self.overhead_s:.2f}s) "
             f"[{tools_str}] {outcome}"
         )
+
+
+def _merge_sources(*groups: list[Any]) -> list[str]:
+    """Union of source log names, in first-seen order, empties dropped."""
+    out: list[str] = []
+    for group in groups:
+        for item in group:
+            if isinstance(item, str) and item and item not in out:
+                out.append(item)
+    return out
 
 
 class Dreamer:
@@ -406,6 +439,7 @@ class Dreamer:
         self.stateless = stateless
         self._include_encrypted_reasoning = stateless
         self._generation = manager.generation
+        self._current_log = ""
         self.client = client if client is not None else OpenAI(api_key=api_key, base_url=base_url)
 
     def _create_response(self, **kwargs: Any) -> Any:
@@ -506,6 +540,7 @@ class Dreamer:
 
     def _process_one_log(self, filename: str) -> DreamLogStats:
         stats = DreamLogStats(filename=filename)
+        self._current_log = filename
         t0 = time.monotonic()
 
         try:
@@ -526,7 +561,11 @@ class Dreamer:
 
         existing = self.manager.list_memories(include_superseded=False)
         summaries = (
-            "\n".join(f"- [{m['id']}] ({m['kind']}, tags={m['tags']}) {m['summary']}" for m in existing)
+            "\n".join(
+                f"- [{m['id']}] ({m['kind']}, tags={m['tags']}, discussed={','.join(event_dates(m)) or '?'}) "
+                f"{m['summary']}"
+                for m in existing
+            )
             or "(none yet)"
         )
 
@@ -705,7 +744,8 @@ class Dreamer:
         body = args.get("body") or ""
         kind = args.get("kind") or ""
         tags = args.get("tags") or []
-        sources = args.get("sources") or []
+        # The log being dreamed is always a source: it carries the conversation date.
+        sources = _merge_sources(args.get("sources") or [], [self._current_log])
         related_to = args.get("related_to") or []
         pinned = bool(args.get("pinned", False))
         supersedes = args.get("supersedes")
@@ -734,16 +774,31 @@ class Dreamer:
         memory_id = args.get("id") or ""
         body = args.get("body")
         frontmatter_updates: dict[str, Any] = {}
-        for key in ("kind", "tags", "sources", "related_to", "pinned", "supersedes", "superseded_by"):
+        for key in ("kind", "tags", "related_to", "pinned", "supersedes", "superseded_by"):
             if key in args:
                 frontmatter_updates[key] = args[key]
+        # Sources only grow: each one is a conversation date the memory was discussed.
         self.manager.update_memory(
             memory_id,
             body=body,
             frontmatter_updates=frontmatter_updates or None,
+            add_sources=_merge_sources(args.get("sources") or [], [self._current_log]),
         )
         stats.updated += 1
         return {"status": "updated", "id": memory_id}
+
+    def _tool_mark_discussed(self, args: dict[str, Any], stats: DreamLogStats) -> dict[str, Any]:
+        ids = [i for i in args.get("ids") or [] if isinstance(i, str)]
+        marked, missing = [], []
+        for memory_id in ids:
+            try:
+                self.manager.update_memory(memory_id, add_sources=[self._current_log])
+            except (FileNotFoundError, ValueError):
+                missing.append(memory_id)
+            else:
+                marked.append(memory_id)
+        stats.discussed += len(marked)
+        return {"status": "marked", "marked": marked, "not_found": missing}
 
     def _self_reflection(self, stats_list: list[DreamLogStats], total_seconds: float) -> None:
         if not stats_list:

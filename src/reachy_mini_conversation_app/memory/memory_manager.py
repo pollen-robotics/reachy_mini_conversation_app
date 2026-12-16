@@ -376,9 +376,18 @@ class MemoryManager:
         *,
         body: str | None = None,
         frontmatter_updates: dict[str, Any] | None = None,
+        add_sources: list[str] | None = None,
     ) -> Path:
-        """Overwrite an existing memory. Merges ``frontmatter_updates`` over the existing frontmatter."""
+        """Overwrite an existing memory. Merges ``frontmatter_updates`` over the existing frontmatter.
+
+        ``add_sources`` is added to the existing ``sources`` (never replacing them):
+        each source is a conversation the memory was discussed in.
+        """
         meta, existing_body = self._load_memory(memory_id)
+        if add_sources:
+            sources = [str(x) for x in meta.get("sources") or []]
+            sources.extend(x for x in add_sources if x and x not in sources)
+            meta["sources"] = sources
         if frontmatter_updates:
             new_kind = frontmatter_updates.get("kind", meta.get("kind"))
             if new_kind is not None and new_kind not in ALLOWED_KINDS:

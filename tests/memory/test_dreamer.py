@@ -374,3 +374,36 @@ def test_erase_during_a_dream_stops_it_before_the_next_write(manager: MemoryMana
     assert Dreamer(manager, model="m", client=fake).run() == []  # type: ignore[arg-type]
     assert manager.list_memories() == []
     assert manager.get_memory_block() == ""
+
+
+def test_a_topic_discussed_again_gets_the_new_conversation_date(manager: MemoryManager) -> None:
+    """The live failure of 16 Dec: a repeated conversation left dates_discussed stale."""
+    manager.write_memory(
+        "2026-04-10_chess-openings_a3f",
+        "Plays the Queen's Gambit.",
+        kind="preference",
+        tags=["chess"],
+        sources=["2026-04-10_08-00.log"],
+    )
+    manager.write_memory(
+        "2026-04-10_tea_b4c", "Drinks green tea.", kind="preference", tags=["food"], sources=["2026-04-10_08-00.log"]
+    )
+    steps: list[list[dict[str, Any]]] = [
+        [
+            _call_item("mark_discussed", {"ids": ["2026-04-10_chess-openings_a3f"]}, call_id="c1"),
+            _call_item(
+                "update_memory",
+                {"id": "2026-04-10_tea_b4c", "body": "Drinks green tea, now without sugar.", "sources": []},
+                call_id="c2",
+            ),
+        ],
+        [_msg_item("Done.")],
+    ]
+    fake = _FakeClient(responses=_FakeResponses(on_create=lambda _i: steps.pop(0)))
+
+    [stats] = Dreamer(manager, model="m", client=fake).run()  # type: ignore[arg-type]
+
+    assert stats.discussed == 1 and stats.updated == 1
+    for memory_id in ("2026-04-10_chess-openings_a3f", "2026-04-10_tea_b4c"):
+        sources = manager.read_memory(memory_id)["frontmatter"]["sources"]
+        assert sources == ["2026-04-10_08-00.log", "2026-04-14_09-15.log"], memory_id
