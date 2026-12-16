@@ -9,6 +9,9 @@ from reachy_mini_conversation_app.memory.dates import event_date
 
 # Non-pinned memories shown in full before the oldest overflow collapses to tag counts.
 OTHER_LIMIT = 40
+# Pinned memories shown under Important; older pins beyond this join the others,
+# so the part of the prompt that is always there stays bounded.
+IMPORTANT_LIMIT = 15
 OLDER_TAG_LIMIT = 15
 _MIN_DATE = datetime.min.replace(tzinfo=timezone.utc)
 
@@ -22,8 +25,9 @@ def render_index(memories: list[dict[str, Any]], limit: int = OTHER_LIMIT) -> st
     """Render the memory index as markdown."""
     visible = [m for m in memories if not m.get("superseded_by")]
 
-    important = [m for m in visible if m.get("pinned")]
-    others = [m for m in visible if not m.get("pinned")]
+    pinned = sorted((m for m in visible if m.get("pinned")), key=lambda m: event_date(m) or _MIN_DATE, reverse=True)
+    important = pinned[:IMPORTANT_LIMIT]
+    others = pinned[IMPORTANT_LIMIT:] + [m for m in visible if not m.get("pinned")]
 
     others.sort(key=lambda m: event_date(m) or _MIN_DATE, reverse=True)
     shown = others[: max(0, limit)]

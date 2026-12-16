@@ -540,3 +540,24 @@ def test_ids_and_tags_are_checked_strictly(tmp_path: Path) -> None:
 
     [memory] = mgr.list_memories()
     assert memory["tags"] == ["family-ties"]
+
+
+def test_important_section_is_capped(tmp_path: Path) -> None:
+    """Pins accumulate over months; the always-on part of the prompt must stay bounded."""
+    from reachy_mini_conversation_app.memory.index_renderer import IMPORTANT_LIMIT, render_index
+
+    memories = [
+        {
+            "id": f"2026-01-{i + 1:02d}_pin_{i:03x}",
+            "summary": f"pin {i}",
+            "pinned": True,
+            "tags": ["t"],
+            "sources": [f"2026-01-{i + 1:02d}_10-00.log"],
+        }
+        for i in range(IMPORTANT_LIMIT + 5)
+    ]
+    important = render_index(memories).split("## Other")[0]
+
+    assert important.count("- [") == IMPORTANT_LIMIT
+    assert f"pin {IMPORTANT_LIMIT + 4}" in important  # the newest pins stay
+    assert "pin 0" not in important

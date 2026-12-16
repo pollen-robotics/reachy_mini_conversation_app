@@ -656,7 +656,7 @@ class Dreamer:
                             text_chunks.append(chunk.get("text", ""))
                     final_text = "".join(text_chunks).strip()
                     if final_text:
-                        logger.info("[DREAM] Dreamer on %s said: %s", filename, final_text)
+                        logger.debug("[DREAM] Dreamer on %s said: %s", filename, final_text)
                     input_items.append(item_dict)
                 elif item_type == "reasoning":
                     # Reasoning models (e.g. gpt-5.x) emit a `reasoning` item before each
@@ -691,7 +691,10 @@ class Dreamer:
         except Exception as e:
             return {"error": f"invalid JSON arguments: {e}"}, False
 
-        logger.info("[DREAM] tool call: %s(%s)", name, json.dumps(args, ensure_ascii=False))
+        # Arguments hold memory text: keep them out of the normal log (journald on
+        # the robot keeps it after an erase), and show only the call at INFO.
+        logger.info("[DREAM] tool call: %s", name)
+        logger.debug("[DREAM] tool args: %s(%s)", name, json.dumps(args, ensure_ascii=False))
         handler: Callable[[dict[str, Any], DreamLogStats], dict[str, Any]] | None = getattr(
             self, f"_tool_{name}", None
         )
