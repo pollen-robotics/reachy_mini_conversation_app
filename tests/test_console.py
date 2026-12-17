@@ -1,5 +1,6 @@
 """Tests for the headless console stream."""
 
+import json
 import time
 import asyncio
 import threading
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from openai.resources.realtime.realtime import AsyncRealtimeConnection
 
 from reachy_mini.io.jsonrpc import JsonRpcError
 import reachy_mini_conversation_app.console as console_mod
@@ -639,10 +641,52 @@ async def test_startup_loop_rebuilds_handler_on_restart_request(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_personality_ops_return_hf_voices() -> None:
+async def test_personality_ops_return_hf_voices(monkeypatch: pytest.MonkeyPatch) -> None:
     """With no running loop, voices() falls back to the Hugging Face catalog."""
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
     ops = build_personality_ops(MagicMock(), lambda: None)
     assert await ops.voices() == HF_AVAILABLE_VOICES
+
+
+@pytest.mark.asyncio
+async def test_production_voices_over_rpc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Settings can audition a voice and persist a different voice for the next session."""
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
+    monkeypatch.setattr(config, "INSTANCE_PATH", tmp_path)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
+    monkeypatch.setattr(config, "PROFILE_LANGUAGES", {"hype_bot": "de"})
+    app = FastAPI()
+    robot = _rpc_robot()
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=MagicMock())
+    handler = HuggingFaceRealtimeHandler(deps)
+    socket = AsyncMock()
+    handler.connection = AsyncRealtimeConnection(socket)
+    stream = LocalStream(handler, robot, settings_app=app, instance_path=str(tmp_path))
+    stream._asyncio_loop = asyncio.get_running_loop()
+    stream._init_settings_ui_if_needed()
+
+    voices = (await asyncio.to_thread(_rpc_call, app, "voices.list"))["result"]
+    assert len(voices) == len(set(voices)) == 119
+    assert {"Aiden", "Ono_Anna", "en-clara_f", "fr-warm_f", "auto-arthur_m"} <= set(voices)
+
+    applied = await asyncio.to_thread(_rpc_call, app, "voices.apply", {"voice": "fr-warm_f"})
+    assert applied["result"]["ok"]
+    update = json.loads(socket.send.await_args.args[0])
+    assert update["type"] == "session.update"
+    assert update["session"]["audio"] == {"output": {"voice": "fr-warm_f"}}
+    assert read_profile_voice_override("hype_bot", tmp_path) is None
+
+    saved = await asyncio.to_thread(_rpc_call, app, "voices.save", {"voice": " AUTO-Arthur_M "})
+    assert saved["result"]["ok"]
+    assert read_profile_voice_override("hype_bot", tmp_path) == "auto-arthur_m"
+    session = HuggingFaceRealtimeHandler(deps)._get_session_config([])
+    assert session["audio"]["output"]["voice"] == "auto-arthur_m"
+    assert session["audio"]["input"]["transcription"]["language"] == "de"
+
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
+    assert len(await stream.get_available_voices()) == 9
+    assert HuggingFaceRealtimeHandler(deps).get_current_voice() == "Aiden"
+    assert read_profile_voice_override("hype_bot", tmp_path) == "auto-arthur_m"
 
 
 def test_personality_ops_delete_builtin_is_not_deletable() -> None:

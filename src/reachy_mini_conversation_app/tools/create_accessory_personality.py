@@ -1,5 +1,6 @@
 import re
 import logging
+from copy import deepcopy
 from typing import Any, Dict
 
 from reachy_mini_conversation_app.config import (
@@ -11,7 +12,7 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.personality import save_user_personality
 from reachy_mini_conversation_app.personality_tag import to_tag_token
-from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
+from reachy_mini_conversation_app.tools.core_tools import Tool, ToolSpec, ToolDependencies
 
 
 logger = logging.getLogger(__name__)
@@ -68,9 +69,6 @@ class CreateAccessoryPersonality(Tool):
             "voice": {
                 "type": "string",
                 "description": "TTS voice to use for this personality.",
-                # Read from the backend rather than hardcoded: a stale list would
-                # be silently rejected and every new personality would sound alike.
-                "enum": get_available_voices(),
             },
             "reuse_existing": {
                 "type": "boolean",
@@ -82,6 +80,12 @@ class CreateAccessoryPersonality(Tool):
         },
         "required": ["name"],
     }
+
+    def spec(self) -> ToolSpec:
+        """Resolve the voice choices when the session opens, since the backend can change."""
+        spec = deepcopy(super().spec())
+        spec["parameters"]["properties"]["voice"]["enum"] = get_available_voices()
+        return spec
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
         """Save the personality, then write its token to the accessory on the reader."""

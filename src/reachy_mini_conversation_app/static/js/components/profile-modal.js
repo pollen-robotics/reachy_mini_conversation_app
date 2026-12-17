@@ -215,10 +215,13 @@ function buildDialog({ isEdit, initial, voices = [] }) {
   );
 }
 
-/** Voice picker. Omitted when the backend gave us no voices to choose from. */
 function buildVoiceField({ initial, voices }) {
+  const saved = initial.usesDefaultVoice ? "" : initial.voice || "";
+  const match = voices.find((voice) => voice.toLowerCase() === saved.toLowerCase());
+  // Editing instructions in local mode must not clear a saved hosted voice.
+  if (saved && !match) voices = [...voices, saved];
   if (!voices.length) return null;
-  const selected = initial.usesDefaultVoice ? "" : initial.voice || "";
+  const selected = match || saved;
   return h(
     "label",
     { class: "modal__field" },

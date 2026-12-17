@@ -41,6 +41,19 @@ async def _call(deps: SimpleNamespace, **kwargs: object) -> dict[str, object]:
     return await tool_mod.CreateAccessoryPersonality()(deps, **kwargs)  # type: ignore[arg-type]
 
 
+def test_accessory_voice_choices_follow_backend_switches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reused tool must offer voices for the current connection mode."""
+    tool = tool_mod.CreateAccessoryPersonality()
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
+    deployed = tool.spec()
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
+    local = tool.spec()
+
+    assert "fr-confident_f" in deployed["parameters"]["properties"]["voice"]["enum"]
+    assert "fr-confident_f" not in local["parameters"]["properties"]["voice"]["enum"]
+    assert "Serena" in local["parameters"]["properties"]["voice"]["enum"]
+
+
 @pytest.mark.asyncio
 async def test_a_taken_name_is_reported_not_overwritten(instance: Path) -> None:
     """Tags carry the name: overwriting would change every accessory already linked to it."""

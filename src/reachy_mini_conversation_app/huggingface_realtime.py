@@ -510,13 +510,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if normalized_voice is not None:
             return normalized_voice
 
-        if voice:
-            logger.warning(
-                "Ignoring unsupported %s %r; expected one of %s",
-                source,
-                voice,
-                available_voices,
-            )
+        logger.warning("Ignoring unsupported %s %r, falling back to %r", source, voice, fallback)
         return fallback
 
     def _get_session_config(self, tool_specs: list[ToolSpec]) -> RealtimeSessionCreateRequestParam:
