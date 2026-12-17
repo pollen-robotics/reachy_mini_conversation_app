@@ -20,6 +20,7 @@ from google.genai.live import AsyncSession
 
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.config import (
+    GEMINI_LIVE_1_MODEL,
     config,
     set_custom_profile,
     resolve_gemini_thinking_level,
@@ -230,6 +231,8 @@ class GeminiLiveHandler(ConversationHandler):
         # Gemini 3.8 Live and later use v1alpha, take camera images inside function responses and
         # support compression and resumption.
         self._live_38_or_later = has_gemini_live_session_features(self._model)
+        # Gemini Live 1 rejects setup.history_config on BidiGenerateContent; seed initial context with turn_complete=False.
+        self._supports_history_config = self._model.strip().removeprefix("models/") != GEMINI_LIVE_1_MODEL
         # Sliding-window compression lifts the Live session-length limits, including the
         # shorter limit after an image; resumption carries the session across connections.
         self._context_compression = self._live_38_or_later
@@ -989,7 +992,9 @@ class GeminiLiveHandler(ConversationHandler):
             "output_audio_transcription": types.AudioTranscriptionConfig(),
             "tools": self._build_tool_config(tool_specs),
             "history_config": (
-                types.HistoryConfig(initial_history_in_client_content=True) if has_initial_context else None
+                types.HistoryConfig(initial_history_in_client_content=True)
+                if has_initial_context and self._supports_history_config
+                else None
             ),
         }
         if self._extended_thinking:
@@ -1234,7 +1239,10 @@ class GeminiLiveHandler(ConversationHandler):
                 if self._reconnect_requested:
                     raise _IntentionalReconnect
                 raise asyncio.CancelledError
-            await session.send_client_content(turns=initial_context, turn_complete=True)
+            await session.send_client_content(
+                turns=initial_context,
+                turn_complete=self._supports_history_config,
+            )
             if self._memory_lifecycle_prepared and not self._memory_context_is_current():
                 self._memory_invalidated = True
                 raise RuntimeError("Gemini Live memory context changed after context seed")
@@ -1457,7 +1465,7 @@ class GeminiLiveHandler(ConversationHandler):
                     self._context_gate = None
                     if self._shutdown_requested:
                         raise asyncio.CancelledError
-                    if not self.get_initial_context():
+                    if not self.get_initial_context() and self._supports_history_config:
                         # The session was set up expecting history first; never leave that slot empty.
                         self.set_initial_context(_EMPTY_INITIAL_CONTEXT)
                 if not rotated:

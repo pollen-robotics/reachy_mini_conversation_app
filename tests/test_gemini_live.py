@@ -456,6 +456,30 @@ def test_build_session_config_uses_initial_history_for_local_context(gemini_conf
     assert "JSON-encoded text" not in instruction
 
 
+@pytest.mark.asyncio
+async def test_gemini_live_1_omits_history_config_and_seeds_context_with_turn_complete_false(
+    gemini_config, deps, monkeypatch
+) -> None:
+    """Gemini Live 1 rejects setup.history_config on BidiGenerateContent and seeds context with turn_complete=False."""
+    monkeypatch.setattr(config, "GEMINI_LIVE_MODEL", "gemini-live-1")
+    monkeypatch.setattr(config, "GEMINI_THINKING_LEVEL", None)
+    session = FakeSession()
+    session.events.put_nowait(types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="0s")))
+    client = FakeClient(session)
+    handler = build_handler(deps, client)
+    handler.set_initial_context("Earlier: talking about the lights.")
+
+    await handler.start_up()
+    assert client.aio.live.config is not None
+    assert client.aio.live.config.history_config is None
+    assert len(session.client_contents) == 1
+    assert session.client_contents[0]["turn_complete"] is False
+    content = session.client_contents[0]["turns"]
+    assert isinstance(content, types.Content) and content.parts is not None
+    assert [part.text for part in content.parts] == ["Earlier: talking about the lights."]
+    await handler.shutdown()
+
+
 def test_build_session_config_omits_empty_local_context_wrapper(gemini_config, deps) -> None:
     """An empty local context leaves the ordinary provider prompt unchanged."""
     handler = build_handler(deps)
