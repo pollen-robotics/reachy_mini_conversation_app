@@ -4417,6 +4417,96 @@ async def test_a_request_for_the_conversation_reaches_gemini_as_audio_with_the_t
 
 
 @pytest.mark.asyncio
+async def test_audio_request_falls_back_to_local_text_when_provider_hears_no_speech() -> None:
+    """When post-wake audio has no speech (command straddled wake), fall back to post-name text without leaking lead-in audio."""
+
+    async def quick(_text: str) -> _QuickReply | None:
+        return None  # goes to the conversation
+
+    async def transcribe_request(_frame: AudioFrame) -> str:
+        return "Richie, lights."
+
+    async def check_name(_frame: AudioFrame) -> str:
+        return "Richie"
+
+    processor = _processor_with_open_wake_segment("Reachy")
+    handler = FakeHandler()
+    runtime = HybridRuntime(
+        lambda: handler,
+        context_processor=processor,
+        local_processing_close_callback=processor.close,
+        quick_commands=quick,
+        request_transcriber=transcribe_request,
+        name_check_transcriber=check_name,
+        wake_followup_timeout_s=0.2,
+    )
+    runtime._AUDIO_REQUEST_TEXT_FALLBACK_S = 0.05
+    lead_in = np.full(4_800, 4_200, dtype=np.int16)
+    runtime._wake_name_audio = (16_000, lead_in)
+    runtime.set_capture_barrier_provider(lambda: 1)
+    try:
+        activation = asyncio.create_task(runtime.activate("acoustic_wake"))
+        await wait_until(lambda: runtime.mode is RuntimeMode.LOCAL_COMMAND)
+        blip = np.full(1_600, 2_000, dtype=np.int16)
+        silence = np.zeros(1_600, dtype=np.int16)
+        for sequence, audio in enumerate([blip] * 2 + [silence] * 10, start=2):
+            await runtime.handle_frame((16_000, audio), capture_sequence=sequence)
+        assert await asyncio.wait_for(activation, timeout=5.0)
+        await handler.started.wait()
+        handler.set_connected(True)
+        await wait_until(lambda: len(handler.receive_frames) == 12)
+        await asyncio.sleep(0.1)
+        assert handler.say_texts == ["lights."]
+
+        # Privacy boundary preserved: pre-wake lead-in audio (4200) is never sent to Gemini.
+        sent = np.concatenate([frame[1].ravel() for frame in handler.receive_frames])
+        assert 4_200 not in set(sent.tolist())
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_audio_request_text_fallback_cancels_when_provider_hears_speech() -> None:
+    """When Gemini hears the post-wake audio and reports activity, the local text fallback is cancelled."""
+
+    async def quick(_text: str) -> _QuickReply | None:
+        return None
+
+    async def transcribe_request(_frame: AudioFrame) -> str:
+        return "Start the music."
+
+    processor = _processor_with_open_wake_segment("Reachy")
+    handler = FakeHandler()
+    runtime = HybridRuntime(
+        lambda: handler,
+        context_processor=processor,
+        local_processing_close_callback=processor.close,
+        quick_commands=quick,
+        request_transcriber=transcribe_request,
+        wake_followup_timeout_s=0.2,
+    )
+    runtime._AUDIO_REQUEST_TEXT_FALLBACK_S = 0.08
+    runtime.set_capture_barrier_provider(lambda: 1)
+    try:
+        activation = asyncio.create_task(runtime.activate("acoustic_wake"))
+        await wait_until(lambda: runtime.mode is RuntimeMode.LOCAL_COMMAND)
+        speech = np.full(1_600, 3_000, dtype=np.int16)
+        silence = np.zeros(1_600, dtype=np.int16)
+        for sequence, audio in enumerate([speech] * 4 + [silence] * 10, start=2):
+            await runtime.handle_frame((16_000, audio), capture_sequence=sequence)
+        assert await asyncio.wait_for(activation, timeout=5.0)
+        await handler.started.wait()
+        handler.set_connected(True)
+        await wait_until(lambda: len(handler.receive_frames) == 14)
+        # Provider heard the audio and started a turn before the fallback window elapsed.
+        handler._mark_activity("input_audio_buffer_speech_started")
+        await asyncio.sleep(0.15)
+        assert handler.say_texts == []
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_request_clip_keeps_audio_captured_before_activation_caught_up() -> None:
     """On a busy Mac the wake is detected late; audio up to the barrier still belongs to the request ("Prende ...")."""
     clips: list[float] = []

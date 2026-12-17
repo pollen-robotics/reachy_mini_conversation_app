@@ -475,6 +475,9 @@ class HybridRuntime:
     _REQUEST_CLIP_SHIFT_RAD = math.radians(45.0)
     _REQUEST_CLIP_SHIFT_HOLD_S = 0.4
     _REQUEST_CLIP_SHIFT_WINDOW_S = 0.5
+    # If Gemini hears no speech in the post-wake audio after flushing (e.g. a short command straddled the
+    # wake fire so only post-wake silence/motor noise reached Gemini), fall back to the local request text.
+    _AUDIO_REQUEST_TEXT_FALLBACK_S = 2.5
     # A game answer the cloud model has not heard in this long is heard by the local model instead.
     _GAME_STT_TIMEOUT_S = 3.5
     # A voice message (record_message): wait this long for speech after the beep, end it after this much
@@ -841,6 +844,8 @@ class HybridRuntime:
         self._postactivation_flush_task: asyncio.Task[None] | None = None
         self._activation_text_task: asyncio.Task[None] | None = None
         self._pending_activation_text: tuple[int, str] | None = None
+        self._audio_request_fallback_task: asyncio.Task[None] | None = None
+        self._audio_request_fallback_text: tuple[int, str] | None = None
         self._postactivation_frames_dropped = 0
         # Frames dropped since the queue was last cleared: one warning each time it fills, a total when cleared.
         self._postactivation_drop_burst = 0
@@ -1988,6 +1993,9 @@ class HybridRuntime:
                     self._playback_until = 0.0
                     self._pending_activation_text = (
                         (generation, addressed_text) if addressed_text and not request_in_audio else None
+                    )
+                    self._audio_request_fallback_text = (
+                        (generation, addressed_text) if addressed_text and request_in_audio else None
                     )
                 self._transition(RuntimeMode.CLOUD_CONVERSATION, "activation_ready")
                 self._notify_cloud_session(True)
@@ -3428,6 +3436,7 @@ class HybridRuntime:
     def _on_handler_activity(self, handler: ConversationHandler, generation: int, reason: str) -> None:
         if not self._is_current_handler(handler, generation):
             return
+        fallback_task: asyncio.Task[None] | None = None
         with self._lifecycle_lock:
             if reason in self._SPEECH_STARTED_REASONS:
                 self._user_speaking = True
@@ -3435,6 +3444,12 @@ class HybridRuntime:
             elif reason in self._SPEECH_STOPPED_REASONS:
                 self._user_speaking = False
             self._last_conversation_activity = self._clock()
+            if self._audio_request_fallback_text is not None and self._audio_request_fallback_text[0] == generation:
+                self._audio_request_fallback_text = None
+                fallback_task = self._audio_request_fallback_task
+                self._audio_request_fallback_task = None
+        if fallback_task is not None and not fallback_task.done():
+            fallback_task.cancel()
         observer = self._activity_observer
         if observer is not None:
             try:
@@ -3643,12 +3658,20 @@ class HybridRuntime:
                     self._postactivation_flush_task = None
 
     async def _flush_postactivation_locked(self, handler: ConversationHandler, generation: int) -> None:
+        fallback_text: str | None = None
         while True:
             with self._lifecycle_lock:
                 if not self._is_current_handler(handler, generation) or not self._connection_ready:
                     return
                 if not self._postactivation_frames:
-                    return
+                    pending = self._audio_request_fallback_text
+                    if (
+                        pending is not None
+                        and pending[0] == generation
+                        and (self._audio_request_fallback_task is None or self._audio_request_fallback_task.done())
+                    ):
+                        fallback_text = pending[1]
+                    break
                 _, queued_frame = self._postactivation_frames.popleft()
                 self._postactivation_seconds -= self._frame_duration(queued_frame)
             try:
@@ -3661,6 +3684,50 @@ class HybridRuntime:
                 self._clear_postactivation_queue()
                 await self._deactivate_cloud("provider_receive_failed")
                 return
+        if fallback_text is not None:
+            self._schedule_audio_request_fallback(handler, generation, fallback_text)
+
+    def _schedule_audio_request_fallback(self, handler: ConversationHandler, generation: int, text: str) -> None:
+        with self._lifecycle_lock:
+            if (
+                not self._is_current_handler(handler, generation)
+                or self._audio_request_fallback_text != (generation, text)
+                or (self._audio_request_fallback_task is not None and not self._audio_request_fallback_task.done())
+            ):
+                return
+            self._audio_request_fallback_task = asyncio.create_task(
+                self._run_audio_request_fallback(handler, generation, text),
+                name=f"hybrid-audio-fallback-{generation}",
+            )
+
+    async def _run_audio_request_fallback(self, handler: ConversationHandler, generation: int, text: str) -> None:
+        current_task = asyncio.current_task()
+        try:
+            await asyncio.sleep(self._AUDIO_REQUEST_TEXT_FALLBACK_S)
+            with self._lifecycle_lock:
+                if (
+                    not self._is_current_handler(handler, generation)
+                    or not self._connection_ready
+                    or self._audio_request_fallback_text != (generation, text)
+                ):
+                    return
+                self._audio_request_fallback_text = None
+            logger.info("No provider speech heard after post-wake audio flush; sending local request text")
+            async with self._provider_call_lock:
+                if not self._is_current_handler(handler, generation) or not self._connection_ready:
+                    return
+                try:
+                    await handler.say(text)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    logger.warning("Hybrid audio-request text fallback failed: %s", type(error).__name__)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            with self._lifecycle_lock:
+                if self._audio_request_fallback_task is current_task:
+                    self._audio_request_fallback_task = None
 
     def _observe_acoustic_ack_frame(self, frame: AudioFrame, generation: int) -> None:
         """Record local speech evidence while a bare acoustic acknowledgment is pending."""
@@ -4498,8 +4565,10 @@ class HybridRuntime:
                 self._inactivity_task = None
                 self._postactivation_flush_task = None
                 self._activation_text_task = None
+                self._audio_request_fallback_task = None
                 self._acoustic_ack_task = None
                 self._pending_activation_text = None
+                self._audio_request_fallback_text = None
                 self._pending_acoustic_ack_generation = None
                 self._postactivation_speech_observed = False
                 self._connection_ready = False
@@ -4580,6 +4649,7 @@ class HybridRuntime:
                         self._inactivity_task,
                         self._postactivation_flush_task,
                         self._activation_text_task,
+                        self._audio_request_fallback_task,
                         self._acoustic_ack_task,
                         self._addressee_task,
                     )
@@ -4590,10 +4660,12 @@ class HybridRuntime:
                     self._inactivity_task = None
                     self._postactivation_flush_task = None
                     self._activation_text_task = None
+                    self._audio_request_fallback_task = None
                     self._acoustic_ack_task = None
                     self._addressee_task = None
                     self._close_requested = None
                     self._pending_activation_text = None
+                    self._audio_request_fallback_text = None
                     self._pending_acoustic_ack_generation = None
                     self._postactivation_speech_observed = False
                     self._connection_ready = False

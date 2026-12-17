@@ -97,8 +97,12 @@ wake:
 - The same request then went to Gemini as the text "Start the music." sent as the user's turn. The
   clip's audio had been dropped "so it is not heard twice", so Gemini resumed the music and only paused
   it when the user corrected it. Now, when a clip's request goes to the conversation, the clip's audio
-  (including what was captured before activation) is what Gemini hears. The local text goes in the
-  starting context as a hint that may be wrong. Checked against Gemini Live with a wrong hint ("Start
+  (including what was captured before activation, never the pre-wake lead-in) is what Gemini hears. The
+  local text goes in the starting context as a hint that may be wrong; if Gemini reports zero activity
+  for 2.5 s after the queued post-wake audio finishes flushing (e.g. a short command straddled the wake
+  fire so only post-wake silence/motor noise reached Gemini, 2026-12-17), the runtime falls back to
+  sending the post-name local text via `handler.say()` (`test_audio_request_falls_back_to_local_text_when_provider_hears_no_speech`,
+  `test_audio_request_text_fallback_cancels_when_provider_hears_speech`). Checked against Gemini Live with a wrong hint ("Start
   the music.") and recorded "stop the music": the old way resumed, the new way paused, also with music
   and singing mixed in. First audio comes about 0.7 s later than with text (1.3–1.9 s after the
   request audio instead of 0.7–0.9 s); the tool call came at the same time or earlier. A transcript
