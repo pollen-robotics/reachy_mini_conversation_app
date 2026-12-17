@@ -1233,6 +1233,7 @@ def run(
             thinking_observer=lambda thinking: (
                 movement_manager.start_thinking() if thinking else movement_manager.stop_thinking()
             ),
+            speaker_direction=speaker_direction.recent_speech_yaw if speaker_direction is not None else None,
             prewarm_connection=config.HYBRID_EARLY_CONNECT_ENABLED,
             wake_followup_timeout_s=config.LOCAL_WAKE_FOLLOWUP_TIMEOUT_SECONDS,
         )

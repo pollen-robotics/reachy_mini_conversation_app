@@ -1,7 +1,7 @@
 # Feature: quick commands (everyday requests without the cloud conversation)
 
 - Status: `in-progress` (built, unit-tested, components checked live; not yet tried by voice)
-- Last updated: 2026-10-18
+- Last updated: 2026-12-17
 
 ## Overview
 
@@ -68,7 +68,9 @@ wake:
 - Spotify is lowered at once (as a smart speaker does), not only when Gemini connects, and restored
   after a quick command.
 - Everything said after the name is recorded as one clip from the post-wake audio until 0.8 s of
-  silence (up to 8 s) and transcribed by `LOCAL_STT_REQUEST_MODEL` (whisper-large-v3-turbo, loaded
+  silence, a sustained ≥45° DoA speaker-direction shift held for 0.4 s after ≥0.8 s of speech
+  (trims trailing audio when another person across the room starts talking), or up to 8 s, and
+  transcribed by `LOCAL_STT_REQUEST_MODEL` (whisper-large-v3-turbo, loaded
   by the launcher next to whisper-small). That text drives quick commands. If the request goes to
   Gemini, Gemini hears the clip's audio and gets the text only as a hint (see 2026-10-19 below).
   Measured: turbo heard "Reachy, ¿qué hora es?" correctly where small gave "¿Real si que hora es?",
@@ -104,8 +106,10 @@ wake:
 
 ## Implementation
 
-- `quick_commands.py`: `parse()` (pure; normalized text, politeness stripped, at most 14 words, whole
-  utterance must match) and `QuickCommands.handle()` (runs a match; `None` means "use the
+- `quick_commands.py`: `parse()` (pure; normalized text, politeness stripped, at most 14 words;
+  also accepts a complete first sentence for instant home/media commands—`power`, `brightness`,
+  `color`, `volume`, `open_app`, `pause`, `stop`, `resume`, `next`—when trailing background chatter
+  follows a sentence boundary without negating or continuing the request) and `QuickCommands.handle()` (runs a match; `None` means "use the
   conversation"). Spanish and Portuguese share verbs ("apaga"); the rest of the sentence decides.
   Misspelled wake words ("Richie") are handled by the runtime's wake pattern.
 - `local_speech.py`: `LocalSpeech.stream()` streams Gemini TTS (`LOCAL_SPEECH_MODEL`, default

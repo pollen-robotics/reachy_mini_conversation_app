@@ -108,6 +108,11 @@ _VIDEO_GUIDANCE: Final[str] = (
 # Idle moves are chosen locally (idle_policy) and Gemini never gets an idle turn, so this tool only gave the
 # model a way to skip answering: on plain Gemini 3.8 Live it called it six times while children talked to it.
 _LOCAL_ONLY_TOOLS: Final[tuple[str, ...]] = ("idle_do_nothing",)
+# Fast side-effect home/media tools: once dispatched, let them finish locally even if background speech
+# triggers a server-side tool_call_cancellation (the stale response is still dropped).
+_COMMIT_ON_START_TOOLS: Final[frozenset[str]] = frozenset({"home_lights", "tv", "timer", "spotify_control"})
+# Server-side VAD for Gemini 3.8 Live and later: resist distant/background speech starting or holding a turn.
+_GEMINI_VAD_SILENCE_MS: Final[int] = 600
 _LOCAL_BARGE_IN_OUTPUT_WINDOW_S: Final[float] = 1.0
 _LOCAL_BARGE_IN_OUTPUT_RMS_THRESHOLD: Final[float] = 104.0
 # If Reachy stays silent this long after the user stops talking (thinking or running a tool),
@@ -997,6 +1002,14 @@ class GeminiLiveHandler(ConversationHandler):
                 else None
             ),
         }
+        if self._live_38_or_later:
+            session_options["realtime_input_config"] = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                    silence_duration_ms=_GEMINI_VAD_SILENCE_MS,
+                ),
+            )
         if self._extended_thinking:
             thinking_level = self._thinking_level
             if thinking_level is not None:
@@ -2101,7 +2114,7 @@ class GeminiLiveHandler(ConversationHandler):
             self._cancelled_tool_call_ids.add(call_id)
             self._cancel_deadline_task(self._tool_timeout_tasks.pop(call_id, None))
             tool_id = self._tool_ids_by_call_id.pop(call_id, None)
-            self._tool_name_by_call_id.pop(call_id, None)
+            tool_name = self._tool_name_by_call_id.pop(call_id, None)
             self._in_flight_tool_calls.discard(call_id)
             batch_id = self._tool_batch_by_call_id.pop(call_id, None)
             self._tool_results_by_call_id.pop(call_id, None)
@@ -2130,6 +2143,9 @@ class GeminiLiveHandler(ConversationHandler):
                             self._completed_tool_call_ids.add(batch_id_value)
                         self._tool_batch_call_ids.pop(batch_id, None)
             if tool_id is not None:
+                if not self._extended_thinking and tool_name in _COMMIT_ON_START_TOOLS:
+                    logger.info("Letting committed Gemini tool %s finish after cancellation id=%s", tool_name, call_id)
+                    continue
                 try:
                     if self._extended_thinking:
                         contained = await self.tool_manager.cancel_tool_and_wait(

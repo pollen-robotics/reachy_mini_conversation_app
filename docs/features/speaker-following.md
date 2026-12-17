@@ -1,7 +1,7 @@
 # Feature: Speaker following
 
 - Status: `in-progress`
-- Last updated: 2026-10-29
+- Last updated: 2026-12-17
 - Plan: none; requested directly (Reachy "stares at the abyss" instead of the person talking).
 
 ## Overview
@@ -77,7 +77,7 @@ the gaze in `_get_primary_pose` before the speaking anchor is applied.
 | DoA sampling | `src/reachy_mini_conversation_app/speaker_direction.py` | `SpeakerDirection(daemon_url, head_yaw=...).start()/stop()/recent_speech_yaw()`; DoA 0 = left, π/2 = front, π = right → yaw `π/2 − angle` relative to the head (the mic array is in the head, next to the camera), clamped to ±90°, then added to the head's room yaw at the moment of the reading and clamped to ±150°. |
 | Turning and gaze | `src/reachy_mini_conversation_app/moves.py` | `MovementManager(robot, speaker_direction=...)`, `turn_toward_speaker()`, `set_conversation_active(bool)`, `GazeTurnMove`, `BreathingMove(base_yaw=...)`. All state changes run on the worker thread. |
 | Own voice | `SpeakerDirection.own_voice_until`, `LocalStream.playback_until()` | When the speech handed to the speaker ends (monotonic, both output paths; a barge-in flush ends it now); set in `main.py` once the stream exists. |
-| Wiring | `src/reachy_mini_conversation_app/main.py` | Builds `SpeakerDirection` from the robot client's host/port; wake acknowledgement also turns; `on_cloud_session` calls `set_conversation_active`. |
+| Wiring | `src/reachy_mini_conversation_app/main.py` | Builds `SpeakerDirection` from the robot client's host/port; wake acknowledgement also turns; `on_cloud_session` calls `set_conversation_active`; passes `recent_speech_yaw` into `HybridRuntime` so wake request clips can end early when sound shifts ≥45° to another speaker (`test_request_clip_ends_early_and_trims_when_speaker_direction_shifts`). |
 | Config | `SPEAKER_FOLLOWING_ENABLED` | Default `1`. |
 
 ## Extension guide

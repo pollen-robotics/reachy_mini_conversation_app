@@ -4323,6 +4323,60 @@ async def test_a_request_cut_off_mid_sentence_goes_to_gemini_when_its_command_ne
 
 
 @pytest.mark.asyncio
+async def test_request_clip_ends_early_and_trims_when_speaker_direction_shifts() -> None:
+    """Another speaker at a different room angle ends the wake clip early instead of waiting for silence."""
+    import math
+
+    recorded_samples: list[int] = []
+    handled: list[str] = []
+    yaw = {"value": 0.0}
+
+    async def quick(text: str) -> _QuickReply | None:
+        handled.append(text)
+        return _QuickReply(None)
+
+    async def transcribe_request(frame: AudioFrame) -> str:
+        recorded_samples.append(frame[1].size)
+        return "Enciende las luces."
+
+    processor = _processor_with_open_wake_segment("Reachy")
+    handler = FakeHandler()
+    runtime = HybridRuntime(
+        lambda: handler,
+        context_processor=processor,
+        local_processing_close_callback=processor.close,
+        quick_commands=quick,
+        request_transcriber=transcribe_request,
+        speaker_direction=lambda _window_s: yaw["value"],
+        wake_followup_timeout_s=0.2,
+    )
+    runtime._REQUEST_CLIP_MAX_S = 6.0
+    runtime._REQUEST_CLIP_SHIFT_MIN_SPEECH_S = 0.15
+    runtime._REQUEST_CLIP_SHIFT_HOLD_S = 0.12
+    runtime.set_capture_barrier_provider(lambda: 1)
+    try:
+        activation = asyncio.create_task(runtime.activate("acoustic_wake"))
+        await wait_until(lambda: runtime.mode is RuntimeMode.LOCAL_COMMAND)
+        speech = np.full(1_600, 3_000, dtype=np.int16)
+        sequence = 2
+        started = asyncio.get_running_loop().time()
+        while not activation.done():
+            if asyncio.get_running_loop().time() - started >= 0.2:
+                yaw["value"] = math.radians(60.0)
+            await runtime.handle_frame((16_000, speech), capture_sequence=sequence)
+            sequence += 1
+            await asyncio.sleep(0.02)
+        assert await asyncio.wait_for(activation, timeout=2.0)
+        assert not handler.started.is_set()
+        assert handled == ["Enciende las luces."]
+        assert runtime._request_clip_cut_off is False
+        # Trimmed before the shifted frames accumulated: well under the 6 s cap.
+        assert recorded_samples and recorded_samples[0] < 16_000 * 1.5
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_a_request_for_the_conversation_reaches_gemini_as_audio_with_the_text_as_a_hint() -> None:
     """Gemini hears the request itself; a misheard local text ("Start" for "stop") is only a hint."""
 

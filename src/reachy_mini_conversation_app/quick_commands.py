@@ -581,21 +581,58 @@ def _writing_text(text: str) -> str | None:
     return " ".join(written.split())
 
 
+# Instant commands that still count on a complete first sentence when background speech trails behind.
+_FIRST_SENTENCE_KINDS: Final[frozenset[str]] = frozenset(
+    {"pause", "stop", "resume", "next", "volume", "power", "brightness", "color", "open_app"}
+)
+# Words starting a second sentence that modify, negate, or add to the first (leave those to the conversation).
+_TRAILING_CONTINUATION: Final[frozenset[str]] = frozenset(
+    {
+        "actually",
+        "also",
+        "and",
+        "but",
+        "except",
+        "no",
+        "or",
+        "sorry",
+        "wait",
+        "espera",
+        "mejor",
+        "o",
+        "perdon",
+        "pero",
+        "tambien",
+        "y",
+        "anche",
+        "aspetta",
+        "e",
+        "ma",
+        "scusa",
+        "desculpa",
+        "mas",
+        "tambem",
+    }
+)
+
+
 def parse(text: str) -> QuickCommand | None:
     """Recognize one everyday command in ``text`` (the request after the wake word), or return None."""
-    found = _parse(text)
-    if found is not None:
-        return found
-    # "Stop. Oké, graag.": music heard as words after a stop (2026-10-30). Only stopping counts on its
-    # first sentence alone, and not when the rest takes it back ("stop. no, keep playing").
+    # Check for a trailing second sentence before _parse() strips punctuation: otherwise greedy targets
+    # ("Enciende las luces. Oye Enzo ven a comer.") swallow background chatter into the device name.
     parts = _SENTENCE_END.split(text.strip(), maxsplit=1)
-    if len(parts) < 2:
-        return None
-    rest = normalize(parts[1]).split()
-    if not rest or rest[0] == "no" or any(word in _NEGATIONS for word in rest):
-        return None
-    head = _parse(parts[0])
-    return head if head is not None and head.kind in ("pause", "stop") else None
+    if len(parts) >= 2:
+        rest = normalize(parts[1]).split()
+        if rest:
+            if rest[0] in _TRAILING_CONTINUATION or any(word in _NEGATIONS for word in rest):
+                return None
+            head = _parse(parts[0])
+            if head is not None and head.kind in _FIRST_SENTENCE_KINDS:
+                return head
+            if not strip_politeness(normalize(parts[0])):
+                return _parse(parts[1])
+            return None
+    return _parse(text)
 
 
 def _parse(text: str) -> QuickCommand | None:

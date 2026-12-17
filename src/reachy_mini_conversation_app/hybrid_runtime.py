@@ -470,6 +470,11 @@ class HybridRuntime:
     _REQUEST_CLIP_SILENCE_S = 0.8
     _REQUEST_CLIP_MAX_S = 8.0
     _REQUEST_CLIP_STT_TIMEOUT_S = 6.0
+    # End the request clip early if sound shifts to a different room angle (another person talking nearby).
+    _REQUEST_CLIP_SHIFT_MIN_SPEECH_S = 0.8
+    _REQUEST_CLIP_SHIFT_RAD = math.radians(45.0)
+    _REQUEST_CLIP_SHIFT_HOLD_S = 0.4
+    _REQUEST_CLIP_SHIFT_WINDOW_S = 0.5
     # A game answer the cloud model has not heard in this long is heard by the local model instead.
     _GAME_STT_TIMEOUT_S = 3.5
     # A voice message (record_message): wait this long for speech after the beep, end it after this much
@@ -635,6 +640,7 @@ class HybridRuntime:
         game_transcriber: GameTranscriber | None = None,
         listening_observer: Callable[[bool], Awaitable[None]] | None = None,
         thinking_observer: Callable[[bool], None] | None = None,
+        speaker_direction: Callable[[float], float | None] | None = None,
         prewarm_connection: bool = False,
         wake_followup_timeout_s: float = DEFAULT_LOCAL_WAKE_FOLLOWUP_TIMEOUT_SECONDS,
         start_asleep: bool = False,
@@ -737,6 +743,8 @@ class HybridRuntime:
         # Told True when the speaker stops and the request is in (Reachy shows he is working on it) and False
         # when the activation ends without a conversation; Gemini's own turns drive it inside a conversation.
         self._thinking_observer = thinking_observer
+        # Room-yaw callback from SpeakerDirection.recent_speech_yaw (None when DoA is unavailable).
+        self._speaker_direction = speaker_direction
         # Connect to the provider while the request is still being transcribed (handlers with hold_context).
         self._prewarm_connection = prewarm_connection
         self._prewarm_tasks: set[asyncio.Task[None]] = set()
@@ -2128,6 +2136,10 @@ class HybridRuntime:
         silence_s = 0.0
         index = 0
         vad = self._request_clip_vad
+        anchor_yaw = self._read_speaker_direction(1.5) if not game else None
+        shift_started_at: float | None = None
+        shift_frame_index: int | None = None
+        trim_to_index: int | None = None
         while True:
             await asyncio.sleep(0.05)
             if self._request_clip is None or not self._quick_generation_current(generation):
@@ -2145,6 +2157,8 @@ class HybridRuntime:
                     silence_s = 0.0
                     if speech_started_at is None:
                         speech_started_at = loop.time()
+                        if not game and anchor_yaw is None:
+                            anchor_yaw = self._read_speaker_direction(1.5)
                 elif speech_started_at is not None:
                     silence_s += duration
             index = len(clip)
@@ -2156,10 +2170,32 @@ class HybridRuntime:
                 continue
             if silence_s >= self._REQUEST_CLIP_SILENCE_S:
                 break
+            if (
+                not game
+                and anchor_yaw is not None
+                and now - speech_started_at >= self._REQUEST_CLIP_SHIFT_MIN_SPEECH_S
+            ):
+                current_yaw = self._read_speaker_direction(self._REQUEST_CLIP_SHIFT_WINDOW_S)
+                if current_yaw is not None and abs(current_yaw - anchor_yaw) >= self._REQUEST_CLIP_SHIFT_RAD:
+                    if shift_started_at is None:
+                        shift_started_at = now
+                        shift_frame_index = index
+                    elif now - shift_started_at >= self._REQUEST_CLIP_SHIFT_HOLD_S:
+                        trim_to_index = shift_frame_index
+                        logger.info(
+                            "Request clip ended on speaker direction shift delta_deg=%.0f",
+                            math.degrees(abs(current_yaw - anchor_yaw)),
+                        )
+                        break
+                else:
+                    shift_started_at = None
+                    shift_frame_index = None
             if now - speech_started_at > self._REQUEST_CLIP_MAX_S:
                 self._request_clip_cut_off = True
                 break
         frames = self._request_clip_frames()
+        if trim_to_index is not None and 0 < trim_to_index < len(frames):
+            frames = frames[:trim_to_index]
         if not frames:
             return ""
         self._request_clip_spoke = True
@@ -2193,6 +2229,15 @@ class HybridRuntime:
             logger.info("Request clip text: %r", text)
         self._note_wake(wake_event, request_chars=len(text.strip()), cut_off=self._request_clip_cut_off)
         return text if isinstance(text, str) else ""
+
+    def _read_speaker_direction(self, window_s: float) -> float | None:
+        if self._speaker_direction is None:
+            return None
+        try:
+            return self._speaker_direction(window_s)
+        except Exception as error:
+            logger.debug("Speaker direction read failed: %s", type(error).__name__)
+            return None
 
     def set_answer_hints(self, words: Sequence[str]) -> None:
         """Set the words a game's answers are likely to be (its board, its names); empty when no game runs."""

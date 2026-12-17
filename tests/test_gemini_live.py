@@ -385,6 +385,12 @@ def test_plain_live_session_config_has_blocking_tools_and_capped_compression(
     assert session_config.context_window_compression.trigger_tokens == 32_000
     assert session_config.context_window_compression.sliding_window is not None
     assert session_config.context_window_compression.sliding_window.target_tokens == 16_000
+    assert session_config.realtime_input_config is not None
+    vad = session_config.realtime_input_config.automatic_activity_detection
+    assert vad is not None
+    assert vad.start_of_speech_sensitivity == types.StartSensitivity.START_SENSITIVITY_LOW
+    assert vad.end_of_speech_sensitivity == types.EndSensitivity.END_SENSITIVITY_HIGH
+    assert vad.silence_duration_ms == 600
 
 
 @pytest.mark.asyncio
@@ -2331,6 +2337,55 @@ async def test_tool_call_uses_shared_manager_and_cancellation(gemini_config, dep
     assert routine.tool_name == "camera"
     assert routine.args_json_str == '{"question": "what is here?"}'
     cancel_tool.assert_awaited_once_with("camera-call-1")
+
+
+@pytest.mark.asyncio
+async def test_tool_cancellation_lets_committed_home_tool_finish_and_drops_stale_response(
+    gemini_config, deps, monkeypatch
+) -> None:
+    """Fast home-control tools keep running on background barge-in cancellation, while stale responses stay dropped."""
+    monkeypatch.setattr(config, "GEMINI_LIVE_MODEL", "gemini-live-1")
+    monkeypatch.setattr(config, "GEMINI_THINKING_LEVEL", None)
+    session = FakeSession()
+    handler = build_handler(deps)
+    activate_session(handler, session)
+
+    start_tool = AsyncMock(
+        return_value=SimpleNamespace(tool_id="home_lights-call-lights"),
+    )
+    cancel_tool = AsyncMock(return_value=True)
+    monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
+    monkeypatch.setattr(type(handler.tool_manager), "cancel_tool", cancel_tool)
+    call = types.FunctionCall(id="call-lights", name="home_lights", args={"action": "on", "target": "living room"})
+
+    await handler._handle_server_message(
+        types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[call])),
+        session,
+        1,
+    )
+    await handler._handle_server_message(
+        types.LiveServerMessage(tool_call_cancellation=types.LiveServerToolCallCancellation(ids=["call-lights"])),
+        session,
+        1,
+    )
+
+    start_tool.assert_awaited_once()
+    cancel_tool.assert_not_awaited()
+    assert not handler.tools_running
+
+    # When the tool finishes locally, its response is dropped instead of replying to a cancelled call ID.
+    await handler._handle_tool_result(
+        ToolNotification(
+            id="call-lights",
+            tool_name="home_lights",
+            is_idle_tool_call=False,
+            status=ToolState.COMPLETED,
+            result={"status": "ok"},
+        ),
+        session,
+        1,
+    )
+    assert session.tool_responses == []
 
 
 @pytest.mark.asyncio
