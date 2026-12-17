@@ -353,11 +353,11 @@ def test_extended_thinking_session_config_enables_resumption_and_compression(gem
     assert resumed_config.session_resumption.handle == "resume-handle"
 
 
-@pytest.mark.parametrize("model", ["gemini-3.8-live", "gemini-4-live"])
+@pytest.mark.parametrize("model", ["gemini-3.8-live", "gemini-4-live", "gemini-live-1"])
 def test_plain_live_session_config_has_blocking_tools_and_capped_compression(
     gemini_config, deps, monkeypatch, model
 ) -> None:
-    """Plain Gemini 3.8 Live and 4 Live get compression and resumption, synchronous tools and no thinking level."""
+    """Plain Gemini 3.8 Live, 4 Live and Live 1 get compression, resumption, blocking tools and no thinking level."""
     monkeypatch.setattr(config, "GEMINI_LIVE_MODEL", model)
     monkeypatch.setattr(config, "GEMINI_THINKING_LEVEL", None)
     monkeypatch.setattr(config, "GEMINI_CONTEXT_TRIGGER_TOKENS", 32_000, raising=False)
@@ -388,9 +388,10 @@ def test_plain_live_session_config_has_blocking_tools_and_capped_compression(
 
 
 @pytest.mark.asyncio
-async def test_plain_38_live_client_uses_v1alpha(gemini_config, deps, monkeypatch) -> None:
-    """Both Gemini 3.8 Live models are served over the v1alpha transport."""
-    monkeypatch.setattr(config, "GEMINI_LIVE_MODEL", "gemini-3.8-live")
+@pytest.mark.parametrize("model", ["gemini-3.8-live", "gemini-live-1"])
+async def test_plain_38_live_client_uses_v1alpha(gemini_config, deps, monkeypatch, model) -> None:
+    """Gemini 3.8 Live and later models are served over the v1alpha transport."""
+    monkeypatch.setattr(config, "GEMINI_LIVE_MODEL", model)
     monkeypatch.setattr(config, "GEMINI_THINKING_LEVEL", None)
     created: list[dict[str, object]] = []
     monkeypatch.setattr(gemini_live.genai, "Client", lambda **kwargs: created.append(kwargs) or MagicMock())

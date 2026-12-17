@@ -114,7 +114,7 @@ values. This keeps one-off commands such as
 |----------|-------------|
 | `REALTIME_PROVIDER` | Realtime provider: `huggingface` (default), `gemini`, or `openai_live`. Leading/trailing whitespace and case are normalized; another value fails closed with a configuration error. |
 | `GEMINI_API_KEY` | Required only when `REALTIME_PROVIDER=gemini`. Configure it in the local app environment; it is not accepted by settings RPC and is never logged. |
-| `GEMINI_LIVE_MODEL` | Optional Gemini Live model. Defaults to `gemini-3.1-flash-live-preview`. `gemini-4-live` and `gemini-3.8-live` (no thinking level, quicker short answers) and `gemini-3.8-live-extended-thinking` all get context trimming, session resumption and live video. |
+| `GEMINI_LIVE_MODEL` | Optional Gemini Live model. Defaults to `gemini-3.1-flash-live-preview`. `gemini-live-1` (recommended; adds 95% implicit context caching), `gemini-4-live`, `gemini-3.8-live` (all blocking tools, no thinking level) and `gemini-3.8-live-extended-thinking` get context trimming, session resumption and live video. |
 | `GEMINI_CONTEXT_TRIGGER_TOKENS` | Gemini 3.8 Live and later only: once the conversation context reaches this many tokens, the oldest turns are dropped down to half of it. Default `32000`, minimum `16000`. Google bills the whole context on every turn, so this caps the cost per turn. |
 | `GEMINI_THINKING_LEVEL` | `low`, `medium`, or `high` for `gemini-3.8-live-extended-thinking` only; defaults to `medium` for that model. Leave unset for other models. |
 | `GEMINI_VOICE` | Optional Gemini voice. Defaults to `Puck`; it must be a voice supported by the selected Gemini Live model. |

@@ -85,6 +85,8 @@ GEMINI_EXTENDED_THINKING_MODEL = "gemini-3.8-live-extended-thinking"
 GEMINI_38_LIVE_MODEL = "gemini-3.8-live"
 # Gemini 4 Live (2026-12-02) in its default minimal-thinking mode works like plain 3.8 Live.
 GEMINI_4_LIVE_MODEL = "gemini-4-live"
+# Gemini Live 1 (2026-12-16) keeps the same BidiGenerateContent flow and adds 95% implicit context caching.
+GEMINI_LIVE_1_MODEL = "gemini-live-1"
 GEMINI_CONTEXT_TRIGGER_TOKENS_ENV = "GEMINI_CONTEXT_TRIGGER_TOKENS"
 # Google bills the whole context on every turn and by default trims it only at 80% of the 131k window
 # (about 105k), so a long conversation got dearer each turn. From this size the oldest turns are dropped
@@ -321,6 +323,7 @@ def has_gemini_live_session_features(model: str | None = None) -> bool:
         GEMINI_38_LIVE_MODEL,
         GEMINI_EXTENDED_THINKING_MODEL,
         GEMINI_4_LIVE_MODEL,
+        GEMINI_LIVE_1_MODEL,
     )
 
 

@@ -34,7 +34,54 @@ def test_gemini_usage_splits_by_modality_and_prices_each_kind() -> None:
     expected = (2756 * 0.75 + 274 * 3.00 + 63 * 12.00 + 30 * 12.00) / 1_000_000
     assert cost == pytest.approx(expected)
     assert estimate_cost("gemini-4-live", tokens) == pytest.approx(expected)
+    assert estimate_cost("gemini-live-1", tokens) == pytest.approx(expected)
     assert estimate_cost("some-new-model", tokens) is None
+
+
+def test_gemini_usage_separates_cached_modalities_and_prices_at_95_percent_discount() -> None:
+    """Cached prompt tokens are subtracted from prompt_tokens_details and billed at per-modality cached rates."""
+    usage = SimpleNamespace(
+        prompt_token_count=12358,
+        prompt_tokens_details=[_detail("TEXT", 12226), _detail("AUDIO", 68), _detail("IMAGE", 64)],
+        cached_content_token_count=6196,
+        cache_tokens_details=[_detail("TEXT", 6132), _detail("AUDIO", 33), _detail("IMAGE", 31)],
+        response_token_count=41,
+        response_tokens_details=[_detail("TEXT", 17), _detail("AUDIO", 24)],
+        thoughts_token_count=64,
+    )
+    tokens = gemini_turn_tokens(usage)
+    assert tokens == {
+        "input_text": 6094,
+        "input_audio": 35,
+        "input_image": 33,
+        "input_cached_text": 6132,
+        "input_cached_audio": 33,
+        "input_cached_image": 31,
+        "output_text": 17,
+        "output_audio": 24,
+        "thinking": 64,
+    }
+    expected = (
+        6094 * 0.75
+        + 35 * 3.00
+        + 33 * 1.00
+        + 6132 * 0.0375
+        + 33 * 0.15
+        + 31 * 0.05
+        + 17 * 4.50
+        + 24 * 12.00
+        + 64 * 12.00
+    ) / 1_000_000
+    assert estimate_cost("gemini-live-1", tokens) == pytest.approx(expected)
+
+    # Unattributed cached tokens default to text; models without cached rates fall back to their modality rate.
+    fallback_usage = SimpleNamespace(
+        prompt_token_count=5000,
+        prompt_tokens_details=[_detail("TEXT", 5000)],
+        cached_content_token_count=3000,
+    )
+    assert gemini_turn_tokens(fallback_usage) == {"input_text": 2000, "input_cached_text": 3000}
+    assert estimate_cost("gemini-4-live", {"input_cached_audio": 1_000_000}) == pytest.approx(3.00)
 
 
 def test_openai_usage_separates_cached_and_reasoning_tokens() -> None:

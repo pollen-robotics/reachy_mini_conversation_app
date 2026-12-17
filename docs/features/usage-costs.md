@@ -1,7 +1,7 @@
 # Feature: AI usage and cost tracking
 
 - Status: `in-progress` (built and unit-tested; first live sessions pending)
-- Last updated: 2026-10-25
+- Last updated: 2026-12-16
 
 ## Overview
 
@@ -27,7 +27,9 @@ conversation so far, and Google bills every turn's full context, so a connection
 costs the sum of its turns. Measured on 2026-10-18 with
 `gemini-3.8-live-extended-thinking`: two text turns reported prompts of 2,951 and
 then 3,030 tokens, and each reply was split into audio and thinking tokens.
-`gemini_turn_tokens` splits each report by modality and counts prompt tokens it
+`gemini_turn_tokens` splits each report by modality, separates `cache_tokens_details` /
+`cached_content_token_count` into `input_cached_<modality>` (subtracting them from
+`prompt_tokens_details`, which includes cached tokens), and counts prompt tokens it
 cannot attribute as text. `GeminiLiveHandler._record_usage` writes one record per
 connection when it ends. A rotated long conversation therefore writes one record
 per connection. The log line is `Gemini session usage est_cost=$… turns=… <tokens>`.
@@ -52,6 +54,11 @@ on plain `gemini-3.8-live` with the same setup.
   4.50, audio out and thinking 12.00. These come from third-party reports of
   Google's paid tier; no official rate card was found on 2026-10-18.
 - **Gemini 4 Live:** the same prices, from Google's model page (2026-12-02).
+- **Gemini Live 1:** the same uncached prices, plus 95% implicit context caching on input
+  modalities (cached text 0.0375, cached audio 0.15, cached image/video 0.05), from
+  Google's model page (2026-12-16). Note: Google's caching docs state that starting
+  2027-01-12, Gemini 4 cache writes will bill at 1.25× base input in exchange for a
+  minimum 5-minute TTL on 95%-off reads.
 - **gpt-5.6-luna:** in 0.20, cached in 0.02, out and reasoning 1.20 (standard tier
   after the 2026-07-30 price cut).
 - **gemini-3.1-flash-lite-image** (e-ink drawings): output image 30.00 ($0.0336 per drawing).

@@ -182,19 +182,26 @@ def test_gemini_model_check_accepts_sdk_models_prefix() -> None:
     assert config.is_gemini_extended_thinking_model(f"models/{config.GEMINI_EXTENDED_THINKING_MODEL}")
 
 
-def test_gemini_session_features_cover_38_and_4_live() -> None:
-    """Both 3.8 Live models and 4 Live share session features; the legacy model does not."""
+def test_gemini_session_features_cover_38_4_and_live_1() -> None:
+    """Gemini 3.8 Live, 4 Live and Live 1 share session features; the legacy model does not."""
     assert config.has_gemini_live_session_features(config.GEMINI_38_LIVE_MODEL)
     assert config.has_gemini_live_session_features(config.GEMINI_4_LIVE_MODEL)
+    assert config.has_gemini_live_session_features(config.GEMINI_LIVE_1_MODEL)
+    assert config.has_gemini_live_session_features(f"models/{config.GEMINI_LIVE_1_MODEL}")
     assert config.has_gemini_live_session_features(f"models/{config.GEMINI_EXTENDED_THINKING_MODEL}")
     assert not config.has_gemini_live_session_features(config.DEFAULT_GEMINI_LIVE_MODEL)
     assert not config.is_gemini_extended_thinking_model(config.GEMINI_38_LIVE_MODEL)
     assert not config.is_gemini_extended_thinking_model(config.GEMINI_4_LIVE_MODEL)
+    assert not config.is_gemini_extended_thinking_model(config.GEMINI_LIVE_1_MODEL)
 
 
-def test_gemini_thinking_level_is_rejected_for_plain_38_live(monkeypatch) -> None:
-    """Plain 3.8 Live does not support thinking_level, so an explicit one fails clearly."""
-    monkeypatch.setenv(config.GEMINI_LIVE_MODEL_ENV, config.GEMINI_38_LIVE_MODEL)
+@pytest.mark.parametrize(
+    "model",
+    [config.GEMINI_38_LIVE_MODEL, config.GEMINI_4_LIVE_MODEL, config.GEMINI_LIVE_1_MODEL],
+)
+def test_gemini_thinking_level_is_rejected_for_plain_live_models(monkeypatch, model) -> None:
+    """Plain Live models run in default minimal thinking mode, so an explicit thinking_level fails clearly."""
+    monkeypatch.setenv(config.GEMINI_LIVE_MODEL_ENV, model)
     monkeypatch.setenv(config.GEMINI_THINKING_LEVEL_ENV, "low")
 
     with pytest.raises(ValueError, match="only for"):

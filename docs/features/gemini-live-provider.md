@@ -1,7 +1,7 @@
 # Feature: Gemini Live provider
 
 - Status: `in-progress`
-- Last updated: 2026-10-19
+- Last updated: 2026-12-16
 - Plan: [Reachy hybrid household companion](../plans/reachy-hybrid-household-companion.md)
 
 ## Overview
@@ -178,6 +178,34 @@ A probe on 2026-12-02 (v1alpha, `Puck`, 32k compression trigger, resumption,
 after a Spanish request, spoke 0.9 s after it, and after reconnecting with the
 resumption handle recalled the earlier request. A red test image inside a camera
 function response was described correctly 2 of 2 times.
+
+## Gemini Live 1
+
+`GEMINI_LIVE_MODEL=gemini-live-1` (released 2026-12-16) is Google's production upgrade
+from `gemini-4-live` and `gemini-3.8-live` over `BidiGenerateContent`. It is handled like
+`gemini-4-live` (v1alpha, 32k compression trigger, session resumption, live video, images
+in function responses, blocking tools, no `GEMINI_THINKING_LEVEL`), and adds **95%
+implicit context caching** on repeated input prefixes across turns (text $0.0375, audio
+$0.15, image/video $0.05 per 1M cached tokens). On `BidiGenerateContent`, `gemini-live-1`
+rejects `setup.history_config` and `role="model"` turns in `send_client_content`; this
+app only sends `role="user"` in `_build_initial_context_content`, so it works unchanged.
+
+Live probes on 2026-12-16 (v1alpha, `Puck`, 32k compression trigger, resumption,
+`MEDIA_RESOLUTION_MEDIUM`, blocking `camera` tool):
+- Connected in 0.65 s, called `camera` at 0.29 s, spoke at 0.69 s with the red JPEG
+  identified correctly, and recalled both the initial context and image color after
+  resuming with the handle (0.72 s reconnect).
+- Implicit caching confirmed on `BidiGenerateContent`: below the 4,096-token floor
+  (~3k prompt) `cached_content_token_count` was 0; with a ~9.7k–10k prompt (closer to the
+  household prompt + tools), turns 2–4 hit **72–73% cached** (`7,194 / ~9,900` tokens),
+  and the camera turn cached text, audio, and image modalities (`prompt_tokens_details`
+  includes `cache_tokens_details`). Cache hits also carried across session resumption.
+
+Its sibling **`gemini-live-duplex-1`** (same announcement) was evaluated and not adopted:
+it bills per second of open session time ($0.09/min audio, $0.105/min audio+video,
+including silence) plus mandatory thinking tokens (`minimal` is rejected), is optimized
+for English rather than Spanish, requires hardware AEC, and runs only on the Live
+Interactions API without mid-session discrete text turns or cross-session resumption.
 
 ## User-facing behavior
 
@@ -731,6 +759,7 @@ explicit native-audio skip, lock consistency, JavaScript syntax checks, and
 | 2026-10-13 | A hybrid session on the Reachy Mini Lite ended with `interaction_deadline` (APIError, provider_failed) about two minutes into a lively exchange: Spotify music played near the robot, the user barged in repeatedly, and the model never reported IDLE, so the cap started by the first request kept running across many later user turns. A new user turn now restarts the cap. Regression test: `test_extended_thinking_new_user_turn_restarts_the_interaction_deadline`. |
 | 2026-10-19 | Added `gemini-3.8-live` (blocking tools, no thinking level) with the 3.8 session features, and capped context at `GEMINI_CONTEXT_TRIGGER_TOKENS` (default 32k) after the usage ledger showed re-billed context was 44% of conversation cost. Live probes confirmed both models accept the cap, trim at it, and resume; the plain model answered a blocking tool call and read an image from a function response. Regression tests: `test_plain_38_live_session_config_has_blocking_tools_and_capped_compression`, `test_plain_38_live_client_uses_v1alpha`, `test_plain_38_live_is_not_quiet_right_after_speech_or_reply_audio`, `test_gemini_38_camera_image_is_attached_to_the_function_response`, `test_gemini_context_trigger_tokens_default_and_override`. Not yet tried in a real conversation on the robot. |
 | 2026-12-02 | Added `gemini-4-live`, treated like plain `gemini-3.8-live` (see *Gemini 4 Live*); live probes passed for tools, resumption and images in function responses. Not yet tried in a real conversation on the robot. Tests: `test_gemini_session_features_cover_38_and_4_live`, `test_plain_live_session_config_has_blocking_tools_and_capped_compression[gemini-4-live]`, `test_gemini_usage_splits_by_modality_and_prices_each_kind`. |
+| 2026-12-16 | Added `gemini-live-1` (treated like `gemini-4-live`) and per-modality cached input accounting in `usage_costs.py` for its 95% implicit caching (see *Gemini Live 1*). Live probes passed for tools, camera image in function response, session resumption, and implicit cache hits (72–73% on turns 2–4 at ~10k prompt). Not yet tried in a real conversation on the robot. Tests: `test_gemini_session_features_cover_38_4_and_live_1`, `test_gemini_thinking_level_is_rejected_for_plain_live_models[gemini-live-1]`, `test_plain_live_session_config_has_blocking_tools_and_capped_compression[gemini-live-1]`, `test_plain_38_live_client_uses_v1alpha[gemini-live-1]`, `test_gemini_usage_separates_cached_modalities_and_prices_at_95_percent_discount`. |
 | 2026-10-21 | First real conversation on `gemini-3.8-live` (asked to greet Enzo and Mara, children talking): Reachy spoke about 16 audio tokens per turn against 40-110 on Extended Thinking, called `idle_do_nothing` six times, and the addressee check closed the session after 56 s. Idle moves are chosen locally and Gemini never gets an idle turn, so `idle_do_nothing` is no longer declared to Gemini (`_LOCAL_ONLY_TOOLS`). Turns that end without speech are logged as `Gemini turn ended without speech tools=…` (names only; the idle reason stays out of logs by design). A replay with synthesized Spanish speech did not reproduce the silence on either model. Regression tests: `test_session_does_not_offer_the_local_only_idle_tool`, `test_turn_without_speech_is_logged_with_its_tools`. |
 | 2026-10-14 | A hybrid conversation on the Reachy Mini Lite ended after exactly nine minutes with `provider_failed` (APIError): the handler's own nine-minute connection limit closed the session as final, and hybrid mode has no resume step, so Reachy went quiet mid-conversation. With compression the handler now rotates the connection itself (at a quiet moment after eight minutes, at nine minutes, or on GoAway) and resumes from the handle without re-sending context. Every fenced close now logs `Gemini Live session closed reason=…`. Regression tests: `test_go_away_with_compression_resumes_on_a_new_connection`, `test_aging_connection_rotates_at_a_quiet_moment`, `test_aging_connection_waits_for_the_turn_then_rotates_at_the_limit`, `test_aging_connection_without_a_handle_ends_at_the_limit`. |
 

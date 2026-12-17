@@ -25,8 +25,9 @@ logger = logging.getLogger(__name__)
 USAGE_FILENAME: Final[str] = "usage.jsonl"
 
 # USD per 1M tokens. Gemini 3.8 Live: third-party reports of Google's paid tier (no official rate card
-# found, 2026-10-18); thinking is billed like output audio. Gemini 4 Live: same prices, per Google's model
-# page (2026-12-02). gpt-5.6-luna: standard tier after the 2026-07-30 price cut. Override with USAGE_PRICES_FILE ({"model-prefix": {"rate": price, ...}}).
+# found, 2026-10-18); thinking is billed like output audio. Gemini 4 Live (2026-12-02) and Gemini Live 1
+# (2026-12-16): Google's model pages; Gemini Live 1 adds 95% implicit caching on input modalities.
+# gpt-5.6-luna: standard tier after the 2026-07-30 price cut. Override with USAGE_PRICES_FILE ({"model-prefix": {"rate": price, ...}}).
 DEFAULT_PRICES: Final[dict[str, dict[str, float]]] = {
     "gemini-3.8-live": {
         "input_text": 0.75,
@@ -42,6 +43,19 @@ DEFAULT_PRICES: Final[dict[str, dict[str, float]]] = {
         "input_audio": 3.00,
         "input_image": 1.00,
         "input_video": 1.00,
+        "output_text": 4.50,
+        "output_audio": 12.00,
+        "thinking": 12.00,
+    },
+    "gemini-live-1": {
+        "input_text": 0.75,
+        "input_audio": 3.00,
+        "input_image": 1.00,
+        "input_video": 1.00,
+        "input_cached_text": 0.0375,
+        "input_cached_audio": 0.15,
+        "input_cached_image": 0.05,
+        "input_cached_video": 0.05,
         "output_text": 4.50,
         "output_audio": 12.00,
         "thinking": 12.00,
@@ -113,6 +127,11 @@ def estimate_cost(
     total = 0.0
     for kind, count in tokens.items():
         rate = rates.get(kind)
+        if rate is None and kind.startswith("input_cached_"):
+            modality = kind.removeprefix("input_cached_")
+            rate = rates.get("input_cached")
+            if rate is None:
+                rate = rates.get(f"input_{modality}")
         if rate is None and kind.startswith("input_"):
             rate = rates.get("input_text")  # unpriced input modality: price as text
         if rate is None and kind.startswith("output_"):
@@ -132,14 +151,42 @@ def gemini_turn_tokens(usage: Any) -> dict[str, int]:
     """Split one Gemini ``UsageMetadata`` into token counts by kind (input_audio, output_audio, thinking...)."""
     tokens: dict[str, int] = {}
     prompt = int(getattr(usage, "prompt_token_count", 0) or 0)
+    prompt_by_modality: dict[str, int] = {}
     attributed = 0
     for detail in getattr(usage, "prompt_tokens_details", None) or []:
-        modality = getattr(getattr(detail, "modality", None), "value", None) or "text"
+        modality = str(getattr(getattr(detail, "modality", None), "value", None) or "text").lower()
         count = int(getattr(detail, "token_count", 0) or 0)
-        add_tokens(tokens, {f"input_{str(modality).lower()}": count})
+        prompt_by_modality[modality] = prompt_by_modality.get(modality, 0) + count
         attributed += count
     if prompt > attributed:
-        add_tokens(tokens, {"input_text": prompt - attributed})  # unattributed prompt tokens
+        prompt_by_modality["text"] = prompt_by_modality.get("text", 0) + (prompt - attributed)
+    # Gemini includes cached tokens inside prompt_token_count / prompt_tokens_details; separate them
+    # so cached modalities are priced at their discounted rates without double-counting.
+    cached = int(getattr(usage, "cached_content_token_count", 0) or 0)
+    cached_by_modality: dict[str, int] = {}
+    cached_attributed = 0
+    for detail in getattr(usage, "cache_tokens_details", None) or []:
+        modality = str(getattr(getattr(detail, "modality", None), "value", None) or "text").lower()
+        count = int(getattr(detail, "token_count", 0) or 0)
+        cached_by_modality[modality] = cached_by_modality.get(modality, 0) + count
+        cached_attributed += count
+    if cached > cached_attributed:
+        cached_by_modality["text"] = cached_by_modality.get("text", 0) + (cached - cached_attributed)
+    for modality, count in cached_by_modality.items():
+        if count <= 0:
+            continue
+        available = prompt_by_modality.get(modality, 0)
+        if available >= count:
+            prompt_by_modality[modality] = available - count
+        else:
+            prompt_by_modality[modality] = 0
+            overflow = count - available
+            if modality != "text" and prompt_by_modality.get("text", 0) > 0:
+                prompt_by_modality["text"] = max(0, prompt_by_modality["text"] - overflow)
+        add_tokens(tokens, {f"input_cached_{modality}": count})
+    for modality, count in prompt_by_modality.items():
+        if count > 0:
+            add_tokens(tokens, {f"input_{modality}": count})
     response = int(getattr(usage, "response_token_count", 0) or 0)
     attributed = 0
     for detail in getattr(usage, "response_tokens_details", None) or []:
