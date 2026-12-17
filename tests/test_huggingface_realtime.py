@@ -1931,3 +1931,30 @@ async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(mo
     session = handler.connection.session.update.await_args.kwargs["session"]
     assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
     assert "instructions" not in session
+
+
+@pytest.mark.asyncio
+async def test_coalescing_empty_response_requests_keeps_an_explicit_one() -> None:
+    """Duplicate empty requests merge into one, but an explicit request queued behind them is still sent."""
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    sent: list[dict[str, Any]] = []
+
+    async def create(**kwargs: Any) -> None:
+        sent.append(kwargs)
+        handler._response_started_or_rejected_event.set()
+        handler._response_done_event.set()
+
+    handler.connection = MagicMock()
+    handler.connection.response.create = create
+    explicit = {"response": {"tool_choice": "required"}}
+    for request in ({}, {}, explicit, {}):
+        handler._pending_responses.put_nowait(request)
+
+    sender = asyncio.create_task(handler._response_sender_loop())
+    for _ in range(100):
+        if len(sent) >= 2:
+            break
+        await asyncio.sleep(0.01)
+    sender.cancel()
+
+    assert sent == [{}, explicit]

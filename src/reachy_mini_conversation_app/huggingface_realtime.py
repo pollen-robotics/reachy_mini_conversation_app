@@ -1019,12 +1019,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except asyncio.CancelledError:
                 return
 
-            # Parallel tool calls enqueue duplicate empty requests; coalesce to one.
-            while not kwargs and not self._pending_responses.empty():
-                try:
-                    self._pending_responses.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+            # Parallel tool calls enqueue duplicate empty requests; coalesce them, keeping any explicit one.
+            if not kwargs:
+                explicit_requests = []
+                while not self._pending_responses.empty():
+                    queued = self._pending_responses.get_nowait()
+                    if queued:
+                        explicit_requests.append(queued)
+                for queued in explicit_requests:
+                    self._pending_responses.put_nowait(queued)
 
             sent = False
             max_retries = 5
