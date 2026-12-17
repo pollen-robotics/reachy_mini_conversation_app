@@ -19,6 +19,8 @@ SCHEMA_VERSION = 1
 MAX_FACTS = 60
 MAX_FACT_CHARS = 280
 MEMORY_FILENAME = "memory.v1.json"
+# Written by session_context, wiped with the facts.
+SESSION_CONTEXT_FILENAME = "session_context.v1.json"
 
 _STORE_LOCK = threading.Lock()
 
@@ -196,10 +198,11 @@ def forget_memory_fact(
 
 
 def clear_memory_facts(instance_path: str | Path | None = None) -> None:
-    """Remove all stored memory facts."""
+    """Remove all stored memory facts and the remembered place, name and openings."""
     path = memory_path_for_instance(instance_path)
     with _STORE_LOCK:
         _write_memory_file(path, [])
+        path.with_name(SESSION_CONTEXT_FILENAME).unlink(missing_ok=True)
 
 
 def format_memory_for_prompt(instance_path: str | Path | None = None) -> str:

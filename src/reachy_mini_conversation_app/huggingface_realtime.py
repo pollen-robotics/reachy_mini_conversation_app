@@ -7,6 +7,7 @@ import random
 import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
+from datetime import UTC, datetime
 from collections import deque
 from collections.abc import Callable
 
@@ -25,6 +26,7 @@ from openai.types.realtime import (
     RealtimeAudioConfigInputParam,
     RealtimeAudioConfigOutputParam,
     RealtimeSessionCreateRequestParam,
+    RealtimeConversationItemUserMessageParam,
 )
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
@@ -54,6 +56,16 @@ from reachy_mini_conversation_app.gestures import (
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
+from reachy_mini_conversation_app.session_context import (
+    read_context,
+    read_network,
+    record_opening,
+    wrap_up_request,
+    refresh_identity,
+    topic_note_request,
+    record_session_start,
+    build_greeting_context,
+)
 from reachy_mini_conversation_app.tools.core_tools import (
     ACCESSORY_PERSONALITY_TOOL_NAME,
     ToolSpec,
@@ -61,6 +73,7 @@ from reachy_mini_conversation_app.tools.core_tools import (
     get_tool_specs,
 )
 from reachy_mini_conversation_app.conversation_handler import (
+    WRAP_UP_TIMEOUT_S,
     FINISH_SPEAKING_TIMEOUT_S,
     VADStatus,
     ConversationHandler,
@@ -89,6 +102,8 @@ _GESTURE_LOAD_POLL_S: Final[float] = 0.25
 _GESTURE_GAP_S: Final[float] = 0.15
 # Server-measured stage timings the speech-to-speech backend attaches to response.done.
 _TURN_LATENCY_METADATA_KEY: Final[str] = "speech_to_speech.turn_latency"
+# The model updates its topic note after every this many user turns.
+TOPIC_NOTE_EVERY: Final[int] = 3
 
 
 class InputTranscriptChunksByItem(BaseModel):
@@ -223,6 +238,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_response_created_at: float | None = None
         self._turn_first_audio_at: float | None = None
         self._startup_greeting_sent = False
+        self._greeting_opening_pending = False  # the next assistant transcript is the greeting
+        self._scene_frame: bytes | None = None  # the greeting's picture, described once the greeting is spoken
+        self._identity_refresh: asyncio.Task[None] | None = None
+        self._conversation_started = False  # counted in the session context
+        self._user_turns = 0
+        self._user_turns_at_topic_note = 0
+        self._topics_saved = asyncio.Event()
         self._in_flight_tool_calls: set[str] = set()
         self._tool_batch_needs_response = False
         self._local_vad: SileroVAD | None = None
@@ -980,25 +1002,100 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._startup_greeting_sent = True
             return
 
+        frame: bytes | None = None
         try:
+            previous = read_context(self.instance_path)
+            network = await asyncio.to_thread(read_network, self.deps)
+            if self.deps.camera_enabled and "save_scene" in core_tools.get_tools():
+                frame = self.deps.reachy_mini.media.get_frame_jpeg()
+            now = datetime.now(UTC)
+            # Only a personality switch re-greets within one app run, and it continues the conversation.
+            continuing = self._conversation_started
+            briefing = build_greeting_context(
+                previous, now=now, network=network, has_image=frame is not None, continuing=continuing
+            )
+            if not continuing:
+                record_session_start(self.instance_path, previous, now=now, network=network)
+                self._conversation_started = True
+                self._identity_refresh = asyncio.create_task(refresh_identity(self.instance_path, previous, network))
+            logger.info("Startup briefing:\n%s", briefing)
+            greeting_prompt = f"{briefing}\n\n{greeting_prompt}"
+        except Exception as e:
+            # The camera and the context file are extras: greet without them rather than not at all.
+            logger.warning("Startup briefing unavailable, greeting without it: %s", e)
+            frame = None
+
+        try:
+            if frame is not None:
+                await self._send_picture(frame)
             await self.connection.conversation.item.create(
-                item={
-                    "type": "message",
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": greeting_prompt,
-                        },
-                    ],
-                },
+                item=RealtimeConversationItemUserMessageParam(
+                    type="message", role="user", content=[{"type": "input_text", "text": greeting_prompt}]
+                ),
             )
             self._startup_greeting_sent = True
+            self._greeting_opening_pending = True
+            self._scene_frame = frame
             self._mark_activity("startup_greeting_prompt")
             await self._safe_response_create()
             logger.info("Queued startup greeting prompt")
         except Exception as e:
             logger.warning("Failed to queue startup greeting prompt: %s", e)
+
+    async def _send_picture(self, jpeg: bytes) -> None:
+        """Add a camera picture as a message of its own: the backend skips images sent alongside text."""
+        if not self.connection:
+            return
+        image_url = f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode()}"
+        await self.connection.conversation.item.create(
+            item=RealtimeConversationItemUserMessageParam(
+                type="message", role="user", content=[{"type": "input_image", "image_url": image_url}]
+            ),
+        )
+
+    async def _force_silent_tool_call(self, tool_name: str, instruction: str, picture: bytes | None = None) -> bool:
+        """Have the model call ``tool_name`` without speaking; False when the tool or session is missing."""
+        tool = core_tools.get_tools().get(tool_name)
+        if tool is None or not self.connection:
+            return False
+        if picture is not None:
+            await self._send_picture(picture)
+        await self.connection.conversation.item.create(
+            item=RealtimeConversationItemUserMessageParam(
+                type="message", role="user", content=[{"type": "input_text", "text": instruction}]
+            ),
+        )
+        # The backend only takes string tool choices, so "required" plus a single tool forces this one call.
+        await self._safe_response_create(
+            response={"tool_choice": "required", "tools": to_realtime_tools_config([tool.spec()])}
+        )
+        return True
+
+    async def _request_scene_save(self, frame: bytes) -> None:
+        """Have the model record the place from the startup picture, silently, once the greeting is spoken."""
+        # Shown again: with only text, the model copies the previous description from the briefing.
+        await self._force_silent_tool_call(
+            "save_scene",
+            "Record the place in this picture with save_scene, as it looks now, "
+            "not as any earlier description says. Do not speak.",
+            picture=frame,
+        )
+
+    async def wrap_up(self, timeout: float = WRAP_UP_TIMEOUT_S) -> None:
+        """Have the model consolidate its topic notes before the app stops."""
+        if self._user_turns == 0:
+            return
+        self._topics_saved.clear()
+        try:
+            requested = await self._force_silent_tool_call(
+                "save_topics", wrap_up_request(read_context(self.instance_path))
+            )
+            if requested:
+                await asyncio.wait_for(self._topics_saved.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning("Topics not saved after %.0f s; going to sleep without them", timeout)
+        except (ConnectionClosed, OSError) as exc:
+            logger.warning("Could not save the topics before sleeping: %s", exc)
 
     async def _response_sender_loop(self) -> None:
         """Dedicated worker that sends ``response.create()`` calls serially.
@@ -1087,6 +1184,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def _handle_tool_result(self, completed_tool: ToolNotification) -> None:
         """Process the result of a tool call."""
+        if completed_tool.tool_name == "save_topics":
+            self._topics_saved.set()
         if completed_tool.error is not None:
             logger.error(
                 "Tool '%s' (id=%s) failed with error: %s",
@@ -1402,6 +1501,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
+                        self._user_turns += 1
                         self._turn_had_reaction = False
                         self._play_gesture(transcript, "react")
 
@@ -1425,6 +1525,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             AdditionalOutputs({"role": "assistant", "content": event.transcript})
                         )
                         self._emit_transcript("assistant", event.transcript or "", True)
+                        if self._greeting_opening_pending:
+                            self._greeting_opening_pending = False
+                            record_opening(self.instance_path, event.transcript or "")
+                            if self._scene_frame is not None:
+                                scene_frame, self._scene_frame = self._scene_frame, None
+                                await self._request_scene_save(scene_frame)
+                        elif (
+                            self._user_turns - self._user_turns_at_topic_note >= TOPIC_NOTE_EVERY
+                            and not self._finishing_speech
+                        ):
+                            self._user_turns_at_topic_note = self._user_turns
+                            await self._force_silent_tool_call(
+                                "note_topic", topic_note_request(read_context(self.instance_path))
+                            )
 
                     # Handle audio delta
                     if event.type == "response.output_audio.delta":

@@ -31,6 +31,14 @@ def _restore_selected_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REACHY_MINI_CUSTOM_PROFILE", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_session_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the startup briefing off the network and out of the real data directory."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr(hf_mod, "read_network", lambda _deps: None)
+    monkeypatch.setattr(hf_mod, "refresh_identity", AsyncMock())
+
+
 HF_DEFAULT_VOICE = get_default_voice()
 
 
@@ -1665,6 +1673,36 @@ async def test_reply_sentence_waits_for_the_users_sentence_to_be_matched(monkeyp
         call("Good luck, I hope you win!", "say"),
     ]
     handler.deps.movement_manager.play_gesture.assert_called_once_with(move)
+
+
+@pytest.mark.asyncio
+async def test_topic_note_follows_every_third_user_turn_but_never_the_greeting(monkeypatch: Any) -> None:
+    """The greeting reply is not a turn; the reply after the third user turn asks for a silent topic note."""
+
+    def turn(text: str) -> tuple[_FakeEvent, _FakeEvent]:
+        return (
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript=text),
+            _FakeEvent("response.output_audio_transcript.done", transcript=f"Reply to {text}"),
+        )
+
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.output_audio_transcript.done", transcript="Hello!"),
+            *turn("one"),
+            *turn("two"),
+            *turn("three"),
+            *turn("four"),
+        ),
+    )
+    handler._greeting_opening_pending = True
+    handler._force_silent_tool_call = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    await handler._run_realtime_session()
+
+    handler._force_silent_tool_call.assert_awaited_once()
+    assert handler._force_silent_tool_call.await_args.args[0] == "note_topic"
+    assert handler._user_turns_at_topic_note == 3
 
 
 def _user_turn_then_reply() -> tuple[_FakeEvent, ...]:
