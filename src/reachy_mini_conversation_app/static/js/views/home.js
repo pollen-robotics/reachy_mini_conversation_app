@@ -83,12 +83,13 @@ export async function mountHomeView({ outlet, signal, navigate }) {
     status.classList.add("is-warning");
   }
 
-  // Fetched once and shared by the create and edit modals; an unreachable
-  // backend just means the modal omits the voice picker.
-  let voicesPromise = null;
-  function availableVoices() {
-    if (voicesPromise === null) voicesPromise = listVoices().catch(() => []);
-    return voicesPromise;
+  async function availableVoices() {
+    try {
+      return await listVoices();
+    } catch (error) {
+      console.warn("Could not load the voice list", error);
+      return [];
+    }
   }
 
   function handleSelection(name) {

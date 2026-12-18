@@ -1,5 +1,6 @@
 /** Modal to create or edit a personality. */
 
+import { voicePicker } from "./voice-picker.js";
 import { h, prettifyProfileName } from "../ui.js";
 
 const NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
@@ -215,28 +216,10 @@ function buildDialog({ isEdit, initial, voices = [] }) {
   );
 }
 
-/** Voice picker. Omitted when the backend gave us no voices to choose from. */
 function buildVoiceField({ initial, voices }) {
-  if (!voices.length) return null;
-  const selected = initial.usesDefaultVoice ? "" : initial.voice || "";
-  return h(
-    "label",
-    { class: "modal__field" },
-    h("span", { class: "modal__label" }, "Voice"),
-    h(
-      "select",
-      { name: "voice", class: "modal__input" },
-      h("option", { value: "", selected: selected === "" ? "selected" : null }, "Default voice"),
-      ...voices.map((voice) =>
-        h("option", { value: voice, selected: voice === selected ? "selected" : null }, voice)
-      )
-    ),
-    h(
-      "span",
-      { class: "modal__hint" },
-      "Reachy Mini speaks with this voice whenever this personality is active."
-    )
-  );
+  const saved = initial.usesDefaultVoice ? "" : initial.voice || "";
+  if (!voices.length && !saved) return null;
+  return voicePicker(voices, saved, { allowDefault: true });
 }
 
 function showError(errorBox, message) {

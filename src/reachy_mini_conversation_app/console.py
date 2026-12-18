@@ -31,12 +31,12 @@ from reachy_mini_conversation_app.config import (
     get_default_voice,
     get_hf_session_url,
     set_custom_profile,
-    get_available_voices,
     get_hf_direct_ws_url,
     build_hf_direct_ws_url,
     has_hf_realtime_target,
     parse_hf_direct_target,
     normalize_gestures_level,
+    refresh_available_voices,
     get_hf_connection_selection,
     refresh_runtime_config_from_env,
 )
@@ -46,6 +46,7 @@ from reachy_mini_conversation_app.rfid_routes import RfidController, register_rf
 from reachy_mini_conversation_app.memory_routes import register_memory_methods
 from reachy_mini_conversation_app.profile_store import canonical_profile_name
 from reachy_mini_conversation_app.vision_routes import register_vision_methods
+from reachy_mini_conversation_app.voice_catalog import REACHY_VOICE
 from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.settings_store import (
     AppSettings,
@@ -155,6 +156,7 @@ class LocalStream:
         self._playback_flush_lock = asyncio.Lock()
         self._playback_clock = 0.0  # monotonic end of audio pushed to the SDK
         self._restart_requested = asyncio.Event()
+        self._resume_robotic: tuple[str, str] | None = None
         self._tasks: List[asyncio.Task[None]] = []
         self._handler_factory = handler_factory
         self._settings_app: Optional[FastAPI] = settings_app
@@ -360,6 +362,12 @@ class LocalStream:
     async def request_backend_restart(self, reason: str) -> None:
         """Ask the startup loop to rebuild the backend and stop the current handler."""
         self._set_backend_connection_state("connecting")
+        # Apply voice is temporary. Carry Robotic through a language reconnect without saving it.
+        self._resume_robotic = None
+        if reason == "language_changed":
+            voice = self.get_current_voice()
+            if REACHY_VOICE.fullmatch(voice):
+                self._resume_robotic = (canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE), voice)
         self._restart_requested.set()
         await self._shutdown_active_handler()
 
@@ -561,7 +569,7 @@ class LocalStream:
 
     async def get_available_voices(self) -> list[str]:
         """Return the voices available for the Hugging Face backend."""
-        return get_available_voices()
+        return await refresh_available_voices()
 
     def get_current_voice(self) -> str:
         """Return the active personality's voice, read from the live handler."""
@@ -907,7 +915,10 @@ class LocalStream:
                     continue
                 self._restart_requested.clear()
                 try:
-                    self._build_handler_for_current_backend()
+                    handler = self._build_handler_for_current_backend()
+                    resume, self._resume_robotic = self._resume_robotic, None
+                    if resume and resume[0] == canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE):
+                        await handler.change_voice(resume[1])
                 except Exception as e:
                     self._set_backend_connection_state("disconnected", e)
                     logger.warning(

@@ -14,6 +14,7 @@ import {
   untilReady,
 } from "../api.js";
 import { SHOW_LATENCIES_KEY } from "../constants.js";
+import { voicePicker } from "../components/voice-picker.js";
 import { h } from "../ui.js";
 import { ROUTES } from "../constants.js";
 
@@ -200,11 +201,8 @@ function buildConnectionSection({ onSaved } = {}) {
 }
 
 function buildVoiceSection() {
-  const select = h(
-    "select",
-    { class: "settings-select", name: "voice", disabled: "disabled" },
-    h("option", { value: "" }, "Loading voices…")
-  );
+  const container = h("div", {}, "Loading voices…");
+  let picker;
   const status = h("p", { class: "settings-status", role: "status", "aria-live": "polite" });
   // Apply lasts until the personality changes; Save makes it the personality's own voice.
   const submitButton = h(
@@ -220,36 +218,36 @@ function buildVoiceSection() {
   const form = h(
     "form",
     { class: "settings-form" },
-    h("label", { class: "settings-field" }, h("span", { class: "settings-label" }, "Voice"), select),
-    h("div", { class: "settings-actions" }, submitButton, saveButton),
+    container,
+    h("div", { class: "settings-actions voice-actions" }, submitButton, saveButton),
     status
   );
 
   const element = h(
     "section",
     { class: "settings-section" },
-    h("h2", { class: "settings-section-title" }, "Voice"),
     form
   );
 
   async function runVoiceAction({ action, pending, done, failure }) {
-    if (submitButton.disabled || !select.value) return;
+    if (submitButton.disabled || !picker) return;
+    const voice = new FormData(form).get("voice");
     submitButton.disabled = true;
     saveButton.disabled = true;
-    select.disabled = true;
+    picker.disabled = true;
     form.setAttribute("aria-busy", "true");
     status.classList.remove("is-error");
     status.textContent = pending;
     try {
-      const result = await action(select.value);
-      status.textContent = result?.status || done;
+      const result = await action(voice);
+      status.textContent = result?.status && !result.status.startsWith("Voice changed to ") ? result.status : done;
     } catch (error) {
       status.textContent = `${failure}: ${describeError(error)}`;
       status.classList.add("is-error");
     } finally {
-      submitButton.disabled = !select.value;
-      saveButton.disabled = !select.value;
-      select.disabled = !select.value;
+      submitButton.disabled = !picker;
+      saveButton.disabled = !picker;
+      if (picker) picker.disabled = false;
       form.removeAttribute("aria-busy");
     }
   }
@@ -276,24 +274,11 @@ function buildVoiceSection() {
   return {
     element,
     setOptions(voices, current) {
-      select.replaceChildren();
-      if (!voices.length) {
-        select.appendChild(h("option", { value: "" }, "No voices available"));
-        select.disabled = true;
-        submitButton.disabled = true;
-        saveButton.disabled = true;
-        status.textContent = "Voices are unavailable right now.";
-        return;
-      }
-      for (const v of voices) {
-        const opt = h("option", { value: v }, v);
-        if (v === current) opt.selected = true;
-        select.appendChild(opt);
-      }
-      select.disabled = false;
-      submitButton.disabled = false;
-      saveButton.disabled = false;
-      status.textContent = "";
+      picker = voices.length ? voicePicker(voices, current) : null;
+      container.replaceChildren(picker || "Voice");
+      submitButton.disabled = !picker;
+      saveButton.disabled = !picker;
+      status.textContent = picker ? "" : "Voices are unavailable right now.";
     },
   };
 }

@@ -38,6 +38,7 @@ from reachy_mini_conversation_app.config import (
     get_available_voices,
     get_hf_direct_ws_url,
     parse_hf_realtime_url,
+    refresh_available_voices,
     get_hf_connection_selection,
 )
 from reachy_mini_conversation_app.prompts import (
@@ -53,6 +54,7 @@ from reachy_mini_conversation_app.gestures import (
     fetch_optimized_model_in_background,
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
+from reachy_mini_conversation_app.voice_catalog import REACHY_VOICE
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
     ACCESSORY_PERSONALITY_TOOL_NAME,
@@ -506,17 +508,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return fallback
 
         voice_by_lowercase = {candidate.lower(): candidate for candidate in available_voices}
+        if REACHY_VOICE.fullmatch(voice_value):
+            # Older profiles store a specific Reachy ID. Follow the active language on every connection.
+            language = get_session_language().lower()
+            preferred = f"{'en' if language == 'auto' else language}-reachy_r"
+            if preferred in voice_by_lowercase:
+                return voice_by_lowercase[preferred]
+            if "en-reachy_r" in voice_by_lowercase:
+                return voice_by_lowercase["en-reachy_r"]
         normalized_voice = voice_by_lowercase.get(voice_value.lower())
         if normalized_voice is not None:
             return normalized_voice
 
-        if voice:
-            logger.warning(
-                "Ignoring unsupported %s %r; expected one of %s",
-                source,
-                voice,
-                available_voices,
-            )
+        logger.warning("Ignoring unsupported %s %r, falling back to %r", source, voice, fallback)
         return fallback
 
     def _get_session_config(self, tool_specs: list[ToolSpec]) -> RealtimeSessionCreateRequestParam:
@@ -1662,7 +1666,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def get_available_voices(self) -> list[str]:
         """Return the available Hugging Face voices."""
-        return get_available_voices()
+        return await refresh_available_voices()
 
     async def _build_realtime_client(self) -> AsyncOpenAI:
         """Build the Hugging Face OpenAI-compatible realtime client."""
@@ -1700,7 +1704,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 allocator_payload["hardware_id"] = hardware_id
 
         async with httpx.AsyncClient(timeout=10.0) as http_client:
-            response = await http_client.post(session_url, headers=allocator_headers, json=allocator_payload)
+            response, _ = await asyncio.gather(
+                http_client.post(session_url, headers=allocator_headers, json=allocator_payload),
+                refresh_available_voices(),
+            )
             response.raise_for_status()
             payload = response.json()
 

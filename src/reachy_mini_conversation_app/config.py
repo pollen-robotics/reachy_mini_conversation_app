@@ -2,14 +2,18 @@ import os
 import re
 import sys
 import shutil
+import asyncio
 import logging
 from pathlib import Path
+from functools import lru_cache
 from dataclasses import dataclass
 from urllib.parse import urlsplit, parse_qsl, urlunsplit
 from importlib.resources import files
 
 from dotenv import find_dotenv, load_dotenv
-from platformdirs import user_config_dir
+from platformdirs import user_cache_dir, user_config_dir
+
+from reachy_mini_conversation_app.voice_catalog import VoiceCatalog, VoiceCatalogCache
 
 
 # Locked profile: set to a profile name (e.g., "astronomer") to lock the app
@@ -49,7 +53,7 @@ DEFAULT_PROFILES_DIRECTORY = _resolve_default_profiles_directory()
 USER_PERSONALITIES_DIRNAME = "user_personalities"
 TERMINAL_USER_PERSONALITIES_DIRECTORY = Path("external_content") / USER_PERSONALITIES_DIRNAME
 
-# Qwen3-TTS CustomVoice speaker catalog from the deployed Hugging Face backend.
+# Local Qwen3-TTS CustomVoice servers only ship the presets.
 HF_AVAILABLE_VOICES: list[str] = [
     "Aiden",
     "Ryan",
@@ -561,14 +565,42 @@ def resolve_instance_path(legacy: Path) -> Path:
     return target
 
 
+_catalog_for_path = lru_cache(maxsize=1)(VoiceCatalogCache)
+
+
+def _voice_cache() -> VoiceCatalogCache:
+    directory = config.INSTANCE_PATH or Path(user_cache_dir("reachy_mini_conversation_app"))
+    return _catalog_for_path(directory / "voice_catalog.json")
+
+
+async def refresh_available_voices() -> list[str]:
+    """Discover hosted voices during allocation or when opening a voice picker."""
+    session_url = get_hf_session_url()
+    if config.HF_REALTIME_CONNECTION_MODE == HF_DEPLOYED_CONNECTION_MODE and session_url:
+        # Bound the wait for discovery even when DNS or a stalled download outlasts the HTTP timeout.
+        try:
+            await asyncio.wait_for(_voice_cache().refresh(session_url), 2.5)
+        except asyncio.TimeoutError:
+            logger.warning("Voice discovery is still pending, using the last available voices")
+    return get_available_voices()
+
+
+def _active_voice_catalog() -> VoiceCatalog:
+    if config.HF_REALTIME_CONNECTION_MODE == HF_DEPLOYED_CONNECTION_MODE:
+        catalog = _voice_cache().current
+        if catalog is not None:
+            return catalog
+    return VoiceCatalog(HF_DEFAULTS.voice, tuple(HF_AVAILABLE_VOICES))
+
+
 def get_available_voices() -> list[str]:
-    """Return the curated Hugging Face voice list."""
-    return list(HF_AVAILABLE_VOICES)
+    """Return the current voice IDs without waiting for a network request."""
+    return list(_active_voice_catalog().voices)
 
 
 def get_default_voice() -> str:
-    """Return the default Hugging Face voice."""
-    return HF_DEFAULTS.voice
+    """Return the active backend's default voice."""
+    return _active_voice_catalog().default
 
 
 def get_hf_session_url() -> str | None:
