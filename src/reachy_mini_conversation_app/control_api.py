@@ -2,7 +2,7 @@
 
 It turns privacy on and off, streams the camera as MJPEG, turns the head (lifting it while he sleeps, without
 waking him) or follows the phone's tilt, carries the intercom, puts him to sleep or wakes him, manages enrolled faces, marks a call he missed and records someone
-calling him for the wake word to learn their voice.
+calling him for the wake word to learn their voice. It also tells stories on a phone (phone_story.py).
 """
 
 import io
@@ -26,6 +26,7 @@ from starlette.requests import HTTPConnection
 from reachy_mini_conversation_app.privacy import PRIVACY, quiet_now
 from reachy_mini_conversation_app.intercom import Talk, IntercomSession, talk_samples
 from reachy_mini_conversation_app.face_routes import register_face_routes
+from reachy_mini_conversation_app.phone_story import PhoneStories
 from reachy_mini_conversation_app.camera_frames import capture_jpeg
 from reachy_mini_conversation_app.home_controls import HomeControls
 from reachy_mini_conversation_app.memory_routes import register_memory_routes
@@ -94,11 +95,13 @@ class ControlApi:
         runtime: HybridRuntime | None,
         token: str,
         wake_store: WakeLearningStore | None = None,
+        phone_stories: PhoneStories | None = None,
     ) -> None:
-        """Serve ``deps``' robot, movement, faces and call service, the hybrid ``runtime`` and wake learning."""
+        """Serve ``deps``' robot, movement, faces and call service, the hybrid ``runtime``, wake learning and stories."""
         self._deps = deps
         self._runtime = runtime
         self._wake_store = wake_store
+        self._phone_stories = phone_stories
         self._token = token
         self._peek = (0.0, 0.0)
         self._home = HomeControls(deps)
@@ -433,6 +436,23 @@ class ControlApi:
                 return
             await self._carry_intercom(websocket)
 
+        @app.websocket("/phone-story")
+        async def _phone_story(websocket: WebSocket) -> None:
+            if self._denied(websocket) is not None:
+                await websocket.close(code=1008)
+                return
+            await websocket.accept()
+            key = websocket.query_params.get("key", "")
+            stories = self._phone_stories
+            problem = stories.refusal(key) if stories is not None else "Stories aren't available."
+            if problem:
+                await websocket.send_json({"error": problem})
+                await websocket.close()
+                return
+            assert stories is not None
+            language = "it" if websocket.query_params.get("language") == "it" else "es"
+            await self._carry_phone_story(websocket, stories, key, language)
+
         @app.websocket("/look")
         async def _look(websocket: WebSocket) -> None:
             if self._denied(websocket) is not None:
@@ -584,6 +604,49 @@ class ControlApi:
             runtime_loop.call_soon_threadsafe(runtime.close_intercom, tap)
             if talk is not None:
                 talk.end()
+        try:
+            await websocket.close()
+        except RuntimeError:
+            pass  # already closed by the phone
+
+    async def _carry_phone_story(self, websocket: WebSocket, stories: PhoneStories, key: str, language: str) -> None:
+        """Tell ``key`` on the phone until the stories end or the phone goes."""
+
+        async def send(message: str | bytes) -> None:
+            if isinstance(message, bytes):
+                await websocket.send_bytes(message)
+            else:
+                await websocket.send_text(message)
+
+        story = stories.session(send)
+        stories.busy = True
+
+        async def receive() -> None:
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    return
+                data = message.get("bytes")
+                story.received(data if data is not None else str(message.get("text") or ""))
+
+        try:
+            async with anyio.create_task_group() as group:
+
+                async def until_done(job: Callable[[], Coroutine[Any, Any, None]]) -> None:
+                    try:
+                        await job()
+                    except (WebSocketDisconnect, RuntimeError, OSError):
+                        pass  # the phone went
+                    except Exception as error:
+                        logger.warning("Phone story stopped: %s", type(error).__name__)
+                    finally:
+                        group.cancel_scope.cancel()  # one ending ends them all
+
+                group.start_soon(until_done, lambda: story.tell(key, language))
+                group.start_soon(until_done, receive)
+        finally:
+            stories.busy = False
+            logger.info("Phone story closed")
         try:
             await websocket.close()
         except RuntimeError:

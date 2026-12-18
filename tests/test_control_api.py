@@ -16,8 +16,12 @@ from fastapi.testclient import TestClient
 
 from reachy_mini_conversation_app import control_api, camera_frames
 from reachy_mini_conversation_app.privacy import PrivacySwitch
+from reachy_mini_conversation_app.games.base import Game, GameContext
 from reachy_mini_conversation_app.control_api import PEEK_YAW_STEP, PEEK_PITCH_STEP, ControlApi, load_or_create_token
+from reachy_mini_conversation_app.phone_story import PhoneStories
+from reachy_mini_conversation_app.games.catalog import GameInfo
 from reachy_mini_conversation_app.wake_learning.store import WakeLearningStore
+from reachy_mini_conversation_app.games.big_brain_audio import RATE
 
 
 TOKEN = "secret-token"
@@ -484,6 +488,54 @@ def test_be_reachy_turns_the_head_where_the_phone_points_until_it_leaves(switch:
         socket.send_json({"yaw": -30, "pitch": 10})
     assert _eventually(lambda: movement.stop_looking_remotely.called)
     assert [c.args for c in movement.look_remotely.call_args_list] == [(12.5, -4.0), (-30.0, 10.0)]
+
+
+class _PhoneStory(Game):
+    """A story that plays one line on the phone and ends."""
+
+    info = GameInfo(
+        key="cuento", names=frozenset(), title={"es": "El cuento", "it": "La storia"}, pitch={}, rules="", kind="story"
+    )
+
+    async def play(self, context: GameContext) -> None:
+        assert context.services.say_audio is not None
+        await context.services.say_audio(RATE, np.zeros(240, dtype=np.int16), "Había una vez", context.language, None)
+
+
+def test_a_story_plays_on_the_phone_until_it_ends(switch: PrivacySwitch) -> None:
+    """The phone gets the story's audio and a mark, says it played, and the story ends; privacy does not stop it."""
+    switch.set(True)
+    api, _, _ = _api()
+    stories = PhoneStories({"cuento": _PhoneStory})
+    api._phone_stories = stories
+    with _client(api).websocket_connect("/phone-story?key=cuento&language=it", headers=AUTH) as socket:
+        assert socket.receive_json() == {"ready": True, "rate": RATE}
+        assert socket.receive_json() == {"story": "cuento", "title": "La storia"}
+        assert len(socket.receive_bytes()) == 480
+        mark = socket.receive_json()
+        assert mark == {"clip": 1, "listen": 0.0}
+        assert stories.busy
+        socket.send_json({"played": 1})
+        assert socket.receive_json() == {"end": True}
+    assert _eventually(lambda: not stories.busy)
+
+
+@pytest.mark.parametrize(
+    ("query", "busy", "error"),
+    [
+        ("key=nope", False, "That story isn't here."),
+        ("key=cuento", True, "A story is already playing on a phone."),
+        ("key=cuento&none=1", False, "Stories aren't available."),
+    ],
+)
+def test_a_story_on_the_phone_is_refused(switch: PrivacySwitch, query: str, busy: bool, error: str) -> None:
+    """An unknown story, a second phone or no stories at all: the phone is told why."""
+    api, _, _ = _api()
+    if "none" not in query:
+        api._phone_stories = PhoneStories({"cuento": _PhoneStory})
+        api._phone_stories.busy = busy
+    with _client(api).websocket_connect(f"/phone-story?{query}", headers=AUTH) as socket:
+        assert socket.receive_json() == {"error": error}
 
 
 def _eventually(check: Any, timeout: float = 2.0) -> bool:

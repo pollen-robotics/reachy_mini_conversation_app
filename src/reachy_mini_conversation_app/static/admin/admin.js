@@ -1096,8 +1096,8 @@ function renderGames(status) {
   const mood = reachyState(status);
   const blocked = mood === "private" ? "Privacy is on. Turn it off to play." : !status.app.running ? "Reachy isn't running." : !game ? "Games aren't set up on Reachy." : "";
   for (const note of [$("#games-note"), $("#stories-note")]) {
-    note.textContent = blocked;
-    note.hidden = !blocked;
+    note.textContent = note.id === "stories-note" && mood === "private" ? "Privacy is on. Stories can still play on your phone." : blocked;
+    note.hidden = !note.textContent;
   }
   // The kids may start 3 stories before noon and 3 after; one started here is not counted.
   const told = game ? game.stories : null;
@@ -1128,6 +1128,12 @@ function renderGames(status) {
       });
     return button;
   };
+  // A story can also play on this phone (Reachy's speaker and mic not needed), even with privacy on at home.
+  const onPhone = (each) => {
+    const button = el("button", { className: "pill small soft", type: "button", disabled: !status.app.running || !game }, [icon("screen"), "On phone"]);
+    button.onclick = () => openPhoneStory(each.key, gameName(each.key, each.title));
+    return button;
+  };
   const facts = (key) => el("ul", { className: "game-facts" }, ((GAME_CARDS[key] || {}).facts || []).map((fact) => el("li", {}, fact)));
   const say = (each) => {
     const spoken = isStory(each.key) ? storyLanguage : language;
@@ -1149,7 +1155,7 @@ function renderGames(status) {
       el("div", { className: "game-body" }, [
         el("p", { className: "game-pitch" }, (each.pitch && (each.pitch[isStory(each.key) ? storyLanguage : language] || each.pitch.en)) || ""),
         facts(each.key),
-        el("div", { className: "game-foot" }, [say(each), play(each)]),
+        el("div", { className: "game-foot" }, [say(each), shelf === "stories" ? el("div", { className: "game-buttons" }, [onPhone(each), play(each)]) : play(each)]),
       ]),
     ]);
   };
@@ -1168,6 +1174,270 @@ function renderGames(status) {
   // Stories have their own tab; its hint and language switch are in the page.
   $("#story-list").replaceChildren(...games.filter((each) => shelfOf(each) === "stories").map((each) => card(each, "stories")));
 }
+
+// Stories on the phone ---------------------------------------------------------------------------
+// The story plays here instead of on Reachy (phone_story.py): the Mac mini sends each line, and after a question
+// the phone records the kids for the listening window, and only then. The sound goes through an <audio> element,
+// so it keeps playing with the screen locked, like a music app, with pause and stop on the lock screen. Pictures
+// are optional: on, they fill the screen and keep it awake; off, it is sound only and the phone can lock.
+
+const STORY_PLAY_LEAD_S = 0.25; // a little buffer against the cell network's jitter
+const STORY_MIC_CHUNK_S = 0.1;
+
+function storyPictures() {
+  try {
+    return localStorage.getItem("reachy-story-pictures") !== "off";
+  } catch (error) {
+    return true;
+  }
+}
+
+const story = {
+  socket: null, context: null, out: null, rate: 24000, playAt: 0, last: null, mic: null, listening: null,
+  paused: false, title: "", art: "", pictures: storyPictures(), wakeLock: null,
+};
+
+function storyShown(stateText) {
+  const listening = Boolean(story.listening);
+  const label = stateText || (story.paused ? "Paused" : listening ? "Listening…" : "Playing");
+  const chip = $("#phone-story-state");
+  chip.textContent = label;
+  chip.classList.toggle("listening", listening && !story.paused);
+  $("#phone-story-title").textContent = story.title;
+  $("#phone-story-picture").hidden = !story.pictures || !story.art;
+  const pictures = $("#phone-story-pictures");
+  pictures.setAttribute("aria-pressed", String(story.pictures));
+  pictures.setAttribute("aria-label", story.pictures ? "Hide the pictures (sound only)" : "Show the pictures");
+  const pause = $("#phone-story-pause");
+  pause.replaceChildren(icon(story.paused ? "play" : "pause"));
+  pause.setAttribute("aria-label", story.paused ? "Resume" : "Pause");
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = story.paused ? "paused" : "playing";
+}
+
+function storyMetadata() {
+  if (!("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+  const artwork = story.art
+    ? [{ src: story.art, sizes: "1024x683", type: "image/jpeg" }]
+    : [{ src: "/static/admin/icon-512.png", sizes: "512x512", type: "image/png" }];
+  navigator.mediaSession.metadata = new MediaMetadata({ title: story.title, artist: "Richie", album: "Stories", artwork });
+}
+
+async function storyAwake() {
+  // Pictures on: keep the screen on so they can be seen; off, let the phone lock (the story keeps playing).
+  if (story.pictures && story.socket && !story.wakeLock && navigator.wakeLock) {
+    try {
+      story.wakeLock = await navigator.wakeLock.request("screen");
+      story.wakeLock.addEventListener("release", () => (story.wakeLock = null));
+    } catch (error) {
+      story.wakeLock = null;
+    }
+  } else if (!story.pictures && story.wakeLock) {
+    story.wakeLock.release().catch(() => {});
+    story.wakeLock = null;
+  }
+}
+
+async function openPhoneStory(key, title) {
+  if (story.socket || story.context) return; // already playing, or asking for the mic
+  const { storyLanguage } = gamePrefs();
+  // Made on the tap, so the phone lets it play and asks for the mic now, not in the middle of the story.
+  const context = new AudioContext({ sampleRate: story.rate, latencyHint: "playback" });
+  story.context = context;
+  const out = context.createMediaStreamDestination();
+  const player = $("#phone-story-audio");
+  player.srcObject = out.stream;
+  player.play().catch(() => {});
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      // No noise suppression or auto-gain: a roar or a blow must stand out of the car's hum as it is.
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: false },
+    });
+  } catch (error) {
+    closePhoneStory();
+    toast("The phone's mic isn't allowed. Allow it for this site so Richie can hear the kids.", "bad");
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([MIC_WORKLET], { type: "text/javascript" }));
+  try {
+    await context.audioWorklet.addModule(url);
+  } catch (error) {
+    stream.getTracks().forEach((track) => track.stop());
+    closePhoneStory();
+    toast("This phone can't play stories here.", "bad");
+    return;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  const node = new AudioWorkletNode(context, "intercom-mic");
+  const silent = context.createGain();
+  silent.gain.value = 0;
+  context.createMediaStreamSource(stream).connect(node);
+  node.connect(silent).connect(out); // kept in the graph so it runs
+  node.port.onmessage = (event) => storyHeard(event.data);
+  Object.assign(story, { context, out, mic: { stream, node, pending: [] }, playAt: 0, last: null, listening: null, paused: false, title, art: "" });
+
+  const query = new URLSearchParams({ key, language: storyLanguage });
+  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/phone-story?${query}`);
+  socket.binaryType = "arraybuffer";
+  story.socket = socket;
+  socket.onmessage = (event) => storyMessage(socket, event.data);
+  socket.onclose = () => {
+    if (story.socket !== socket) return;
+    toast("The story stopped: the connection to Richie was lost.", "bad");
+    closePhoneStory();
+  };
+  storyActions({ play: () => storyPause(false), pause: () => storyPause(true), stop: closePhoneStory });
+  storyMetadata();
+  $("#phone-story").hidden = false;
+  storyShown("Starting…");
+  storyAwake();
+}
+
+function storyMessage(socket, data) {
+  if (story.socket !== socket) return;
+  if (typeof data !== "string") return storyPlay(data);
+  let message = {};
+  try {
+    message = JSON.parse(data);
+  } catch (error) {
+    return;
+  }
+  if (message.error) {
+    toast(message.error, "bad");
+    closePhoneStory();
+  } else if (message.ready) {
+    story.rate = message.rate || story.rate;
+  } else if (message.story) {
+    story.title = message.title || story.title;
+    story.art = "";
+    storyMetadata();
+    storyShown();
+  } else if (message.picture) {
+    story.art = message.picture;
+    $("#phone-story-picture").src = message.picture;
+    storyMetadata();
+    storyShown();
+  } else if (message.clip !== undefined) {
+    storyMark(message.clip, message.listen || 0);
+  } else if (message.end) {
+    story.socket = null;
+    socket.close();
+    toast("The story is over.");
+    closePhoneStory();
+  }
+}
+
+function storyPlay(buffer) {
+  const context = story.context;
+  const samples = new Int16Array(buffer);
+  if (!context || !samples.length) return;
+  const audio = context.createBuffer(1, samples.length, story.rate);
+  const channel = audio.getChannelData(0);
+  for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
+  const now = context.currentTime;
+  if (story.playAt < now) story.playAt = now + STORY_PLAY_LEAD_S;
+  const source = context.createBufferSource();
+  source.buffer = audio;
+  source.connect(story.out);
+  source.start(story.playAt);
+  story.playAt += audio.duration;
+  story.last = source;
+}
+
+// A mark follows each line: once the line has played, say so, then listen if it was a question.
+function storyMark(mark, listen) {
+  const last = story.last;
+  story.last = null;
+  const played = () => {
+    if (!story.socket || story.socket.readyState !== WebSocket.OPEN) return;
+    story.socket.send(JSON.stringify({ played: mark }));
+    if (listen > 0) {
+      story.mic.pending = [];
+      story.listening = { mark, left: Math.round(listen * story.rate) };
+      storyShown();
+    }
+  };
+  if (last && story.context.currentTime < story.playAt) last.onended = played;
+  else played();
+}
+
+function storyHeard(floats) {
+  const listening = story.listening;
+  if (!listening || story.paused || !story.socket || story.socket.readyState !== WebSocket.OPEN) return;
+  const take = floats.subarray(0, Math.min(floats.length, listening.left));
+  listening.left -= take.length;
+  story.mic.pending.push(take);
+  const total = story.mic.pending.reduce((sum, part) => sum + part.length, 0);
+  const done = listening.left <= 0;
+  if (total >= story.rate * STORY_MIC_CHUNK_S || done) {
+    const pcm = new Int16Array(total);
+    let at = 0;
+    for (const part of story.mic.pending) {
+      for (let i = 0; i < part.length; i++) pcm[at++] = Math.max(-32768, Math.min(32767, Math.round(part[i] * 32767)));
+    }
+    story.mic.pending = [];
+    story.socket.send(pcm.buffer);
+  }
+  if (done) {
+    story.socket.send(JSON.stringify({ heard: listening.mark }));
+    story.listening = null;
+    storyShown();
+  }
+}
+
+function storyPause(paused) {
+  if (!story.socket || story.paused === paused) return;
+  story.paused = paused;
+  if (paused) story.context.suspend();
+  else story.context.resume();
+  if (story.socket.readyState === WebSocket.OPEN) story.socket.send(JSON.stringify({ pause: paused }));
+  storyShown();
+}
+
+function closePhoneStory() {
+  const socket = story.socket;
+  story.socket = null;
+  if (socket && socket.readyState <= WebSocket.OPEN) socket.close();
+  if (story.mic) story.mic.stream.getTracks().forEach((track) => track.stop());
+  if (story.context) story.context.close();
+  if (story.wakeLock) story.wakeLock.release().catch(() => {});
+  Object.assign(story, { context: null, out: null, mic: null, last: null, listening: null, wakeLock: null, art: "" });
+  $("#phone-story-audio").srcObject = null;
+  $("#phone-story-picture").removeAttribute("src");
+  if ("mediaSession" in navigator) navigator.mediaSession.metadata = null;
+  storyActions({ play: null, pause: null, stop: null });
+  $("#phone-story").hidden = true;
+}
+
+// The lock screen's play, pause and stop; a browser without one of them throws for it.
+function storyActions(handlers) {
+  if (!("mediaSession" in navigator)) return;
+  for (const [action, handler] of Object.entries(handlers)) {
+    try {
+      navigator.mediaSession.setActionHandler(action, handler);
+    } catch (error) {
+      // not offered on this phone
+    }
+  }
+}
+
+$("#phone-story-close").addEventListener("click", closePhoneStory);
+$("#phone-story-pause").addEventListener("click", () => storyPause(!story.paused));
+$("#phone-story-pictures").addEventListener("click", () => {
+  story.pictures = !story.pictures;
+  try {
+    localStorage.setItem("reachy-story-pictures", story.pictures ? "on" : "off");
+  } catch (error) {
+    // private mode: it just isn't remembered
+  }
+  storyShown();
+  storyAwake();
+});
+// The screen wake lock goes when the phone is put away; it comes back when the player is seen again.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) storyAwake();
+});
 
 // Wake word -------------------------------------------------------------------------------------
 

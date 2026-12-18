@@ -1,0 +1,213 @@
+"""Stories on a phone: lines played there, the children heard through its mic, the next story picked, pauses."""
+
+import io
+import json
+import asyncio
+from typing import Any
+from collections.abc import Sequence
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from reachy_mini_conversation_app import phone_story
+from reachy_mini_conversation_app.games.base import Game, GameContext
+from reachy_mini_conversation_app.phone_story import JOINED, PhoneStory, PhoneStories, joined_in
+from reachy_mini_conversation_app.games.catalog import GameInfo
+from reachy_mini_conversation_app.games.big_brain_audio import RATE
+
+
+def _noise(seconds: float, db: float, seed: int = 0) -> np.ndarray[Any, np.dtype[np.int16]]:
+    """Return white noise at ``db`` RMS below full scale."""
+    level = 10 ** (db / 20) * 32768
+    samples = np.random.default_rng(seed).normal(0, level, int(RATE * seconds))
+    return np.clip(samples, -32768, 32767).astype(np.int16)
+
+
+def _car(roar: bool) -> np.ndarray[Any, np.dtype[np.int16]]:
+    """Five seconds of a car's hum at -35 dB, with a one-second roar at -12 dB in the middle when ``roar``."""
+    samples = _noise(5.0, -35.0)
+    if roar:
+        samples[2 * RATE : 3 * RATE] += _noise(1.0, -12.0, seed=1)
+    return samples
+
+
+def test_a_roar_counts_over_the_cars_hum_and_the_hum_alone_does_not() -> None:
+    """Joining in is a noise clearly over the window's own hum; a loud car alone, or a faint blip, is not."""
+    assert joined_in(_car(roar=True), RATE)
+    assert not joined_in(_car(roar=False), RATE)
+    quiet = _noise(5.0, -70.0)
+    quiet[RATE : RATE + RATE // 2] += _noise(0.5, -55.0, seed=2)  # well over a silent room, but under the floor
+    assert not joined_in(quiet, RATE)
+    assert not joined_in(np.zeros(0, dtype=np.int16), RATE)
+
+
+def _info(key: str) -> GameInfo:
+    return GameInfo(
+        key=key,
+        names=frozenset({key}),
+        title={"es": f"Cuento {key}", "it": f"Storia {key}", "en": key},
+        pitch={},
+        rules="",
+        kind="story",
+        languages=("es", "it"),
+    )
+
+
+class _Story(Game):
+    """A story with one line, one noise, one choice (with hints), and maybe a next story."""
+
+    def __init__(self, key: str, following: str | None = None) -> None:
+        self.info = _info(key)
+        self.following = following
+        self.answers: list[str | None] = []
+
+    async def play(self, context: GameContext) -> None:
+        services = context.services
+        assert services.say_audio is not None and not services.can_pat
+        tone = np.full(RATE // 10, 1000, dtype=np.int16)
+        await services.say_audio(RATE, tone, "Había una vez", context.language, None)
+        for cloud in (False, True):
+            services.hint_answers(["roja", "azul"] if cloud else [])
+            answered: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+            async def answer(text: str, answered: asyncio.Future[str] = answered) -> None:
+                answered.set_result(text)
+
+            await services.say_audio(RATE, tone, "¿?", context.language, answer, listen_s=1.0, cloud=cloud)
+            self.answers.append(await asyncio.wait_for(answered, 5.0))
+        services.show(_png())
+        context.next_game = self.following
+
+
+def _png() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("L", (1536, 1024), 128).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+class _Phone:
+    """The phone's end: plays each mark at once, then answers a question with ``heard`` and says it is done."""
+
+    def __init__(self, heard: np.ndarray[Any, np.dtype[np.int16]]) -> None:
+        self.heard = heard
+        self.messages: list[dict[str, Any]] = []
+        self.audio = 0
+        self.story: PhoneStory | None = None
+
+    async def send(self, message: str | bytes) -> None:
+        if isinstance(message, bytes):
+            self.audio += len(message)
+            return
+        payload = json.loads(message)
+        self.messages.append(payload)
+        if "clip" in payload:
+            assert self.story is not None
+            self.story.received(json.dumps({"played": payload["clip"]}))
+            if payload["listen"]:
+                assert payload["listen"] == pytest.approx(1.0 + phone_story.LISTEN_TAIL_S)
+                for at in range(0, len(self.heard), RATE // 10):
+                    self.story.received(self.heard[at : at + RATE // 10].astype("<i2").tobytes())
+                self.story.received(json.dumps({"heard": payload["clip"]}))
+
+
+def _session(
+    stories: dict[str, Game], heard: np.ndarray[Any, np.dtype[np.int16]], **hearing: Any
+) -> tuple[PhoneStory, _Phone]:
+    phone = _Phone(heard)
+    session = PhoneStories({key: (lambda game=game: game) for key, game in stories.items()}, **hearing).session(
+        phone.send
+    )
+    phone.story = session
+    return session, phone
+
+
+@pytest.mark.asyncio
+async def test_a_story_plays_on_the_phone_and_hears_the_children() -> None:
+    """Every line plays there; the roar counts without a speech model; the choice goes to Scribe with its hints."""
+    heard_by_scribe: list[tuple[int, Sequence[str]]] = []
+
+    async def scribe(audio: Any, hints: Sequence[str]) -> str:
+        heard_by_scribe.append((audio[0], tuple(hints)))
+        return "¡la roja!"
+
+    async def local(audio: Any, *, language: str = "") -> str:
+        raise AssertionError("Scribe heard it")
+
+    game = _Story("a")
+    session, phone = _session({"a": game}, _car(roar=True), cloud=scribe, local=local)
+    await asyncio.wait_for(session.tell("a", "it"), 10.0)
+    assert game.answers == [JOINED, "¡la roja!"]
+    assert heard_by_scribe == [(RATE, ("roja", "azul"))]
+    assert phone.messages[0] == {"ready": True, "rate": RATE}
+    assert phone.messages[1] == {"story": "a", "title": "Storia a"}
+    assert [m["clip"] for m in phone.messages if "clip" in m] == [1, 2, 3]
+    assert phone.messages[-2]["picture"].startswith("data:image/jpeg;base64,")
+    assert phone.messages[-1] == {"end": True}
+    assert phone.audio == 3 * RATE // 10 * 2
+
+
+@pytest.mark.asyncio
+async def test_silence_is_heard_as_nothing_and_a_failed_scribe_falls_back_to_the_local_model() -> None:
+    """The hum alone does not join in; Scribe failing hands the choice to the local speech model, in the language."""
+
+    async def scribe(audio: Any, hints: Sequence[str]) -> str:
+        raise TimeoutError
+
+    languages: list[str] = []
+
+    async def local(audio: Any, *, language: str = "") -> str:
+        languages.append(language)
+        return ""
+
+    game = _Story("a")
+    session, _ = _session({"a": game}, _car(roar=False), cloud=scribe, local=local)
+    await asyncio.wait_for(session.tell("a", "es"), 10.0)
+    assert game.answers == ["", ""]
+    assert languages == ["es"]
+
+
+@pytest.mark.asyncio
+async def test_the_story_picked_at_the_end_is_told_next() -> None:
+    """Another story picked at "¿Otro cuento?" is told on the same phone, then the stories end."""
+    first, second = _Story("a", following="b"), _Story("b")
+    session, phone = _session({"a": first, "b": second}, _car(roar=False))
+    await asyncio.wait_for(session.tell("a", "es"), 10.0)
+    assert [m["story"] for m in phone.messages if "story" in m] == ["a", "b"]
+    assert second.answers == ["", ""]
+    assert phone.messages[-1] == {"end": True}
+
+
+@pytest.mark.asyncio
+async def test_a_pause_on_the_phone_holds_the_story() -> None:
+    """Pausing stops the story's clock and its waits; resuming lets it go on."""
+
+    class Waiting(Game):
+        info = _info("w")
+
+        async def play(self, context: GameContext) -> None:
+            await context.sleep(0.2)
+
+    phones: list[str | bytes] = []
+
+    async def send(message: str | bytes) -> None:
+        phones.append(message)
+
+    session = PhoneStories({"w": Waiting}).session(send)
+    telling = asyncio.create_task(session.tell("w", "es"))
+    await asyncio.sleep(0.05)
+    session.received('{"pause": true}')
+    await asyncio.sleep(0.4)
+    assert not telling.done()
+    session.received('{"pause": false}')
+    await asyncio.wait_for(telling, 2.0)
+    assert json.loads(phones[-1]) == {"end": True}
+
+
+def test_only_known_stories_and_one_phone_at_a_time() -> None:
+    """A story that isn't here, or a second phone, is refused with a reason."""
+    stories = PhoneStories({"a": lambda: _Story("a")})
+    assert stories.refusal("a") == ""
+    assert stories.refusal("nope") == "That story isn't here."
+    stories.busy = True
+    assert stories.refusal("a") == "A story is already playing on a phone."

@@ -714,6 +714,28 @@ dialog { color: var(--ink); }
 }
 .voice-cycle.on { background: var(--plum); }
 
+/* A story on the phone: the picture full screen (or a dark screen for sound only), whether it plays or listens. */
+.phone-story { position: fixed; inset: 0; z-index: 50; background: #0b0d1c; overflow: hidden; display: grid; place-items: center; }
+.phone-story img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; user-select: none; }
+.phone-story .round { background: rgba(10, 12, 28, .55); backdrop-filter: blur(8px); color: #fff; }
+.phone-story .round[aria-pressed="false"] { opacity: .5; }
+.phone-story .be-hint { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-story .be-bottom { justify-content: center; }
+.story-state {
+  position: relative; margin: 0; padding: 10px 20px; border-radius: 999px; color: #fff; font: 700 17px var(--display);
+  background: rgba(10, 12, 28, .55); backdrop-filter: blur(8px);
+}
+.story-state.listening { background: var(--sun); color: var(--sun-ink); }
+@media (prefers-reduced-motion: no-preference) { .story-state.listening { animation: story-listen 1.4s ease-in-out infinite; } }
+@keyframes story-listen {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--sun) 60%, transparent); }
+  50% { box-shadow: 0 0 0 14px color-mix(in srgb, var(--sun) 0%, transparent); }
+}
+.phone-story:has(img:not([hidden])) .story-state { position: absolute; bottom: calc(96px + env(safe-area-inset-bottom)); }
+.story-pause { width: 64px; height: 64px; }
+.story-pause .icon { width: 28px; height: 28px; }
+.game-buttons { display: flex; gap: 8px; flex: none; }
+
 /* Devices ---------------------------------------------------------------------------------------- */
 
 .camera-link { text-decoration: none; margin-top: 4px; }

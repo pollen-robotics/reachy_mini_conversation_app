@@ -26,6 +26,7 @@ from reachy_mini_conversation_app.utils import (
 from reachy_mini_conversation_app.privacy import PRIVACY, quiet_now, listening_allowed
 from reachy_mini_conversation_app.wake_clips import WakeClipRecorder, wake_clips_directory
 from reachy_mini_conversation_app.control_api import ControlApi, load_or_create_token, start_control_server
+from reachy_mini_conversation_app.phone_story import PhoneStories
 from reachy_mini_conversation_app.eink_display import render_text
 from reachy_mini_conversation_app.loop_watchdog import watch_event_loop
 from reachy_mini_conversation_app.acoustic_wake_word import OpenWakeWordDetector
@@ -422,8 +423,11 @@ def _build_games(deps: Any, runtime: Any, movement: Any, robot: Any, calls: Any)
     return host
 
 
-def _story_games(game_data: Path) -> dict[str, Callable[[], Any]]:
-    """Return a factory for each story file that reads (games/story.py), recordings under ``game_data/stories``."""
+def _story_games(game_data: Path, screens: str = "screens") -> dict[str, Callable[[], Any]]:
+    """Return a factory for each story file that reads (games/story.py), recordings under ``game_data/stories``.
+
+    ``screens`` is the pictures' folder: the e-ink screens for Reachy, the drawings ("pictures") for a phone.
+    """
     from reachy_mini_conversation_app.games.story import StoryGame, StoryVoice
     from reachy_mini_conversation_app.games.catalog import GAMES
     from reachy_mini_conversation_app.games.kids_audio import KidsAudio
@@ -437,10 +441,10 @@ def _story_games(game_data: Path) -> dict[str, Callable[[], Any]]:
         return {}
     folder = game_data / "stories"
     sounds = KidsAudio(folder, {})  # stories/sounds/<name>/<take>.wav and chosen.json, as story_build.py makes them
-    common_voice = StoryVoice(folder / "common", cast)
+    common_voice = StoryVoice(folder / "common", cast, screens)
 
     def factory(story: Any) -> Callable[[], Any]:
-        voice = StoryVoice(folder / story.key, cast)
+        voice = StoryVoice(folder / story.key, cast, screens)
         return lambda: StoryGame(story, GAMES[story.key], voice, common, common_voice, sounds)
 
     return {key: factory(story) for key, story in stories.items() if key in GAMES}
@@ -1017,6 +1021,7 @@ def run(
 
     stream_manager: LocalStream | None = None
     hybrid_runtime: HybridRuntime | None = None
+    phone_stories: PhoneStories | None = None
     if config.HYBRID_RUNTIME_ENABLED:
         from reachy_mini_conversation_app.ambient import AmbientAudioBuffer
         from reachy_mini_conversation_app.wake_word import TranscriptWakeWordDetector, transcript_aliases
@@ -1198,6 +1203,12 @@ def run(
             else:
                 await SPOTIFY_DUCKER.session_ended()
 
+        # Game answers only (Eduardo agreed 2026-11-03): Scribe v2 in the cloud, the local model when it fails.
+        game_transcriber = (
+            ScribeTranscriber(config.ELEVENLABS_API_KEY)
+            if config.ELEVENLABS_API_KEY and config.GAME_ANSWERS_SCRIBE
+            else None
+        )
         hybrid_runtime = HybridRuntime(
             build_hybrid_handler,
             ambient_buffer=AmbientAudioBuffer(max_seconds=config.HYBRID_AMBIENT_BUFFER_SECONDS),
@@ -1222,12 +1233,7 @@ def run(
             speaking_callback=getattr(movement_manager, "set_speaking", None),
             request_transcriber=request_transcriber,
             name_check_transcriber=name_check_transcriber,
-            # Game answers only (Eduardo agreed 2026-11-03): Scribe v2 in the cloud, the local model when it fails.
-            game_transcriber=(
-                ScribeTranscriber(config.ELEVENLABS_API_KEY)
-                if config.ELEVENLABS_API_KEY and config.GAME_ANSWERS_SCRIBE
-                else None
-            ),
+            game_transcriber=game_transcriber,
             listening_observer=on_listening,
             # The thinking tilt starts when the speaker stops, not when Gemini hears the request again.
             thinking_observer=lambda thinking: (
@@ -1318,6 +1324,10 @@ def run(
             )
         deps.games = _build_games(deps, hybrid_runtime, movement_manager, robot, calls)
         games, writing = deps.games, deps.writing
+        # Stories told on a phone from the admin app, with its drawings and the same ways of hearing answers.
+        phone_stories = PhoneStories(
+            _story_games(Path(config.GAME_DATA_DIR), "pictures"), cloud=game_transcriber, local=request_transcriber
+        )
 
         def room_heard(text: str) -> bool:
             """Offer a room transcript to a ringing alarm ("¡para!"), the game, then writing practice ("pausa", "¡ya!")."""
@@ -1523,7 +1533,11 @@ def run(
         logger.info("Web UI available at http://localhost:7860")
 
     control = ControlApi(
-        deps, hybrid_runtime, load_or_create_token(Path(config.APP_CONTROL_TOKEN_FILE)), wake_store=wake_store
+        deps,
+        hybrid_runtime,
+        load_or_create_token(Path(config.APP_CONTROL_TOKEN_FILE)),
+        wake_store=wake_store,
+        phone_stories=phone_stories,
     )
     control_server = start_control_server(control, config.APP_CONTROL_PORT)
 

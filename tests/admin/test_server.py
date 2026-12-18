@@ -659,6 +659,31 @@ def test_the_intercom_is_relayed_both_ways_and_audited(admin: Admin, monkeypatch
     ]
 
 
+def test_a_story_on_the_phone_is_relayed_and_audited(admin: Admin, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The story and its language reach the app; who told which story is written down; a bad key goes nowhere."""
+    from starlette.websockets import WebSocketDisconnect
+
+    upstream = _Upstream(['{"ready": true}', b"\x01\x02"])
+    paths = _relay_to(monkeypatch, upstream)
+    with admin.client() as client:
+        with client.websocket_connect(
+            "/api/phone-story?key=tres_cerditos&language=it", headers=SOCKET_ORIGIN
+        ) as socket:
+            assert socket.receive_json() == {"ready": True}
+            assert socket.receive_bytes() == b"\x01\x02"
+            socket.send_text('{"played": 1}')
+            socket.send_bytes(b"\x03\x04")
+            socket.close()
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/api/phone-story?key=../x&language=es", headers=SOCKET_ORIGIN) as socket:
+                socket.receive_text()
+    assert paths == ["/phone-story?key=tres_cerditos&language=it"]
+    assert upstream.sent == ['{"played": 1}', b"\x03\x04"]
+    assert [(e["who"], e["action"], e["target"]) for e in admin.audit()] == [
+        ("eduardo@example.com", "told a story on the phone", "tres_cerditos"),
+    ]
+
+
 @pytest.mark.parametrize("headers", [{}, {"Origin": "http://evil.example"}])
 def test_sockets_from_another_page_are_refused(
     admin: Admin, monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]

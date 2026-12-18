@@ -107,6 +107,8 @@ class GameServices:
     decisions: Optional[DecisionAsk] = None
     # Up to the last N seconds of room audio (16 kHz mono WAV, excluding Reachy's own voice), or None.
     recent_audio: Optional[Callable[[float], Optional[bytes]]] = None
+    # Whether there is a head to pat: False when a story plays on a phone (phone_story.py).
+    can_pat: bool = True
     clock: Callable[[], float] = time.monotonic
 
 

@@ -48,6 +48,8 @@ audio is made once, ahead of time, so telling a story spends almost nothing.
 - Built in `games/story_limit.py` and the host; behavior and tests in
   [docs/features/games.md](../features/games.md).
 
+Stories can also play on a parent's phone (road trips): [phone-stories.md](phone-stories.md).
+
 ## How a story goes
 
 1. **Start** in one of three ways:

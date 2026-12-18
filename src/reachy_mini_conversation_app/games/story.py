@@ -46,6 +46,8 @@ CHOICE_LISTEN_S: Final[float] = 7.0
 ANSWER_MARGIN_S: Final[float] = 8.0
 # How long a pat may take to come.
 PAT_WAIT_S: Final[float] = 8.0
+# On a phone (nothing to pat), the beat of quiet before the knock.
+PHONE_PAT_PAUSE_S: Final[float] = 1.5
 # A move to copy lasts this long when the story doesn't say.
 COPY_S: Final[float] = 5.0
 # How long "¿Otro cuento?" listens.
@@ -163,15 +165,17 @@ def joined_in(text: str | None) -> bool:
 
 
 class StoryVoice:
-    """A story's recordings and screens: ``<folder>/voice/<clip id>.wav`` and ``<folder>/screens/<picture id>.png``.
+    """A story's recordings and screens: ``<folder>/voice/<clip id>.wav`` and ``<folder>/<screens>/<picture id>.png``.
 
-    Both are made by scripts/story_build.py.
+    Both are made by scripts/story_build.py: ``screens`` are ready for the e-ink screen, ``pictures`` the drawings
+    they were made from (what a phone shows).
     """
 
-    def __init__(self, folder: Path, cast: Mapping[str, Mapping[str, str]]) -> None:
-        """Read clips from ``folder`` for the voices in ``cast`` (role to ``{"voice": id}``)."""
+    def __init__(self, folder: Path, cast: Mapping[str, Mapping[str, str]], screens: str = "screens") -> None:
+        """Read clips from ``folder`` for the voices in ``cast`` (role to ``{"voice": id}``), pictures from ``screens``."""
         self._folder = folder
         self._cast = cast
+        self._screens = screens
         self._cache: dict[str, Audio | None] = {}
 
     def path(self, line: Line, language: str) -> Path:
@@ -180,8 +184,8 @@ class StoryVoice:
         return self._folder / "voice" / f"{clip_id(voice, language, line.tagged(language))}.wav"
 
     def screen(self, picture: Picture) -> bytes | None:
-        """Return ``picture`` ready for the e-ink screen, or None when it was not made."""
-        path = self._folder / "screens" / f"{picture.id}.png"
+        """Return ``picture`` as a PNG from the screens folder, or None when it was not made."""
+        path = self._folder / self._screens / f"{picture.id}.png"
         try:
             return path.read_bytes() if path.is_file() else None
         except OSError as error:
@@ -318,7 +322,15 @@ class StoryGame(Game):
         await self._say(context, step.lines["done" if joined_in(heard) else "without"])
 
     async def _pat(self, context: GameContext, step: Step) -> None:
-        """Wait for a pat on Richie's head (a knock on the door); without one, the knock comes anyway."""
+        """Wait for a pat on Richie's head (a knock on the door); without one, the knock comes anyway.
+
+        On a phone there is no head: its "pat my head" line is skipped, and after a short pause the knock comes.
+        """
+        if not context.services.can_pat:
+            await context.sleep(PHONE_PAT_PAUSE_S)
+            self._pending.append(step.sound)
+            await self._say(context, step.lines["without"])
+            return
         touches = context.services.touches
         seen = touches()
         await self._say(context, step.lines["ask"])

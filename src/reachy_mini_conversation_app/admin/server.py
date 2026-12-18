@@ -627,8 +627,8 @@ def create_app(
             action = "TV on" if payload["on"] else "TV off"
         return await control(request, f"/home/{part}", action, payload)
 
-    async def relay_socket(websocket: WebSocket, path: str, action: str = "") -> None:
-        """Carry ``websocket`` to the app's ``path`` both ways until either side goes; ``action`` is audited."""
+    async def relay_socket(websocket: WebSocket, path: str, action: str = "", target: str = "") -> None:
+        """Carry ``websocket`` to the app's ``path`` both ways until either side goes; ``action`` (on ``target``) is audited."""
         reason = refusal_reason(websocket, settings.allowed_logins)
         if reason:
             logger.warning("Admin socket refused path=%s reason=%s", websocket.url.path, reason)
@@ -644,7 +644,7 @@ def create_app(
             return
         who = _who(websocket)
         if action:
-            audit.append({"who": who, "action": action})
+            audit.append({"who": who, "action": action, **({"target": target} if target else {})})
             logger.info("%s by %s", action.capitalize(), who)
         talked = False
 
@@ -698,6 +698,15 @@ def create_app(
     @app.websocket("/api/look")
     async def _look(websocket: WebSocket) -> None:
         await relay_socket(websocket, "/look")
+
+    @app.websocket("/api/phone-story")
+    async def _phone_story(websocket: WebSocket) -> None:
+        key = websocket.query_params.get("key", "")
+        language = "it" if websocket.query_params.get("language") == "it" else "es"
+        if not (key.isascii() and key.replace("_", "").isalnum()):
+            await websocket.close(code=1008)
+            return
+        await relay_socket(websocket, f"/phone-story?key={key}&language={language}", "told a story on the phone", key)
 
     @app.get("/api/camera")
     async def _camera(request: Request, fast: bool = False) -> Response:

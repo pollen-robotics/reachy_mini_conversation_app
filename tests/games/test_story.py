@@ -411,6 +411,25 @@ async def test_a_story_with_the_children_joining_in(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_story_on_a_phone_skips_the_pat_and_knocks_after_a_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No head to pat: "¡Toquen!" is not asked; after a short pause the knock comes with its "without" line."""
+    monkeypatch.setattr(story_mode, "PHONE_PAT_PAUSE_S", 0.05)
+    reachy = FakeReachy(real_clock=True, recorded=True)
+    reachy.services.can_pat = False
+    factory = _game(_folder(tmp_path), tmp_path / "data", record=True)
+    host = GameHost(reachy.services, {"test_story": factory})
+    answering = asyncio.create_task(_answer_clips(reachy, {"¿Otro cuento?": "no"}))
+    assert host.start("test_story", "es") is None
+    await _until(lambda: host.state.value == "idle", 8.0)
+    answering.cancel()
+    said = [text for text, _ in reachy.clips]
+    assert "¡Toquen!" not in said and "¡Toc toc, bien!" not in said
+    assert "Tocó el lobo." in said
+
+
+@pytest.mark.asyncio
 async def test_a_story_nobody_joins_in_still_ends(tmp_path: Path) -> None:
     """Silence everywhere: one "¡Más fuerte!", the story does it itself, Richie picks, and it says goodbye."""
     reachy = FakeReachy(real_clock=True, recorded=True)

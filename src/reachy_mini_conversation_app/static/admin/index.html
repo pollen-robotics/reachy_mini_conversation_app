@@ -624,6 +624,20 @@
     </div>
   </div>
 
+  <div id="phone-story" class="phone-story" hidden>
+    <img id="phone-story-picture" alt="" draggable="false" hidden>
+    <div class="be-top">
+      <button id="phone-story-close" class="round" type="button" aria-label="Stop the story"><svg class="icon"><use href="#i-x"/></svg></button>
+      <p id="phone-story-title" class="be-hint"></p>
+      <button id="phone-story-pictures" class="round" type="button" aria-pressed="true" aria-label="Hide the pictures (sound only)"><svg class="icon"><use href="#i-image"/></svg></button>
+    </div>
+    <p id="phone-story-state" class="story-state" role="status">Starting…</p>
+    <div class="be-bottom">
+      <button id="phone-story-pause" class="round story-pause" type="button" aria-label="Pause"><svg class="icon"><use href="#i-pause"/></svg></button>
+    </div>
+    <audio id="phone-story-audio"></audio>
+  </div>
+
   <div id="toast" class="toast" role="status" popover="manual"></div>
   <script>
     // The app's code was refused or cut off (Tailscale reconnecting): reload a few times rather than sit dead.
