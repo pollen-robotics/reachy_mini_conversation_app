@@ -231,7 +231,7 @@ Every bundled profile enables `head_tracking` by default; users can still disabl
 | `pollen_robotics_reachy_mini_knowledge_tool__search_docs` | Search the official Reachy Mini FAQ and troubleshooting documentation. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-knowledge-tool`. |
 
 > [!NOTE]
-> `remember`/`forget` facts are stored in `memory.v1.json` inside the app's instance data directory (`~/.local/share/reachy_mini_conversation_app/` by default, or the instance path used by the desktop launcher). `forget` only removes facts matched by query. The greeting uses a separate `session_context.v1.json` for elapsed time, recent openings, Wi-Fi, timezone, scene and topics. Without `TZ`, the app queries [ipwho.is](https://ipwho.is) when the timezone is unknown or the network changes. **Clear memory** deletes the context and clears all facts. Clearing or disabling memory stops automatic notes for the rest of the conversation so its history cannot be saved again. They resume on the next conversation with memory enabled.
+> `remember`/`forget` facts are stored in `memory.v1.json` inside the app's instance data directory (`~/.local/share/reachy_mini_conversation_app/` by default, or the instance path used by the desktop launcher). `forget` only removes facts matched by query. The greeting uses a separate `session_context.v1.json` for elapsed time, recent openings, Wi-Fi, timezone, scene and topics. Without `TZ`, the app queries [ipwho.is](https://ipwho.is) when the timezone is unknown or the network changes. **Clear memory** deletes the context and clears all facts. After clearing memory or turning it back on, automatic notes resume right away and leave out what was said before.
 
 ## Creating and adding tools
 

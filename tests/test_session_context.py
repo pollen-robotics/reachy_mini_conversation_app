@@ -9,7 +9,7 @@ import pytest
 import reachy_mini_conversation_app.session_context as session_context_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.memory import MemorySession, clear_memory_facts
+from reachy_mini_conversation_app.memory import MemorySession, clear_memory_facts, invalidate_memory_session
 from reachy_mini_conversation_app.session_context import (
     SessionContext,
     read_context,
@@ -492,3 +492,47 @@ async def test_clearing_or_disabling_memory_deletes_the_briefing_from_the_live_h
     handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item["id"])
     await handler.refresh_instructions()
     handler.connection.conversation.item.delete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["clear", "re-enable"])
+async def test_memory_resumes_right_away_and_notes_leave_out_what_came_before(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str
+) -> None:
+    """Notes restart in the same conversation, but work started before cannot write and the cutoff is named."""
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(
+        hf_mod.core_tools, "get_tools", lambda: {"note_topic": NoteTopic(), "save_topics": SaveTopics()}
+    )
+    handler = HuggingFaceRealtimeHandler(
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()), instance_path=str(tmp_path)
+    )
+    handler.connection = MagicMock()
+    handler.connection.session.update = AsyncMock()
+    handler._conversation_started = True
+    handler._user_turns = 5
+    assert await handler._force_silent_tool_call("note_topic", "old topic")
+    old_memory = handler._memory
+
+    if action == "clear":
+        clear_memory_facts(tmp_path)
+    else:
+        monkeypatch.setattr(config, "MEMORY_ENABLED", False)  # what memory.set_enabled(False) does
+        invalidate_memory_session(tmp_path)
+        await handler.refresh_instructions()
+        assert not handler._memory.active
+        monkeypatch.setattr(config, "MEMORY_ENABLED", True)
+    assert await handler.refresh_instructions()
+
+    assert handler._memory.active and not old_memory.active
+    assert handler._context_requests == {}  # the note asked for before is dropped
+    assert handler._user_turns_at_topic_note == 5
+    await handler.wrap_up(timeout=0)  # nothing said since: nothing to save
+    assert handler._pending_responses.qsize() == 1
+
+    handler._user_turns = 6
+    handler._first_turn_since_resume = "Let's talk about kites"
+    handler._pending_responses.get_nowait()
+    await handler.wrap_up(timeout=0)
+    request = handler._pending_responses.get_nowait()["response"]["input"][0]["content"][0]["text"]
+    assert request.endswith('said "Let\'s talk about kites": leave out everything said before that.')
