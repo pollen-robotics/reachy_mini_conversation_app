@@ -667,6 +667,45 @@ async def test_save_cached_voice_before_first_refresh(
 
 
 @pytest.mark.asyncio
+async def test_robotic_voice_follows_language_across_reconnects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, voice_request: MagicMock
+) -> None:
+    """A temporary Robotic selection follows a language reconnect without changing the profile."""
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
+    monkeypatch.setattr(config, "PROFILE_LANGUAGES", {"hype_bot": "fr"})
+    monkeypatch.setattr(config, "REALTIME_TRANSCRIPTION_LANGUAGE", "auto")
+    voices = ["Ryan", "en-reachy_r", "fr-reachy_r", "de-reachy_r"]
+    voice_request.return_value = httpx.Response(
+        200, request=voice_request.return_value.request, json={"default": "Ryan", "voices": voices}
+    )
+    robot = _rpc_robot()
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=MagicMock())
+    handler = HuggingFaceRealtimeHandler(deps)
+    socket = AsyncMock()
+    handler.connection = AsyncRealtimeConnection(socket)
+    handler.shutdown = AsyncMock()
+    rebuilt = HuggingFaceRealtimeHandler(deps)
+    stream = LocalStream(handler, robot, instance_path=str(tmp_path), handler_factory=lambda: rebuilt)
+    rebuilt.start_up = AsyncMock(side_effect=stream._stop_event.set)
+    await stream.get_available_voices()
+
+    await stream.change_voice("EN-Reachy_R")
+    assert json.loads(socket.send.await_args.args[0])["session"]["audio"]["output"]["voice"] == "fr-reachy_r"
+    config.PROFILE_LANGUAGES = {"hype_bot": "de"}
+    await stream.request_backend_restart("language_changed")
+    await asyncio.wait_for(stream._run_handler_startup_loop(), timeout=2)
+    assert rebuilt._get_session_config([])["audio"]["output"]["voice"] == "de-reachy_r"
+    assert read_profile_voice_override("hype_bot", tmp_path) is None
+
+    await stream.save_voice("de-reachy_r")
+    config.PROFILE_LANGUAGES = {}
+    session = HuggingFaceRealtimeHandler(deps)._get_session_config([])
+    assert session["audio"]["input"]["transcription"]["language"] == "auto"
+    assert session["audio"]["output"]["voice"] == "en-reachy_r"
+    assert read_profile_voice_override("hype_bot", tmp_path) == "de-reachy_r"
+
+
+@pytest.mark.asyncio
 async def test_production_voices_over_rpc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, voice_request: MagicMock
 ) -> None:

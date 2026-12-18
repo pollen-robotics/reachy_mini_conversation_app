@@ -54,6 +54,7 @@ from reachy_mini_conversation_app.gestures import (
     fetch_optimized_model_in_background,
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
+from reachy_mini_conversation_app.voice_catalog import REACHY_VOICE
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
     ACCESSORY_PERSONALITY_TOOL_NAME,
@@ -507,6 +508,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return fallback
 
         voice_by_lowercase = {candidate.lower(): candidate for candidate in available_voices}
+        if REACHY_VOICE.fullmatch(voice_value):
+            # Older profiles store a specific Reachy ID. Follow the active language on every connection.
+            language = get_session_language().lower()
+            preferred = f"{'en' if language == 'auto' else language}-reachy_r"
+            if preferred in voice_by_lowercase:
+                return voice_by_lowercase[preferred]
+            if "en-reachy_r" in voice_by_lowercase:
+                return voice_by_lowercase["en-reachy_r"]
         normalized_voice = voice_by_lowercase.get(voice_value.lower())
         if normalized_voice is not None:
             return normalized_voice

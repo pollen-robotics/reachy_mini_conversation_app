@@ -46,6 +46,7 @@ from reachy_mini_conversation_app.rfid_routes import RfidController, register_rf
 from reachy_mini_conversation_app.memory_routes import register_memory_methods
 from reachy_mini_conversation_app.profile_store import canonical_profile_name
 from reachy_mini_conversation_app.vision_routes import register_vision_methods
+from reachy_mini_conversation_app.voice_catalog import REACHY_VOICE
 from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.settings_store import (
     AppSettings,
@@ -155,6 +156,7 @@ class LocalStream:
         self._playback_flush_lock = asyncio.Lock()
         self._playback_clock = 0.0  # monotonic end of audio pushed to the SDK
         self._restart_requested = asyncio.Event()
+        self._resume_robotic: tuple[str, str] | None = None
         self._tasks: List[asyncio.Task[None]] = []
         self._handler_factory = handler_factory
         self._settings_app: Optional[FastAPI] = settings_app
@@ -360,6 +362,12 @@ class LocalStream:
     async def request_backend_restart(self, reason: str) -> None:
         """Ask the startup loop to rebuild the backend and stop the current handler."""
         self._set_backend_connection_state("connecting")
+        # Apply voice is temporary. Carry Robotic through a language reconnect without saving it.
+        self._resume_robotic = None
+        if reason == "language_changed":
+            voice = self.get_current_voice()
+            if REACHY_VOICE.fullmatch(voice):
+                self._resume_robotic = (canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE), voice)
         self._restart_requested.set()
         await self._shutdown_active_handler()
 
@@ -907,7 +915,10 @@ class LocalStream:
                     continue
                 self._restart_requested.clear()
                 try:
-                    self._build_handler_for_current_backend()
+                    handler = self._build_handler_for_current_backend()
+                    resume, self._resume_robotic = self._resume_robotic, None
+                    if resume and resume[0] == canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE):
+                        await handler.change_voice(resume[1])
                 except Exception as e:
                     self._set_backend_connection_state("disconnected", e)
                     logger.warning(

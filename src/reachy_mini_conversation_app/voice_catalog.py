@@ -17,6 +17,7 @@ import httpx
 logger = logging.getLogger(__name__)
 _REFRESH_SECONDS = 15 * 60
 _RETRY_SECONDS = 60
+REACHY_VOICE = re.compile(r"[a-z]{2}-reachy_r", re.IGNORECASE)
 
 
 @dataclass(frozen=True)

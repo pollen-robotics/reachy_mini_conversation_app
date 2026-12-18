@@ -1,33 +1,40 @@
 import { h, prettifyProfileName } from "../ui.js";
 
 const languages = new Intl.DisplayNames(["en"], { type: "language" });
-const specialGroups = ["Presets", "Multilingual", "Robotic"];
+const specialGroups = ["Presets", "Multilingual"];
+const reachyVoice = /^[a-z]{2}-reachy_r$/i;
 
 // Only labels come from the ID format. Always send the original catalog value.
 export function describeVoice(id) {
-  const match = id.match(/^([a-z]{2}|auto)-(.+)_([fmr])$/i);
+  if (reachyVoice.test(id)) return { id, group: "Presets", label: "Robotic" };
+  const match = id.match(/^([a-z]{2}|auto)-(.+)_([fm])$/i);
   const code = match?.[1].toLowerCase();
   const name = match?.[2] || id;
   const kind = match?.[3].toLowerCase();
   const label = name === "pro" ? "News anchor" : prettifyProfileName(name) || id;
   if (!code) return { id, group: "Presets", label };
   const language = code === "zh" ? "Mandarin" : code === "auto" ? "Multilingual" : languages.of(code);
-  if (kind === "r") return { id, code, group: "Robotic", label: language, detail: label };
   return { id, code, group: language, label, detail: kind === "f" ? "Female" : "Male" };
 }
 
 /** Only language-specific voices have a known mismatch. */
 export function voiceLanguageWarning(id, target) {
-  const { code, group, label } = describeVoice(id);
+  const { code, group } = describeVoice(id);
   if (!code || code === "auto" || code === target.code) return "";
-  const source = group === "Robotic" ? label : group;
   const destination = target.code === "auto" ? "other languages" : target.name;
-  return `Your selected voice is set up for ${source}. It may sound different in ${destination}. You can change it in Settings → Voice.`;
+  return `Your selected voice is set up for ${group}. It may sound different in ${destination}. You can change it in Settings → Voice.`;
+}
+
+/** Keep a saved Reachy ID when available. The session resolves it to the spoken language. */
+export function voiceChoices(voices, current) {
+  const saved = voices.find((id) => id.toLowerCase() === current.toLowerCase());
+  const robotic = saved && reachyVoice.test(saved) ? saved : voices.find((id) => reachyVoice.test(id));
+  return voices.filter((id) => !reachyVoice.test(id) || id === robotic).map(describeVoice);
 }
 
 /** Build the same voice chooser for live settings and saved personality edits. */
 export function voicePicker(voices, current, { allowDefault = false } = {}) {
-  const choices = voices.map(describeVoice);
+  const choices = voiceChoices(voices, current);
   const match = choices.find(({ id }) => id.toLowerCase() === current.toLowerCase());
   // Keep a hosted choice intact when editing a personality offline or in local mode.
   const unavailable = allowDefault && current && !match ? describeVoice(current) : null;
@@ -48,7 +55,6 @@ export function voicePicker(voices, current, { allowDefault = false } = {}) {
     selected = voice;
     value.value = voice?.id || "";
     summary.textContent = voice ? `Selected · ${voice.label}` : "Default voice";
-    if (voice?.group === "Robotic") summary.textContent = `Selected · ${voice.detail} · ${voice.label}`;
     if (voice && filter.value !== voice.group) summary.textContent += ` · ${voice.group}`;
     if (voice && voice === unavailable) summary.textContent += " (unavailable)";
   }

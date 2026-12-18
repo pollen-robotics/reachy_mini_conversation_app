@@ -240,7 +240,7 @@ function buildVoiceSection() {
     status.textContent = pending;
     try {
       const result = await action(voice);
-      status.textContent = result?.status && result.status !== `Voice changed to ${voice}.` ? result.status : done;
+      status.textContent = result?.status && !result.status.startsWith("Voice changed to ") ? result.status : done;
     } catch (error) {
       status.textContent = `${failure}: ${describeError(error)}`;
       status.classList.add("is-error");
