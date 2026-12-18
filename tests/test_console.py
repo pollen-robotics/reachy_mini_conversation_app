@@ -650,6 +650,23 @@ async def test_personality_ops_return_hf_voices(voice_request: MagicMock) -> Non
 
 
 @pytest.mark.asyncio
+async def test_save_cached_voice_before_first_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, voice_request: MagicMock
+) -> None:
+    """Saving immediately after startup must not replace a hosted choice with a preset."""
+    (tmp_path / "voice_catalog.json").write_bytes(voice_request.return_value.content)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
+    robot = _rpc_robot()
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=robot, movement_manager=MagicMock()))
+    stream = LocalStream(handler, robot, instance_path=str(tmp_path))
+
+    await stream.save_voice("FR-WARM_F")
+
+    assert read_profile_voice_override("hype_bot", tmp_path) == "fr-warm_f"
+    voice_request.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_production_voices_over_rpc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, voice_request: MagicMock
 ) -> None:

@@ -1,5 +1,6 @@
 """Hosted voice discovery, caching and offline behavior."""
 
+import json
 import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -14,6 +15,30 @@ from reachy_mini_conversation_app.config import (
     get_default_voice,
     refresh_available_voices,
 )
+
+
+@pytest.mark.parametrize("voices", [[], ["Ryan", "bad/id"], ["Ryan", "RYAN"]])
+def test_invalid_voice_catalog(voices: list[str]) -> None:
+    """Invalid or ambiguous IDs cannot replace a valid snapshot."""
+    with pytest.raises(ValueError):
+        catalog.VoiceCatalog.parse(json.dumps({"default": "Ryan", "voices": voices}).encode())
+
+
+@pytest.mark.asyncio
+async def test_voice_retry_delay_is_bounded(monkeypatch: pytest.MonkeyPatch, voice_request: MagicMock) -> None:
+    """A rate limit cannot suppress voice discovery for longer than the normal refresh interval."""
+    now = 100.0
+    monkeypatch.setattr(catalog, "monotonic", lambda: now)
+    first = voice_request.return_value
+    voice_request.side_effect = [
+        httpx.Response(429, headers={"Retry-After": " 999999 "}, request=first.request),
+        first,
+    ]
+    assert await refresh_available_voices() == HF_AVAILABLE_VOICES
+    now += 899
+    assert await refresh_available_voices() == HF_AVAILABLE_VOICES
+    now += 1
+    assert await refresh_available_voices() == first.json()["voices"]
 
 
 @pytest.mark.asyncio
@@ -58,7 +83,8 @@ async def test_voice_cache_survives_invalid_response_and_offline_restart(
     assert voice_request.call_count == 2
     voice_request.side_effect = httpx.ReadTimeout("offline")
     restarted = catalog.VoiceCatalogCache(tmp_path / "voice_catalog.json")
-    restarted.refresh("https://example.test/session")
+    assert restarted.current == catalog.VoiceCatalog("NewVoice", tuple(voices))
+    await restarted.refresh("https://example.test/session")
     assert restarted.current == catalog.VoiceCatalog("NewVoice", tuple(voices))
 
 

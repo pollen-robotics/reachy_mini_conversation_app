@@ -44,6 +44,12 @@ def _no_gesture_model_on_disk_or_network(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.setattr(gestures, "_fetch_thread", None)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_voice_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Give each test a distinct cache path before any synchronous voice lookup."""
+    monkeypatch.setattr("reachy_mini_conversation_app.config.user_cache_dir", lambda *_: str(tmp_path / "cache"))
+
+
 @pytest.fixture
 def voice_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """Serve a changing hosted catalog without reading a developer's cache or contacting the Space."""

@@ -16,7 +16,7 @@ import pytest
 import reachy_mini_conversation_app.gestures as gestures_mod
 import reachy_mini_conversation_app.conversation_handler as conv_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
-from reachy_mini_conversation_app.config import config, get_default_voice, refresh_runtime_config_from_env
+from reachy_mini_conversation_app.config import HF_DEFAULTS, config, refresh_runtime_config_from_env
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
@@ -32,7 +32,7 @@ def _restore_selected_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REACHY_MINI_CUSTOM_PROFILE", raising=False)
 
 
-HF_DEFAULT_VOICE = get_default_voice()
+HF_DEFAULT_VOICE = HF_DEFAULTS.voice
 
 
 @pytest.mark.asyncio

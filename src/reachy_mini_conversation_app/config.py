@@ -565,10 +565,12 @@ def resolve_instance_path(legacy: Path) -> Path:
     return target
 
 
-@lru_cache(maxsize=1)
-def _voice_cache(instance_path: Path | None) -> VoiceCatalogCache:
-    directory = instance_path or Path(user_cache_dir("reachy_mini_conversation_app"))
-    return VoiceCatalogCache(directory / "voice_catalog.json")
+_catalog_for_path = lru_cache(maxsize=1)(VoiceCatalogCache)
+
+
+def _voice_cache() -> VoiceCatalogCache:
+    directory = config.INSTANCE_PATH or Path(user_cache_dir("reachy_mini_conversation_app"))
+    return _catalog_for_path(directory / "voice_catalog.json")
 
 
 async def refresh_available_voices() -> list[str]:
@@ -577,15 +579,15 @@ async def refresh_available_voices() -> list[str]:
     if config.HF_REALTIME_CONNECTION_MODE == HF_DEPLOYED_CONNECTION_MODE and session_url:
         # Bound the wait for discovery even when DNS or a stalled download outlasts the HTTP timeout.
         try:
-            await asyncio.wait_for(asyncio.to_thread(_voice_cache(config.INSTANCE_PATH).refresh, session_url), 2.5)
-        except TimeoutError:
+            await asyncio.wait_for(_voice_cache().refresh(session_url), 2.5)
+        except asyncio.TimeoutError:
             logger.warning("Voice discovery is still pending, using the last available voices")
     return get_available_voices()
 
 
 def _active_voice_catalog() -> VoiceCatalog:
     if config.HF_REALTIME_CONNECTION_MODE == HF_DEPLOYED_CONNECTION_MODE:
-        catalog = _voice_cache(config.INSTANCE_PATH).current
+        catalog = _voice_cache().current
         if catalog is not None:
             return catalog
     return VoiceCatalog(HF_DEFAULTS.voice, tuple(HF_AVAILABLE_VOICES))

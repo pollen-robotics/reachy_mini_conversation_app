@@ -2,12 +2,14 @@
 
 import re
 import json
+import asyncio
 import logging
 import threading
 from time import monotonic
 from pathlib import Path
 from dataclasses import asdict, dataclass
 from urllib.parse import urljoin
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import httpx
 
@@ -53,39 +55,47 @@ class VoiceCatalogCache:
         self._next_refresh = 0.0
         self.current: VoiceCatalog | None = None
 
-    def refresh(self, session_url: str) -> None:
-        """Refresh on demand from a worker thread, retaining stale voices on failure."""
+        # Status and voice saves can precede both session allocation and the first picker.
+        try:
+            if path.is_file():
+                self.current = VoiceCatalog.parse(path.read_bytes())
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not load cached voices: %s", exc)
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-catalog")
+        self._pending: Future[None] | None = None
+
+    async def refresh(self, session_url: str) -> None:
+        """Share one request across event loops even if a caller times out."""
         with self._lock:
-            if monotonic() < self._next_refresh:
-                return
-            if self.current is None:
-                try:
-                    if self._path.is_file():
-                        self.current = VoiceCatalog.parse(self._path.read_bytes())
-                except (OSError, ValueError) as exc:
-                    logger.warning("Could not load cached voices: %s", exc)
+            if self._pending is None or self._pending.done():
+                if monotonic() < self._next_refresh:
+                    return
+                self._pending = self._worker.submit(self._fetch, session_url)
+            pending = self._pending
+        await asyncio.shield(asyncio.wrap_future(pending))
 
-            retry = _RETRY_SECONDS
-            try:
-                response = httpx.get(urljoin(session_url.rstrip("/"), "voices"), timeout=2.0)
-                delay = response.headers.get("Retry-After", "")
-                if response.status_code == 503 and delay.isdecimal() and len(delay) <= 6:
-                    retry = max(1, int(delay))
-                response.raise_for_status()
-                catalog = VoiceCatalog.parse(response.content)
-            except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
-                self._next_refresh = monotonic() + retry
-                logger.warning("Could not refresh hosted voices: %s", exc)
-                return
+    def _fetch(self, session_url: str) -> None:
+        retry = _RETRY_SECONDS
+        try:
+            response = httpx.get(urljoin(session_url.rstrip("/"), "voices"), timeout=2.0)
+            delay = response.headers.get("Retry-After", "").strip()
+            if response.status_code in (429, 503) and delay.isdecimal() and len(delay) <= 6:
+                retry = min(_REFRESH_SECONDS, max(1, int(delay)))
+            response.raise_for_status()
+            catalog = VoiceCatalog.parse(response.content)
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+            self._next_refresh = monotonic() + retry
+            logger.warning("Could not refresh hosted voices: %s", exc)
+            return
 
-            self._next_refresh = monotonic() + _REFRESH_SECONDS
-            if catalog == self.current:
-                return
-            self.current = catalog
-            temporary = self._path.with_suffix(".tmp")
-            try:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                temporary.write_text(json.dumps(asdict(catalog)), encoding="utf-8")
-                temporary.replace(self._path)
-            except OSError as exc:
-                logger.warning("Could not cache hosted voices: %s", exc)
+        self._next_refresh = monotonic() + _REFRESH_SECONDS
+        if catalog == self.current:
+            return
+        self.current = catalog
+        temporary = self._path.with_suffix(".tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(asdict(catalog)), encoding="utf-8")
+            temporary.replace(self._path)
+        except OSError as exc:
+            logger.warning("Could not cache hosted voices: %s", exc)
