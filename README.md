@@ -119,7 +119,9 @@ These variables are the starting value. What you change through the settings UI
 (or from the mobile app) is written to `settings.json` in the instance directory
 and wins over them, so a toggle always does what it says.
 
-Choose a voice in **Settings → Voice** or in the personality editor. **Apply voice** tries it until you switch personalities or restart. **Save for personality** keeps it for that personality. The hosted backend offers the nine original voices (Aiden by default) plus ten voices per supported language and ten multilingual voices. For example, try `fr-warm_f` for French, `en-clara_f` for English or `auto-arthur_m` for multiple languages. Voice and conversation language are independent. Local mode uses the original nine voices and falls back to Aiden for a hosted voice without changing the saved choice.
+Choose a voice in **Settings → Voice** or in the personality editor. **Apply voice** tries it until you switch personalities or restart. **Save for personality** keeps it for that personality. Voice and conversation language are independent.
+
+Hosted mode gets the voice list and default from the public Reachy service when you connect or open a voice picker. The app refreshes the list on demand every 15 minutes. If the service is unavailable, the app uses the last good list saved on disk and retries on the next request after a minute or the server's retry delay. With no cached list, the nine original voices are available with Aiden as the default. Local mode always uses those nine voices and preserves any hosted choices saved in profiles.
 
 Pick the conversation language with the flag button next to the personality on the Talk view. **Save for** chooses between the active personality only and all personalities; saving for all also clears the languages saved for single personalities. A personality's own language wins over the shared one and applies from the startup greeting on, so switching personality switches the language with it. Saving reconnects the conversation, and Reachy greets you again in the new language.
 

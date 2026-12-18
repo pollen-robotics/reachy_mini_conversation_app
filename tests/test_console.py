@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from collections.abc import Callable, Iterator
 
+import httpx
 import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -641,18 +642,18 @@ async def test_startup_loop_rebuilds_handler_on_restart_request(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_personality_ops_return_hf_voices(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no running loop, voices() falls back to the Hugging Face catalog."""
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
+async def test_personality_ops_return_hf_voices(voice_request: MagicMock) -> None:
+    """The picker can discover voices before a conversation loop exists."""
     ops = build_personality_ops(MagicMock(), lambda: None)
-    assert await ops.voices() == HF_AVAILABLE_VOICES
+    assert await ops.voices() == voice_request.return_value.json()["voices"]
+    voice_request.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_production_voices_over_rpc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_production_voices_over_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, voice_request: MagicMock
+) -> None:
     """Settings can audition a voice and persist a different voice for the next session."""
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
-    monkeypatch.setattr(config, "INSTANCE_PATH", tmp_path)
     monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
     monkeypatch.setattr(config, "PROFILE_LANGUAGES", {"hype_bot": "de"})
     app = FastAPI()
@@ -666,8 +667,8 @@ async def test_production_voices_over_rpc(tmp_path: Path, monkeypatch: pytest.Mo
     stream._init_settings_ui_if_needed()
 
     voices = (await asyncio.to_thread(_rpc_call, app, "voices.list"))["result"]
-    assert len(voices) == len(set(voices)) == 119
-    assert {"Aiden", "Ono_Anna", "en-clara_f", "fr-warm_f", "auto-arthur_m"} <= set(voices)
+    assert voices == voice_request.return_value.json()["voices"]
+    assert (await asyncio.to_thread(_rpc_call, app, "voices.current"))["result"]["voice"] == "NewVoice"
 
     applied = await asyncio.to_thread(_rpc_call, app, "voices.apply", {"voice": "fr-warm_f"})
     assert applied["result"]["ok"]
@@ -684,7 +685,8 @@ async def test_production_voices_over_rpc(tmp_path: Path, monkeypatch: pytest.Mo
     assert session["audio"]["input"]["transcription"]["language"] == "de"
 
     monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
-    assert len(await stream.get_available_voices()) == 9
+    assert await stream.get_available_voices() == HF_AVAILABLE_VOICES
+    voice_request.assert_called_once()
     assert HuggingFaceRealtimeHandler(deps).get_current_voice() == "Aiden"
     assert read_profile_voice_override("hype_bot", tmp_path) == "auto-arthur_m"
 
@@ -1401,8 +1403,9 @@ def test_rpc_conversation_history_replays_final_events() -> None:
     ]
 
 
-def test_rpc_settings_methods() -> None:
-    """Personality, voice, and tool settings are reachable over /rpc."""
+def test_rpc_settings_methods(voice_request: MagicMock) -> None:
+    """Personality, voice, and tool settings stay reachable when voice discovery fails."""
+    voice_request.side_effect = httpx.ReadTimeout("offline")
     app = FastAPI()
     stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -1416,7 +1419,7 @@ def test_rpc_settings_methods() -> None:
         ws.send_json({"jsonrpc": "2.0", "id": "4", "method": "profile_tools.get"})
         r4 = ws.receive_json()
     assert "choices" in r1["result"] and "current" in r1["result"]
-    assert isinstance(r2["result"], list)
+    assert r2["result"] == HF_AVAILABLE_VOICES
     assert "spaces" in r3["result"]
     assert "enabled_tools" in r4["result"]
 

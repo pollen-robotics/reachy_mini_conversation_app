@@ -9,6 +9,7 @@ from typing import Any
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call
 
+import httpx
 import numpy as np
 import pytest
 
@@ -690,6 +691,7 @@ async def test_build_realtime_client_local_uses_explicit_hf_token_only(
 @pytest.mark.asyncio
 async def test_build_realtime_client_deployed_resolves_hf_token(
     monkeypatch: Any,
+    voice_request: MagicMock,
     caplog: pytest.LogCaptureFixture,
     hf_token: str | None,
     cached_token: str | None,
@@ -721,6 +723,8 @@ async def test_build_realtime_client_deployed_resolves_hf_token(
     client = await handler._build_realtime_client()
 
     assert client is not None
+    voice_request.assert_called_once_with("https://lb.example.test/voices", timeout=2.0)
+    assert handler._get_session_config([])["audio"]["output"]["voice"] == "NewVoice"
     assert posts == [("https://lb.example.test/session", expected_header, expected_payload)]
     reachy_mini.client.get_status.assert_called_once_with(wait=False)
     if status_error:
@@ -729,6 +733,23 @@ async def test_build_realtime_client_deployed_resolves_hf_token(
     assert client_kwargs["base_url"] == "https://hf.example.test/v1"
     assert client_kwargs["websocket_base_url"] == "wss://hf.example.test/v1"
     assert handler._realtime_connect_query == {"session_token": "allocated"}
+
+
+@pytest.mark.asyncio
+async def test_cold_voice_catalog_does_not_block_session_allocation(
+    monkeypatch: pytest.MonkeyPatch, voice_request: MagicMock
+) -> None:
+    """A session can start with the presets before the hosted catalog is ready."""
+    voice_request.return_value = httpx.Response(503, request=voice_request.return_value.request)
+    monkeypatch.setattr(hf_mod, "AsyncOpenAI", _fake_openai_client({}))
+    monkeypatch.setattr(hf_mod.httpx, "AsyncClient", _fake_allocator("wss://hf.example.test/v1/realtime", []))
+    monkeypatch.setattr(hf_mod, "get_token", lambda: None)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "hype_bot")
+    handler = _plain_handler()
+
+    assert await handler._build_realtime_client() is not None
+    assert handler.get_current_voice() == "Ryan"
+    voice_request.assert_called_once()
 
 
 @pytest.mark.asyncio

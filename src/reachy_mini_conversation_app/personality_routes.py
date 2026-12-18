@@ -12,6 +12,7 @@ from reachy_mini_conversation_app.config import (
     config,
     get_default_voice,
     get_available_voices,
+    refresh_available_voices,
 )
 from reachy_mini_conversation_app.avatars import avatar_id_for, read_avatar_svg
 from reachy_mini_conversation_app.personality import (
@@ -303,7 +304,7 @@ class PersonalityOps:
     async def voices(self) -> list[str]:
         """List voices available for the active backend."""
         if self._get_loop() is None:
-            return get_available_voices()
+            return await refresh_available_voices()
 
         async def _get_available() -> list[str]:
             if self._get_voices is not None:

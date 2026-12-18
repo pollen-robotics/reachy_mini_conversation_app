@@ -2,14 +2,18 @@ import os
 import re
 import sys
 import shutil
+import asyncio
 import logging
 from pathlib import Path
+from functools import lru_cache
 from dataclasses import dataclass
 from urllib.parse import urlsplit, parse_qsl, urlunsplit
 from importlib.resources import files
 
 from dotenv import find_dotenv, load_dotenv
-from platformdirs import user_config_dir
+from platformdirs import user_cache_dir, user_config_dir
+
+from reachy_mini_conversation_app.voice_catalog import VoiceCatalog, VoiceCatalogCache
 
 
 # Locked profile: set to a profile name (e.g., "astronomer") to lock the app
@@ -50,7 +54,7 @@ USER_PERSONALITIES_DIRNAME = "user_personalities"
 TERMINAL_USER_PERSONALITIES_DIRECTORY = Path("external_content") / USER_PERSONALITIES_DIRNAME
 
 # Local Qwen3-TTS CustomVoice servers only ship the presets.
-HF_PRESET_VOICES = [
+HF_AVAILABLE_VOICES: list[str] = [
     "Aiden",
     "Ryan",
     "Dylan",
@@ -61,35 +65,6 @@ HF_PRESET_VOICES = [
     "Uncle_Fu",
     "Vivian",
 ]
-
-# Production routes these IDs to Qwen3-TTS Base. Order follows smolagents/s2s-precloned-voices-test.
-HF_AVAILABLE_VOICES = (
-    HF_PRESET_VOICES
-    + """
-en-clara_f en-arthur_m en-caleb_m en-elise_f en-hugo_m
-en-ivy_f en-marcus_m en-maya_f en-nora_f en-oliver_m
-de-hanna_f de-max_m de-emma_f de-felix_m de-greta_f
-de-jonas_m de-karl_m de-lena_f de-marie_f de-paul_m
-es-friendly_m es-calm_m es-doctor_f es-energetic_m es-gentle_f
-es-husky_f es-mature_m es-smooth_m es-storyteller_f es-teacher_f
-fr-confident_f fr-friendly_m fr-warm_f fr-calm_m fr-energetic_m
-fr-gentle_f fr-husky_f fr-mature_m fr-pro_f fr-smooth_m
-it-bright_f it-calm_m it-confident_f it-energetic_m it-friendly_m
-it-gentle_f it-mature_m it-pro_f it-smooth_m it-warm_f
-pt-bright_f pt-calm_m pt-confident_f pt-deep_m pt-energetic_m
-pt-friendly_m pt-gentle_f pt-mature_m pt-pro_f pt-warm_f
-ru-bright_f ru-calm_m ru-confident_f ru-energetic_m ru-friendly_m
-ru-gentle_f ru-mature_m ru-pro_f ru-smooth_m ru-warm_f
-zh-calm_m zh-confident_f zh-energetic_m zh-friendly_m zh-gentle_f
-zh-mature_m zh-pro_f zh-smooth_m zh-teacher_f zh-warm_f
-ja-bright_f ja-cheerful_m ja-confident_f ja-energetic_m ja-gentle_f
-ja-mature_m ja-pro_f ja-smooth_m ja-soft_m ja-warm_f
-ko-bright_f ko-calm_m ko-confident_f ko-energetic_m ko-friendly_m
-ko-gentle_f ko-mature_m ko-pro_f ko-smooth_m ko-warm_f
-auto-arthur_m auto-caleb_m auto-clara_f auto-elise_f auto-hugo_m
-auto-ivy_f auto-marcus_m auto-maya_f auto-nora_f auto-oliver_m
-""".split()
-)
 
 
 @dataclass(frozen=True)
@@ -590,16 +565,40 @@ def resolve_instance_path(legacy: Path) -> Path:
     return target
 
 
+@lru_cache(maxsize=1)
+def _voice_cache(instance_path: Path | None) -> VoiceCatalogCache:
+    directory = instance_path or Path(user_cache_dir("reachy_mini_conversation_app"))
+    return VoiceCatalogCache(directory / "voice_catalog.json")
+
+
+async def refresh_available_voices() -> list[str]:
+    """Discover hosted voices during allocation or when opening a voice picker."""
+    session_url = get_hf_session_url()
+    if config.HF_REALTIME_CONNECTION_MODE == HF_DEPLOYED_CONNECTION_MODE and session_url:
+        # Bound the wait for discovery even when DNS or a stalled download outlasts the HTTP timeout.
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_voice_cache(config.INSTANCE_PATH).refresh, session_url), 2.5)
+        except TimeoutError:
+            logger.warning("Voice discovery is still pending, using the last available voices")
+    return get_available_voices()
+
+
+def _active_voice_catalog() -> VoiceCatalog:
+    if config.HF_REALTIME_CONNECTION_MODE == HF_DEPLOYED_CONNECTION_MODE:
+        catalog = _voice_cache(config.INSTANCE_PATH).current
+        if catalog is not None:
+            return catalog
+    return VoiceCatalog(HF_DEFAULTS.voice, tuple(HF_AVAILABLE_VOICES))
+
+
 def get_available_voices() -> list[str]:
-    """Return the voices supported by the selected Hugging Face backend."""
-    if config.HF_REALTIME_CONNECTION_MODE == HF_LOCAL_CONNECTION_MODE:
-        return list(HF_PRESET_VOICES)
-    return list(HF_AVAILABLE_VOICES)
+    """Return the current voice IDs without waiting for a network request."""
+    return list(_active_voice_catalog().voices)
 
 
 def get_default_voice() -> str:
-    """Return the default Hugging Face voice."""
-    return HF_DEFAULTS.voice
+    """Return the active backend's default voice."""
+    return _active_voice_catalog().default
 
 
 def get_hf_session_url() -> str | None:

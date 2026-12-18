@@ -38,6 +38,7 @@ from reachy_mini_conversation_app.config import (
     get_available_voices,
     get_hf_direct_ws_url,
     parse_hf_realtime_url,
+    refresh_available_voices,
     get_hf_connection_selection,
 )
 from reachy_mini_conversation_app.prompts import (
@@ -1656,7 +1657,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def get_available_voices(self) -> list[str]:
         """Return the available Hugging Face voices."""
-        return get_available_voices()
+        return await refresh_available_voices()
 
     async def _build_realtime_client(self) -> AsyncOpenAI:
         """Build the Hugging Face OpenAI-compatible realtime client."""
@@ -1694,7 +1695,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 allocator_payload["hardware_id"] = hardware_id
 
         async with httpx.AsyncClient(timeout=10.0) as http_client:
-            response = await http_client.post(session_url, headers=allocator_headers, json=allocator_payload)
+            response, _ = await asyncio.gather(
+                http_client.post(session_url, headers=allocator_headers, json=allocator_payload),
+                refresh_available_voices(),
+            )
             response.raise_for_status()
             payload = response.json()
 

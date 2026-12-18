@@ -2,11 +2,12 @@
 
 from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
 import reachy_mini_conversation_app.tools.create_accessory_personality as tool_mod
-from reachy_mini_conversation_app.config import config
+from reachy_mini_conversation_app.config import config, refresh_available_voices
 from reachy_mini_conversation_app.personality import save_user_personality
 from reachy_mini_conversation_app.profile_store import read_profile_from_directory
 from reachy_mini_conversation_app.personality_tag import to_tag_token
@@ -41,16 +42,19 @@ async def _call(deps: SimpleNamespace, **kwargs: object) -> dict[str, object]:
     return await tool_mod.CreateAccessoryPersonality()(deps, **kwargs)  # type: ignore[arg-type]
 
 
-def test_accessory_voice_choices_follow_backend_switches(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_accessory_voice_choices_follow_backend_switches(
+    monkeypatch: pytest.MonkeyPatch, voice_request: MagicMock
+) -> None:
     """A reused tool must offer voices for the current connection mode."""
     tool = tool_mod.CreateAccessoryPersonality()
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
+    await refresh_available_voices()
     deployed = tool.spec()
     monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
     local = tool.spec()
 
-    assert "fr-confident_f" in deployed["parameters"]["properties"]["voice"]["enum"]
-    assert "fr-confident_f" not in local["parameters"]["properties"]["voice"]["enum"]
+    assert voice_request.return_value.json()["voices"] == deployed["parameters"]["properties"]["voice"]["enum"]
+    assert "fr-warm_f" not in local["parameters"]["properties"]["voice"]["enum"]
     assert "Serena" in local["parameters"]["properties"]["voice"]["enum"]
 
 
