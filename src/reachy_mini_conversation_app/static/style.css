@@ -1309,6 +1309,61 @@ button {
   gap: 10px;
 }
 
+.voice-picker {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--text-soft);
+  font-size: 0.875rem;
+}
+
+.voice-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.voice-heading .settings-section-title { margin: 0; color: var(--text); }
+.voice-summary { overflow-wrap: anywhere; }
+.voice-actions { flex-wrap: wrap; }
+.voice-actions + .settings-status:empty { display: none; }
+
+.voice-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.voice-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  color: var(--text);
+  background: var(--bg-soft);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.voice-card input { accent-color: var(--accent); margin: 0; flex-shrink: 0; }
+.voice-card small { margin-left: auto; color: var(--text-soft); font-size: 0.8rem; font-weight: 400; }
+.voice-card:hover { background: var(--bg-elev-hover); }
+.voice-card:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.voice-card:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.voice-picker:disabled { opacity: 0.65; }
+
+@media (max-width: 540px) {
+  .voice-grid { grid-template-columns: 1fr; }
+}
+
 .settings-section-intro {
   margin-bottom: 14px;
 }

@@ -1,5 +1,6 @@
 /** Modal to create or edit a personality. */
 
+import { voicePicker } from "./voice-picker.js";
 import { h, prettifyProfileName } from "../ui.js";
 
 const NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
@@ -217,29 +218,8 @@ function buildDialog({ isEdit, initial, voices = [] }) {
 
 function buildVoiceField({ initial, voices }) {
   const saved = initial.usesDefaultVoice ? "" : initial.voice || "";
-  const match = voices.find((voice) => voice.toLowerCase() === saved.toLowerCase());
-  // Editing instructions in local mode must not clear a saved hosted voice.
-  if (saved && !match) voices = [...voices, saved];
-  if (!voices.length) return null;
-  const selected = match || saved;
-  return h(
-    "label",
-    { class: "modal__field" },
-    h("span", { class: "modal__label" }, "Voice"),
-    h(
-      "select",
-      { name: "voice", class: "modal__input" },
-      h("option", { value: "", selected: selected === "" ? "selected" : null }, "Default voice"),
-      ...voices.map((voice) =>
-        h("option", { value: voice, selected: voice === selected ? "selected" : null }, voice)
-      )
-    ),
-    h(
-      "span",
-      { class: "modal__hint" },
-      "Reachy Mini speaks with this voice whenever this personality is active."
-    )
-  );
+  if (!voices.length && !saved) return null;
+  return voicePicker(voices, saved, { allowDefault: true });
 }
 
 function showError(errorBox, message) {

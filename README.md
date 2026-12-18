@@ -121,7 +121,9 @@ and wins over them, so a toggle always does what it says.
 
 Choose a voice in **Settings → Voice** or in the personality editor. **Apply voice** tries it until you switch personalities or restart. **Save for personality** keeps it for that personality. Voice and conversation language are independent.
 
-Hosted mode gets the voice list and default from the public Reachy service when you connect or open a voice picker. The app refreshes the list on demand every 15 minutes. If the service is unavailable, the app uses the last good list saved on disk and retries on the next request after a minute or the server's retry delay. With no cached list, the nine original voices are available with Aiden as the default. Local mode always uses those nine voices and preserves any hosted choices saved in profiles.
+In **Settings → Voice** and the personality editor, choose a language to browse its voices, or browse Presets, Multilingual and Robotic when available. Filtering leaves the selected voice and conversation language unchanged.
+
+Hosted mode gets the voice list and default from the public Reachy service when you connect or open a voice picker. The app refreshes the list on demand every 15 minutes. If the service is unavailable, the app uses the last good list saved on disk and retries on the next request after a minute or the server's retry delay (up to 15 minutes). With no cached list, the nine original voices are available with Aiden as the default. Local mode always uses those nine voices and preserves any hosted choices saved in profiles.
 
 Pick the conversation language with the flag button next to the personality on the Talk view. **Save for** chooses between the active personality only and all personalities; saving for all also clears the languages saved for single personalities. A personality's own language wins over the shared one and applies from the startup greeting on, so switching personality switches the language with it. Saving reconnects the conversation, and Reachy greets you again in the new language.
 
