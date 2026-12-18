@@ -1,11 +1,7 @@
-import logging
 from typing import Any
 
 from reachy_mini_conversation_app.session_context import replace_topics
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-
-
-logger = logging.getLogger(__name__)
 
 
 class SaveTopics(Tool):
@@ -28,10 +24,11 @@ class SaveTopics(Tool):
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         """Replace the stored topics with the consolidated list."""
+        if deps.session_memory is None or not deps.session_memory.active:
+            return {"error": "No active memory request"}
         topics = kwargs.get("topics")
-        logger.info("Tool call: save_topics topics=%s", topics)
         # An empty or malformed list would wipe every topic: keep the old ones instead.
         if not isinstance(topics, list) or not any(isinstance(topic, str) and topic.strip() for topic in topics):
             return {"status": "kept the previous topics"}
-        replace_topics(deps.instance_path, [topic for topic in topics if isinstance(topic, str)])
+        replace_topics(deps.session_memory, [topic for topic in topics if isinstance(topic, str)])
         return {"status": "saved"}

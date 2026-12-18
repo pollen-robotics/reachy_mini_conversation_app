@@ -19,6 +19,7 @@ from reachy_mini_conversation_app.config import config, get_default_voice, refre
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.tools.note_topic import NoteTopic
 from reachy_mini_conversation_app.conversation_handler import VADStatus
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolState, ToolNotification
@@ -36,7 +37,7 @@ def _isolate_session_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     """Keep the startup briefing off the network and out of the real data directory."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setattr(hf_mod, "read_network", lambda _deps: None)
-    monkeypatch.setattr(hf_mod, "refresh_identity", AsyncMock())
+    monkeypatch.setattr(hf_mod, "refresh_timezone", AsyncMock())
 
 
 HF_DEFAULT_VOICE = get_default_voice()
@@ -1387,7 +1388,7 @@ async def test_server_interrupt_discards_late_audio_but_allows_next_response(mon
             _FakeEvent("input_audio_buffer.speech_started"),
             _FakeEvent("response.output_audio.delta", delta=delta),
             _FakeEvent("response.done"),
-            _FakeEvent("response.created", response=SimpleNamespace(id="response-2")),
+            _FakeEvent("response.created", response=SimpleNamespace(id="response-2", metadata=None)),
             _FakeEvent("response.output_audio.delta", response_id="response-2", delta=delta),
             _FakeEvent("response.output_audio.delta", response_id="response-1", delta=delta),
             _FakeEvent("response.output_audio.done", response_id="response-1"),
@@ -1996,3 +1997,50 @@ async def test_coalescing_empty_response_requests_keeps_an_explicit_one() -> Non
     sender.cancel()
 
     assert sent == [{}, explicit]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_only_the_requested_response_can_write_a_note_once(monkeypatch: Any, interrupted: bool) -> None:
+    """An unrelated, interrupted or replayed model call cannot write memory."""
+    monkeypatch.setattr(config, "MEMORY_ENABLED", True)
+    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"note_topic": NoteTopic()})
+    handler = _session_handler(monkeypatch, ())
+    handler.connection = MagicMock()
+    assert await handler._force_silent_tool_call("note_topic", "Note the topic")
+    response = handler._pending_responses.get_nowait()["response"]
+    created = _FakeEvent("response.created", response=SimpleNamespace(id="note", metadata=response["metadata"]))
+
+    def call_event(response_id: str, tool: str = "note_topic") -> _FakeEvent:
+        return _FakeEvent(
+            "response.function_call_arguments.done",
+            response_id=response_id,
+            name=tool,
+            arguments='{"topic":"castle"}',
+            call_id="call",
+        )
+
+    events = [
+        _FakeEvent("response.created"),
+        call_event("response-1"),
+        _FakeEvent("response.done"),
+        created,
+        call_event("other"),
+        call_event("note", "save_topics"),
+    ]
+    if interrupted:
+        events.append(_FakeEvent("input_audio_buffer.speech_started"))
+    events.extend([call_event("note"), call_event("note")])
+    handler.client = _make_fake_realtime_client(events=tuple(events))
+    start_tool = AsyncMock()
+    monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
+
+    await handler._run_realtime_session()
+
+    if interrupted:
+        start_tool.assert_not_awaited()
+    else:
+        start_tool.assert_awaited_once()
+        routine = start_tool.await_args.kwargs["tool_call_routine"]
+        assert await routine(handler.tool_manager) == {"status": "noted"}
+        assert hf_mod.read_context(handler._memory).current_topic.endswith(": castle")

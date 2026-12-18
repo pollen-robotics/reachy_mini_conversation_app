@@ -2,25 +2,13 @@
 
 import os
 import json
-import asyncio
 import logging
-import threading
 from typing import Any
-from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from dataclasses import field, asdict, replace, dataclass
 
-import httpx
-from huggingface_hub import whoami, get_token
-from huggingface_hub.errors import HfHubHTTPError
-
-from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.memory import (
-    SESSION_CONTEXT_FILENAME,
-    normalize_memory_text,
-    memory_path_for_instance,
-)
+from reachy_mini_conversation_app.memory import MEMORY_LOCK, MemorySession, normalize_memory_text
 from reachy_mini_conversation_app.daemon_api import DaemonApiError, daemon_request
 from reachy_mini_conversation_app.tools.get_time import load_timezone, lookup_ip_timezone
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
@@ -31,8 +19,6 @@ logger = logging.getLogger(__name__)
 MAX_RECENT_OPENINGS = 3
 MAX_TOPICS = 8
 
-_STORE_LOCK = threading.Lock()
-
 
 @dataclass(frozen=True)
 class SessionContext:
@@ -42,7 +28,7 @@ class SessionContext:
     last_started_at: int | None = None  # epoch ms
     recent_openings: list[str] = field(default_factory=list)
     timezone: str | None = None
-    owner: str | None = None
+    scene_network: str | None = None
     network: str | None = None
     place: str | None = None
     scene: str | None = None
@@ -51,13 +37,11 @@ class SessionContext:
     topics: list[str] = field(default_factory=list)  # past conversations, newest first
 
 
-def _context_path(instance_path: str | Path | None) -> Path:
-    return memory_path_for_instance(instance_path).with_name(SESSION_CONTEXT_FILENAME)
-
-
-def read_context(instance_path: str | Path | None) -> SessionContext:
+def read_context(memory: MemorySession) -> SessionContext:
     """Return the stored context, or an empty one when the file is missing or unreadable."""
-    path = _context_path(instance_path)
+    if not memory.active:
+        return SessionContext()
+    path = memory.path
     try:
         stored: object = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -74,11 +58,13 @@ def read_context(instance_path: str | Path | None) -> SessionContext:
         return SessionContext()
 
 
-def update_context(instance_path: str | Path | None, **changes: Any) -> SessionContext:
+def update_context(memory: MemorySession, **changes: Any) -> SessionContext:
     """Apply ``changes`` to the stored context and write it back atomically."""
-    path = _context_path(instance_path)
-    with _STORE_LOCK:
-        updated = replace(read_context(instance_path), **changes)
+    path = memory.path
+    with MEMORY_LOCK:
+        if not memory.active:
+            return SessionContext()
+        updated = replace(read_context(memory), **changes)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
@@ -106,11 +92,11 @@ def _local_today(context: SessionContext) -> str:
 
 
 def record_session_start(
-    instance_path: str | Path | None, previous: SessionContext, *, now: datetime, network: str | None
+    memory: MemorySession, previous: SessionContext, *, now: datetime, network: str | None
 ) -> None:
     """Count a new conversation and file the topic of the last one if it never went to sleep."""
     update_context(
-        instance_path,
+        memory,
         session_count=previous.session_count + 1,
         last_started_at=int(now.timestamp() * 1000),
         network=network or previous.network,
@@ -120,22 +106,22 @@ def record_session_start(
     )
 
 
-def record_opening(instance_path: str | Path | None, opening: str) -> None:
+def record_opening(memory: MemorySession, opening: str) -> None:
     """Keep the robot's latest opening lines so the next greeting can avoid them."""
     opening = normalize_memory_text(opening)
     if not opening:
         return
     try:
-        previous = read_context(instance_path).recent_openings
-        update_context(instance_path, recent_openings=[opening, *previous][:MAX_RECENT_OPENINGS])
+        previous = read_context(memory).recent_openings
+        update_context(memory, recent_openings=[opening, *previous][:MAX_RECENT_OPENINGS])
     except OSError as exc:
         logger.warning("Failed to record the opening line: %s", exc)
 
 
-def record_topic(instance_path: str | Path | None, topic: str, finished: str) -> None:
+def record_topic(memory: MemorySession, topic: str, finished: str) -> None:
     """Note what the conversation is about now, and file the topic it moved on from."""
     topic, finished = normalize_memory_text(topic), normalize_memory_text(finished)
-    current = read_context(instance_path)
+    current = read_context(memory)
     today = _local_today(current)
     changes: dict[str, Any] = {}
     if topic:
@@ -143,13 +129,13 @@ def record_topic(instance_path: str | Path | None, topic: str, finished: str) ->
     # With no topic noted yet, a "finished" one is made up ("no specific subject").
     if finished and current.current_topic:
         changes["topics"] = [f"{today}: {finished}", *current.topics][:MAX_TOPICS]
-    update_context(instance_path, **changes)
+    update_context(memory, **changes)
 
 
-def replace_topics(instance_path: str | Path | None, topics: list[str]) -> None:
+def replace_topics(memory: MemorySession, topics: list[str]) -> None:
     """Store the consolidated list of past topics; the current one is now part of it."""
     cleaned = [topic for topic in map(normalize_memory_text, topics) if topic]
-    update_context(instance_path, topics=cleaned[:MAX_TOPICS], current_topic=None)
+    update_context(memory, topics=cleaned[:MAX_TOPICS], current_topic=None)
 
 
 def topic_note_request(context: SessionContext) -> str:
@@ -186,27 +172,15 @@ def read_network(deps: ToolDependencies) -> str | None:
     return network if isinstance(network, str) and network else None
 
 
-async def refresh_identity(instance_path: str | Path | None, previous: SessionContext, network: str | None) -> None:
-    """Look up the local timezone and the signed-in account for the next conversation."""
+async def refresh_timezone(memory: MemorySession, previous: SessionContext, network: str | None) -> None:
+    """Look up the local timezone for the next conversation."""
     # The geo-IP lookup goes to a third party: only when no zone is known or the robot changed networks.
     moved = bool(network and previous.network and network != previous.network)
-    if not os.environ.get("TZ") and (previous.timezone is None or moved):
+    if memory.active and not os.environ.get("TZ") and (previous.timezone is None or moved):
         zone = await lookup_ip_timezone()
         # A lookup that falls back to UTC must not replace a real zone found earlier.
         if zone is not None and zone.key != "UTC":
-            update_context(instance_path, timezone=zone.key)
-
-    token = config.HF_TOKEN or get_token()
-    if not token:
-        return
-    try:
-        account = await asyncio.to_thread(whoami, token=token)
-    except (HfHubHTTPError, httpx.HTTPError, OSError, ValueError) as exc:
-        logger.warning("Could not resolve the signed-in Hugging Face account: %s", exc)
-        return
-    owner = account.get("fullname") or account.get("name")
-    if isinstance(owner, str) and owner:
-        update_context(instance_path, owner=owner)
+            update_context(memory, timezone=zone.key)
 
 
 def _describe_gap(seconds: float) -> str:
@@ -241,14 +215,9 @@ def build_greeting_context(
     """
     lines: list[str] = []
 
-    if previous.network and network:
-        network_verdict = "same" if network == previous.network else "different"
-    else:
-        network_verdict = "unknown"
-
     zone = _local_zone(previous)
     # After a network change the cached zone may belong to the previous place.
-    if zone is not None and network_verdict != "different":
+    if zone is not None and not (previous.network and network and previous.network != network):
         local = now.astimezone(zone)
         lines.append(f"It is {local.strftime('%A %d %B, %H:%M')} ({_part_of_day(local.hour)}).")
     else:
@@ -276,12 +245,6 @@ def build_greeting_context(
             "Do not list them."
         )
 
-    if previous.owner:
-        lines.append(
-            f"You are signed in to the account of {previous.owner}. The person in front of you may be "
-            "someone else: use their first name only if it clearly fits."
-        )
-
     if previous.recent_openings:
         quoted = "; ".join(f'"{opening}"' for opening in previous.recent_openings)
         lines.append(f"Your last openings were: {quoted}. Do not reuse their wording or structure.")
@@ -289,6 +252,9 @@ def build_greeting_context(
     if has_image:
         lines.append("The attached picture is what your camera sees right now.")
         if previous.place:
+            network_verdict = "unknown"
+            if previous.scene_network and network:
+                network_verdict = "same" if network == previous.scene_network else "different"
             lines.append(
                 f'Last time you were in this place: "{previous.place}" ({previous.scene or "no details"}). '
                 f"Wi-Fi network compared with last time: {network_verdict}."

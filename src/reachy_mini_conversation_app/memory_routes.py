@@ -9,7 +9,13 @@ from collections.abc import Callable, Awaitable
 from reachy_mini.io.jsonrpc import JsonRpcError
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.memory import MAX_FACTS, list_memory_facts, clear_memory_facts, forget_memory_fact
+from reachy_mini_conversation_app.memory import (
+    MAX_FACTS,
+    list_memory_facts,
+    clear_memory_facts,
+    forget_memory_fact,
+    invalidate_memory_session,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -90,6 +96,8 @@ def register_memory_methods(
         if not isinstance(enabled, bool):
             raise JsonRpcError("enabled must be a boolean", reason="invalid_params", code=-32602)
         set_enabled(enabled)
+        if not enabled:
+            invalidate_memory_session(instance_path)
         return {"enabled": config.MEMORY_ENABLED, "applied_live": await _refresh()}
 
     rpc.register("memory.list", _list)

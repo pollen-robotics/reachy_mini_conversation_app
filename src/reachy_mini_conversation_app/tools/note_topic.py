@@ -1,11 +1,7 @@
-import logging
 from typing import Any
 
 from reachy_mini_conversation_app.session_context import record_topic
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-
-
-logger = logging.getLogger(__name__)
 
 
 class NoteTopic(Tool):
@@ -31,8 +27,9 @@ class NoteTopic(Tool):
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         """Store the current topic and file the finished one."""
+        if deps.session_memory is None or not deps.session_memory.active:
+            return {"error": "No active memory request"}
         topic = str(kwargs.get("topic") or "")
         finished = str(kwargs.get("finished") or "")
-        logger.info("Tool call: note_topic topic=%s finished=%s", topic[:120], finished[:120])
-        record_topic(deps.instance_path, topic, finished)
+        record_topic(deps.session_memory, topic, finished)
         return {"status": "noted"}

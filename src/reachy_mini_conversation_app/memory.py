@@ -22,7 +22,8 @@ MEMORY_FILENAME = "memory.v1.json"
 # Written by session_context, wiped with the facts.
 SESSION_CONTEXT_FILENAME = "session_context.v1.json"
 
-_STORE_LOCK = threading.Lock()
+MEMORY_LOCK = threading.RLock()
+_sessions: dict[Path, object] = {}
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,28 @@ def memory_path_for_instance(instance_path: str | Path | None = None) -> Path:
     data_home = os.getenv("XDG_DATA_HOME")
     data_root = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
     return data_root / "reachy_mini_conversation_app" / MEMORY_FILENAME
+
+
+class MemorySession:
+    """Keep work started before a clear or disable from repopulating memory."""
+
+    def __init__(self, instance_path: str | Path | None) -> None:
+        """Bind this conversation to the current memory of one app instance."""
+        self.path = memory_path_for_instance(instance_path).with_name(SESSION_CONTEXT_FILENAME)
+        with MEMORY_LOCK:
+            self._token = _sessions.setdefault(self.path, object()) if config.MEMORY_ENABLED else None
+
+    @property
+    def active(self) -> bool:
+        """Whether this conversation may still read and update session context."""
+        with MEMORY_LOCK:
+            return config.MEMORY_ENABLED and self._token is not None and _sessions.get(self.path) is self._token
+
+
+def invalidate_memory_session(instance_path: str | Path | None) -> None:
+    """Stop automatic notes for the conversation that still contains the old history."""
+    with MEMORY_LOCK:
+        _sessions.pop(memory_path_for_instance(instance_path).with_name(SESSION_CONTEXT_FILENAME), None)
 
 
 def normalize_memory_text(text: str) -> str:
@@ -148,7 +171,7 @@ def _write_memory_file(path: Path, facts: list[MemoryFact]) -> None:
 
 def list_memory_facts(instance_path: str | Path | None = None) -> list[MemoryFact]:
     """Return stored memory facts, newest first."""
-    with _STORE_LOCK:
+    with MEMORY_LOCK:
         return list(_read_memory_file(memory_path_for_instance(instance_path)))
 
 
@@ -159,7 +182,7 @@ def add_memory_fact(instance_path: str | Path | None, text: str) -> MemoryFact |
         return None
 
     path = memory_path_for_instance(instance_path)
-    with _STORE_LOCK:
+    with MEMORY_LOCK:
         facts = _read_memory_file(path)
         existing = next((fact for fact in facts if fact.text.lower() == normalized.lower()), None)
         if existing is not None:
@@ -178,7 +201,7 @@ def forget_memory_fact(
 ) -> ForgetMemoryResult:
     """Remove a fact by id, or by case-insensitive substring query."""
     path = memory_path_for_instance(instance_path)
-    with _STORE_LOCK:
+    with MEMORY_LOCK:
         facts = _read_memory_file(path)
 
         if fact_id:
@@ -198,10 +221,11 @@ def forget_memory_fact(
 
 
 def clear_memory_facts(instance_path: str | Path | None = None) -> None:
-    """Remove all stored memory facts and the remembered place, name and openings."""
+    """Remove all stored memory facts and the conversation context."""
     path = memory_path_for_instance(instance_path)
-    with _STORE_LOCK:
+    with MEMORY_LOCK:
         _write_memory_file(path, [])
+        invalidate_memory_session(instance_path)
         path.with_name(SESSION_CONTEXT_FILENAME).unlink(missing_ok=True)
 
 

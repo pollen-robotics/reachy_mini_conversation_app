@@ -1,12 +1,8 @@
-import logging
 from typing import Any
 
 from reachy_mini_conversation_app.memory import normalize_memory_text
 from reachy_mini_conversation_app.session_context import update_context
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-
-
-logger = logging.getLogger(__name__)
 
 
 class SaveScene(Tool):
@@ -36,11 +32,12 @@ class SaveScene(Tool):
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         """Save the place label and description for the next conversation."""
+        if deps.session_memory is None or not deps.session_memory.active:
+            return {"error": "No active memory request"}
         # Capped like memory facts: this model-written text comes back in every later greeting.
         place = normalize_memory_text(str(kwargs.get("place") or ""))
         description = normalize_memory_text(str(kwargs.get("description") or ""))
-        logger.info("Tool call: save_scene place=%s description=%s", place, description[:120])
         if not place:
             return {"status": "kept the previous scene"}
-        update_context(deps.instance_path, place=place, scene=description)
+        update_context(deps.session_memory, place=place, scene=description, scene_network=deps.scene_network)
         return {"status": "saved"}

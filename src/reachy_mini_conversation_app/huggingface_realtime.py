@@ -9,6 +9,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
 from datetime import UTC, datetime
 from collections import deque
+from dataclasses import replace
 from collections.abc import Callable
 
 import httpx
@@ -42,6 +43,7 @@ from reachy_mini_conversation_app.config import (
     parse_hf_realtime_url,
     get_hf_connection_selection,
 )
+from reachy_mini_conversation_app.memory import MemorySession
 from reachy_mini_conversation_app.prompts import (
     get_session_voice,
     get_session_language,
@@ -61,12 +63,13 @@ from reachy_mini_conversation_app.session_context import (
     read_network,
     record_opening,
     wrap_up_request,
-    refresh_identity,
+    refresh_timezone,
     topic_note_request,
     record_session_start,
     build_greeting_context,
 )
 from reachy_mini_conversation_app.tools.core_tools import (
+    CONTEXT_TOOLS,
     ACCESSORY_PERSONALITY_TOOL_NAME,
     ToolSpec,
     ToolDependencies,
@@ -238,9 +241,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_response_created_at: float | None = None
         self._turn_first_audio_at: float | None = None
         self._startup_greeting_sent = False
+        self._memory = MemorySession(instance_path)
+        self._scene_network: str | None = None
+        self._context_requests: dict[str, str] = {}  # tool name -> single-use response metadata
+        self._context_tool: str | None = None
         self._greeting_opening_pending = False  # the next assistant transcript is the greeting
         self._scene_frame: bytes | None = None  # the greeting's picture, described once the greeting is spoken
-        self._identity_refresh: asyncio.Task[None] | None = None
+        self._timezone_refresh: asyncio.Task[None] | None = None
         self._conversation_started = False  # counted in the session context
         self._user_turns = 0
         self._user_turns_at_topic_note = 0
@@ -443,6 +450,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
         if audio_response_id is not None and audio_response_id != self._audio_response_id:
             return
+        self._context_requests.clear()
+        self._context_tool = None
+        self._greeting_opening_pending = False
+        self._scene_frame = None
         self._cancel_gesture()
         self._reply_audio_ends_at = 0.0
         if self._playback_interrupted:
@@ -1003,71 +1014,79 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
 
         frame: bytes | None = None
+        briefing = ""
         try:
-            previous = read_context(self.instance_path)
-            network = await asyncio.to_thread(read_network, self.deps)
-            if self.deps.camera_enabled and "save_scene" in core_tools.get_tools():
-                frame = self.deps.reachy_mini.media.get_frame_jpeg()
-            now = datetime.now(UTC)
-            # Only a personality switch re-greets within one app run, and it continues the conversation.
-            continuing = self._conversation_started
-            briefing = build_greeting_context(
-                previous, now=now, network=network, has_image=frame is not None, continuing=continuing
-            )
-            if not continuing:
-                record_session_start(self.instance_path, previous, now=now, network=network)
-                self._conversation_started = True
-                self._identity_refresh = asyncio.create_task(refresh_identity(self.instance_path, previous, network))
-            logger.info("Startup briefing:\n%s", briefing)
-            greeting_prompt = f"{briefing}\n\n{greeting_prompt}"
+            network = await asyncio.to_thread(read_network, self.deps) if self._memory.active else None
+            if self._memory.active:
+                previous = read_context(self._memory)
+                if self.deps.camera_enabled and "save_scene" in core_tools.get_tools():
+                    frame = self.deps.reachy_mini.media.get_frame_jpeg()
+                    self._scene_network = network
+                now = datetime.now(UTC)
+                # Only a personality switch re-greets within one app run, and it continues the conversation.
+                continuing = self._conversation_started
+                briefing = build_greeting_context(
+                    previous, now=now, network=network, has_image=frame is not None, continuing=continuing
+                )
+                if not continuing:
+                    record_session_start(self._memory, previous, now=now, network=network)
+                    self._conversation_started = True
+                    self._timezone_refresh = asyncio.create_task(refresh_timezone(self._memory, previous, network))
         except Exception as e:
             # The camera and the context file are extras: greet without them rather than not at all.
             logger.warning("Startup briefing unavailable, greeting without it: %s", e)
             frame = None
+            briefing = ""
 
         try:
-            if frame is not None:
-                await self._send_picture(frame)
+            if frame is not None and self._memory.active and self.deps.camera_enabled:
+                await self.connection.conversation.item.create(item=self._picture_item(frame))
+            if briefing and self._memory.active:
+                greeting_prompt = f"{briefing}\n\n{greeting_prompt}"
             await self.connection.conversation.item.create(
                 item=RealtimeConversationItemUserMessageParam(
                     type="message", role="user", content=[{"type": "input_text", "text": greeting_prompt}]
                 ),
             )
             self._startup_greeting_sent = True
-            self._greeting_opening_pending = True
-            self._scene_frame = frame
+            self._greeting_opening_pending = self._memory.active
+            self._scene_frame = frame if self._memory.active else None
             self._mark_activity("startup_greeting_prompt")
             await self._safe_response_create()
             logger.info("Queued startup greeting prompt")
         except Exception as e:
             logger.warning("Failed to queue startup greeting prompt: %s", e)
 
-    async def _send_picture(self, jpeg: bytes) -> None:
-        """Add a camera picture as a message of its own: the backend skips images sent alongside text."""
-        if not self.connection:
-            return
+    @staticmethod
+    def _picture_item(jpeg: bytes) -> RealtimeConversationItemUserMessageParam:
+        # The backend skips images sent alongside text.
         image_url = f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode()}"
-        await self.connection.conversation.item.create(
-            item=RealtimeConversationItemUserMessageParam(
-                type="message", role="user", content=[{"type": "input_image", "image_url": image_url}]
-            ),
+        return RealtimeConversationItemUserMessageParam(
+            type="message", role="user", content=[{"type": "input_image", "image_url": image_url}]
         )
 
     async def _force_silent_tool_call(self, tool_name: str, instruction: str, picture: bytes | None = None) -> bool:
-        """Have the model call ``tool_name`` without speaking; False when the tool or session is missing."""
-        tool = core_tools.get_tools().get(tool_name)
-        if tool is None or not self.connection:
+        """Queue the instruction with its tool so a cancelled request leaves no user message behind."""
+        if not self._memory.active or not self.connection or self._nfc_transition:
             return False
-        if picture is not None:
-            await self._send_picture(picture)
-        await self.connection.conversation.item.create(
-            item=RealtimeConversationItemUserMessageParam(
+        tool = core_tools.get_tools().get(tool_name)
+        if tool is None or (picture is not None and not self.deps.camera_enabled):
+            return False
+        items = [self._picture_item(picture)] if picture is not None else []
+        items.append(
+            RealtimeConversationItemUserMessageParam(
                 type="message", role="user", content=[{"type": "input_text", "text": instruction}]
-            ),
+            )
         )
-        # The backend only takes string tool choices, so "required" plus a single tool forces this one call.
+        request_id = uuid.uuid4().hex
+        self._context_requests[tool_name] = request_id
         await self._safe_response_create(
-            response={"tool_choice": "required", "tools": to_realtime_tools_config([tool.spec()])}
+            response={
+                "input": items,
+                "metadata": {"context_request": request_id},
+                "tool_choice": "required",
+                "tools": to_realtime_tools_config([tool.spec()]),
+            }
         )
         return True
 
@@ -1083,13 +1102,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def wrap_up(self, timeout: float = WRAP_UP_TIMEOUT_S) -> None:
         """Have the model consolidate its topic notes before the app stops."""
-        if self._user_turns == 0:
+        if self._user_turns == 0 or not self._memory.active:
             return
         self._topics_saved.clear()
         try:
-            requested = await self._force_silent_tool_call(
-                "save_topics", wrap_up_request(read_context(self.instance_path))
-            )
+            requested = await self._force_silent_tool_call("save_topics", wrap_up_request(read_context(self._memory)))
             if requested:
                 await asyncio.wait_for(self._topics_saved.wait(), timeout=timeout)
         except asyncio.TimeoutError:
@@ -1142,6 +1159,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 if not self.connection:
                     break
 
+                request_id = kwargs.get("response", {}).get("metadata", {}).get("context_request")
+                if request_id and (
+                    not self._memory.active
+                    or request_id not in self._context_requests.values()
+                    or (request_id == self._context_requests.get("save_scene") and not self.deps.camera_enabled)
+                ):
+                    break
                 self._last_response_rejected = False
                 self._explicit_response_pending = True
                 self._response_started_or_rejected_event.clear()
@@ -1255,14 +1279,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     )
                     model_result_submitted = True
 
-            await self.output_queue.put(
-                AdditionalOutputs(
-                    {
-                        "role": "assistant",
-                        "content": json.dumps(tool_result_for_model),
-                    },
-                ),
-            )
+            if completed_tool.tool_name not in CONTEXT_TOOLS:
+                await self.output_queue.put(
+                    AdditionalOutputs({"role": "assistant", "content": json.dumps(tool_result_for_model)})
+                )
 
             if model_result_submitted and completed_tool.tool_name == "camera" and "b64_im" in tool_result:
                 # use raw base64, don't json.dumps (which adds quotes)
@@ -1320,9 +1340,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 and tool_result.get("status") == "writing"
             )
             tool = core_tools.get_tools().get(completed_tool.tool_name)
-            # Always surface errors, skip the spoken follow-up for tools that opt out.
+            # Context updates stay silent even on failure.
             if (
                 model_result_submitted
+                and completed_tool.tool_name not in CONTEXT_TOOLS
                 and not nfc_silent
                 and (completed_tool.error is not None or tool is None or tool.needs_response)
             ):
@@ -1421,6 +1442,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                     if event.type == "response.created":
                         self._active_response_id = event.response.id
+                        metadata = event.response.metadata or {}
+                        request_id = metadata.get("context_request")
+                        self._context_tool = next(
+                            (name for name, token in self._context_requests.items() if token == request_id), None
+                        )
+                        if self._context_tool:
+                            del self._context_requests[self._context_tool]
                         self._playback_interrupted = False
                         self._mark_activity("response_created")
                         self.deps.movement_manager.set_speaking(True)
@@ -1445,6 +1473,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             continue
                         if event.response.id == self._active_response_id:
                             self._active_response_id = None
+                        self._context_tool = None
                         # Doesn't mean the audio is done playing
                         # Resume tracking for responses that emit no audio (text-only / tool-only).
                         self.deps.movement_manager.set_speaking(False)
@@ -1525,9 +1554,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             AdditionalOutputs({"role": "assistant", "content": event.transcript})
                         )
                         self._emit_transcript("assistant", event.transcript or "", True)
-                        if self._greeting_opening_pending:
+                        if not self._memory.active:
+                            self._scene_frame = None
                             self._greeting_opening_pending = False
-                            record_opening(self.instance_path, event.transcript or "")
+                        elif self._greeting_opening_pending:
+                            self._greeting_opening_pending = False
+                            record_opening(self._memory, event.transcript or "")
                             if self._scene_frame is not None:
                                 scene_frame, self._scene_frame = self._scene_frame, None
                                 await self._request_scene_save(scene_frame)
@@ -1537,7 +1569,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         ):
                             self._user_turns_at_topic_note = self._user_turns
                             await self._force_silent_tool_call(
-                                "note_topic", topic_note_request(read_context(self.instance_path))
+                                "note_topic", topic_note_request(read_context(self._memory))
                             )
 
                     # Handle audio delta
@@ -1581,13 +1613,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         args_json_str = getattr(event, "arguments", None)
                         call_id: str = str(getattr(event, "call_id", uuid.uuid4()))
 
-                        logger.info(
-                            "Tool call received — tool_name=%r, call_id=%s, args=%s",
-                            tool_name,
-                            call_id,
-                            args_json_str,
-                        )
-
                         if not isinstance(tool_name, str) or not isinstance(args_json_str, str):
                             logger.error(
                                 "Invalid tool call: tool_name=%s (type=%s), args=%s (type=%s), call_id=%s",
@@ -1599,17 +1624,38 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             )
                             continue
 
+                        deps = self.deps
+                        if tool_name in CONTEXT_TOOLS or self._context_tool is not None:
+                            if (
+                                tool_name != self._context_tool
+                                or self._tool_call_response_id != self._active_response_id
+                                or not self._memory.active
+                                or (tool_name == "save_scene" and not self.deps.camera_enabled)
+                            ):
+                                logger.warning("Ignoring unexpected context call: %s", tool_name)
+                                continue
+                            self._context_tool = None
+                            deps = replace(self.deps, session_memory=self._memory, scene_network=self._scene_network)
+                        else:
+                            logger.info(
+                                "Tool call received — tool_name=%r, call_id=%s, args=%s",
+                                tool_name,
+                                call_id,
+                                args_json_str,
+                            )
                         self._in_flight_tool_calls.add(call_id)
                         background_tool = await self.tool_manager.start_tool(
                             call_id=call_id,
                             tool_call_routine=ToolCallRoutine(
                                 tool_name=tool_name,
                                 args_json_str=args_json_str,
-                                deps=self.deps,
+                                deps=deps,
                             ),
                             is_idle_tool_call=False,
                         )
 
+                        if tool_name in CONTEXT_TOOLS:
+                            continue
                         await self.output_queue.put(
                             AdditionalOutputs(
                                 {
@@ -1656,6 +1702,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             finally:
                 self.connection = None
                 self._reset_listening()
+                self._context_requests.clear()
+                self._context_tool = None
+                self._scene_frame = None
+                self._greeting_opening_pending = False
                 self._active_response_id = None
                 self._audio_response_id = None
                 # Stop the response sender worker.
