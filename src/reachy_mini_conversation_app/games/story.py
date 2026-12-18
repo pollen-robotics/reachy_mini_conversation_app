@@ -171,8 +171,10 @@ class StoryVoice:
     they were made from (what a phone shows).
     """
 
-    def __init__(self, folder: Path, cast: Mapping[str, Mapping[str, str]], screens: str = "screens") -> None:
-        """Read clips from ``folder`` for the voices in ``cast`` (role to ``{"voice": id}``), pictures from ``screens``."""
+    def __init__(
+        self, folder: Path, cast: Mapping[str, Mapping[str, str]], screens: Sequence[str] = ("screens",)
+    ) -> None:
+        """Read clips from ``folder`` for ``cast`` (role to ``{"voice": id}``); pictures from the first ``screens`` with them."""
         self._folder = folder
         self._cast = cast
         self._screens = screens
@@ -184,8 +186,9 @@ class StoryVoice:
         return self._folder / "voice" / f"{clip_id(voice, language, line.tagged(language))}.wav"
 
     def screen(self, picture: Picture) -> bytes | None:
-        """Return ``picture`` as a PNG from the screens folder, or None when it was not made."""
-        path = self._folder / self._screens / f"{picture.id}.png"
+        """Return ``picture`` as a PNG from the first screens folder that has it, or None when it was not made."""
+        paths = [self._folder / folder / f"{picture.id}.png" for folder in self._screens]
+        path = next((path for path in paths if path.is_file()), paths[-1])
         try:
             return path.read_bytes() if path.is_file() else None
         except OSError as error:

@@ -12,7 +12,7 @@ from PIL import Image
 
 from reachy_mini_conversation_app import phone_story
 from reachy_mini_conversation_app.games.base import Game, GameContext
-from reachy_mini_conversation_app.phone_story import JOINED, PhoneStory, PhoneStories, joined_in
+from reachy_mini_conversation_app.phone_story import JOINED, PhoneStory, AudioStream, PhoneStories, joined_in
 from reachy_mini_conversation_app.games.catalog import GameInfo
 from reachy_mini_conversation_app.games.big_brain_audio import RATE
 
@@ -112,18 +112,17 @@ class _Phone:
 
 
 def _session(
-    stories: dict[str, Game], heard: np.ndarray[Any, np.dtype[np.int16]], **hearing: Any
+    encoder: tuple[str, ...], stories: dict[str, Game], heard: np.ndarray[Any, np.dtype[np.int16]], **hearing: Any
 ) -> tuple[PhoneStory, _Phone]:
     phone = _Phone(heard)
-    session = PhoneStories({key: (lambda game=game: game) for key, game in stories.items()}, **hearing).session(
-        phone.send
-    )
+    factories = {key: (lambda game=game: game) for key, game in stories.items()}
+    session = PhoneStories(factories, encoder=encoder, **hearing).session(phone.send)
     phone.story = session
     return session, phone
 
 
 @pytest.mark.asyncio
-async def test_a_story_plays_on_the_phone_and_hears_the_children() -> None:
+async def test_a_story_plays_on_the_phone_and_hears_the_children(passthrough_encoder: tuple[str, ...]) -> None:
     """Every line plays there; the roar counts without a speech model; the choice goes to Scribe with its hints."""
     heard_by_scribe: list[tuple[int, Sequence[str]]] = []
 
@@ -135,20 +134,21 @@ async def test_a_story_plays_on_the_phone_and_hears_the_children() -> None:
         raise AssertionError("Scribe heard it")
 
     game = _Story("a")
-    session, phone = _session({"a": game}, _car(roar=True), cloud=scribe, local=local)
+    session, phone = _session(passthrough_encoder, {"a": game}, _car(roar=True), cloud=scribe, local=local)
     await asyncio.wait_for(session.tell("a", "it"), 10.0)
     assert game.answers == [JOINED, "¡la roja!"]
     assert heard_by_scribe == [(RATE, ("roja", "azul"))]
-    assert phone.messages[0] == {"ready": True, "rate": RATE}
+    assert phone.messages[0] == {"ready": True, "audio": "audio/mpeg"}
     assert phone.messages[1] == {"story": "a", "title": "Storia a"}
     assert [m["clip"] for m in phone.messages if "clip" in m] == [1, 2, 3]
     assert phone.messages[-2]["picture"].startswith("data:image/jpeg;base64,")
     assert phone.messages[-1] == {"end": True}
-    assert phone.audio == 3 * RATE // 10 * 2
 
 
 @pytest.mark.asyncio
-async def test_silence_is_heard_as_nothing_and_a_failed_scribe_falls_back_to_the_local_model() -> None:
+async def test_silence_is_heard_as_nothing_and_a_failed_scribe_falls_back_to_the_local_model(
+    passthrough_encoder: tuple[str, ...],
+) -> None:
     """The hum alone does not join in; Scribe failing hands the choice to the local speech model, in the language."""
 
     async def scribe(audio: Any, hints: Sequence[str]) -> str:
@@ -161,17 +161,17 @@ async def test_silence_is_heard_as_nothing_and_a_failed_scribe_falls_back_to_the
         return ""
 
     game = _Story("a")
-    session, _ = _session({"a": game}, _car(roar=False), cloud=scribe, local=local)
+    session, _ = _session(passthrough_encoder, {"a": game}, _car(roar=False), cloud=scribe, local=local)
     await asyncio.wait_for(session.tell("a", "es"), 10.0)
     assert game.answers == ["", ""]
     assert languages == ["es"]
 
 
 @pytest.mark.asyncio
-async def test_the_story_picked_at_the_end_is_told_next() -> None:
+async def test_the_story_picked_at_the_end_is_told_next(passthrough_encoder: tuple[str, ...]) -> None:
     """Another story picked at "¿Otro cuento?" is told on the same phone, then the stories end."""
     first, second = _Story("a", following="b"), _Story("b")
-    session, phone = _session({"a": first, "b": second}, _car(roar=False))
+    session, phone = _session(passthrough_encoder, {"a": first, "b": second}, _car(roar=False))
     await asyncio.wait_for(session.tell("a", "es"), 10.0)
     assert [m["story"] for m in phone.messages if "story" in m] == ["a", "b"]
     assert second.answers == ["", ""]
@@ -179,7 +179,7 @@ async def test_the_story_picked_at_the_end_is_told_next() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_pause_on_the_phone_holds_the_story() -> None:
+async def test_a_pause_on_the_phone_holds_the_story(passthrough_encoder: tuple[str, ...]) -> None:
     """Pausing stops the story's clock and its waits; resuming lets it go on."""
 
     class Waiting(Game):
@@ -193,7 +193,7 @@ async def test_a_pause_on_the_phone_holds_the_story() -> None:
     async def send(message: str | bytes) -> None:
         phones.append(message)
 
-    session = PhoneStories({"w": Waiting}).session(send)
+    session = PhoneStories({"w": Waiting}, encoder=passthrough_encoder).session(send)
     telling = asyncio.create_task(session.tell("w", "es"))
     await asyncio.sleep(0.05)
     session.received('{"pause": true}')
@@ -201,7 +201,7 @@ async def test_a_pause_on_the_phone_holds_the_story() -> None:
     assert not telling.done()
     session.received('{"pause": false}')
     await asyncio.wait_for(telling, 2.0)
-    assert json.loads(phones[-1]) == {"end": True}
+    assert json.loads([m for m in phones if isinstance(m, str)][-1]) == {"end": True}
 
 
 def test_only_known_stories_and_one_phone_at_a_time() -> None:
@@ -211,3 +211,46 @@ def test_only_known_stories_and_one_phone_at_a_time() -> None:
     assert stories.refusal("nope") == "That story isn't here."
     stories.busy = True
     assert stories.refusal("a") == "A story is already playing on a phone."
+
+
+@pytest.mark.asyncio
+async def test_the_stream_places_lines_in_order_with_silence_between_and_stops_while_paused(
+    passthrough_encoder: tuple[str, ...],
+) -> None:
+    """Lines follow each other where queued; the stream keeps flowing (silence) ahead of its clock, not while paused."""
+    pieces: list[bytes] = []
+    stream = AudioStream(pieces.append, passthrough_encoder)
+    running = asyncio.create_task(stream.run())
+    await asyncio.sleep(0.3)
+    first = stream.queue(np.full(RATE // 2, 1000, dtype=np.int16))
+    second = stream.queue(np.full(RATE // 4, 2000, dtype=np.int16))
+    assert second == pytest.approx(first + 0.25)
+    assert first >= phone_story.STREAM_LEAD_S  # after the silence already written ahead
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while sum(map(len, pieces)) < second * RATE * 2:
+        assert asyncio.get_running_loop().time() < deadline, "the stream did not reach the second line"
+        await asyncio.sleep(0.05)
+    samples = np.frombuffer(b"".join(pieces), dtype="<i2")
+    start = int((first - 0.5) * RATE)
+    assert np.all(samples[:start] == 0)
+    assert np.all(samples[start : start + RATE // 2] == 1000)
+    assert np.all(samples[start + RATE // 2 : int(second * RATE)] == 2000)
+    stream.paused = True
+    await asyncio.sleep(0.3)  # what was written before the pause comes through
+    held = sum(map(len, pieces))
+    await asyncio.sleep(0.4)
+    assert sum(map(len, pieces)) == held
+    running.cancel()
+
+
+@pytest.mark.asyncio
+async def test_without_an_encoder_the_phone_is_told_why() -> None:
+    """No ffmpeg on the Mac mini: the phone gets a reason instead of silence."""
+    messages: list[str | bytes] = []
+
+    async def send(message: str | bytes) -> None:
+        messages.append(message)
+
+    session = PhoneStories({"a": lambda: _Story("a")}, encoder=("/no/such/encoder",)).session(send)
+    await asyncio.wait_for(session.tell("a", "es"), 5.0)
+    assert json.loads(messages[-1]) == {"error": "Stories on the phone need ffmpeg on the Mac mini."}

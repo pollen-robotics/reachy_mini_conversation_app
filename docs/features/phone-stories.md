@@ -1,7 +1,7 @@
 # Feature: Stories on the phone
 
 - Status: `in-progress` (deployed to the Mac mini 2026-12-18; not tried on a phone yet)
-- Last updated: 2026-12-18
+- Last updated: 2026-12-18 (sound as an MP3 stream; drawings fall back to the e-ink screens; music louder)
 - Plan: [phone-stories.md](../plans/phone-stories.md)
 
 ## Overview
@@ -23,8 +23,12 @@ a "clap to knock" line for pat moments.
   ("Playing", "Listening…" glowing, "Paused") and a big pause button.
   - Pictures on (the default) shows each scene's drawing and keeps the screen awake.
   - Pictures off is sound only, and the phone may lock. The choice is remembered on the phone.
-- **Locked:** the sound goes through an `<audio>` element, so the story keeps playing like a music app. The lock
-  screen and notification show the title and the current drawing, with pause, play and stop.
+- **Locked:** the sound is one MP3 stream played by a plain `<audio>` element, so the story keeps playing like a
+  music app. The lock screen and notification show the title and the current drawing, with pause, play and stop.
+- **Pictures:** each scene's full drawing (`pictures/`). A story whose drawings are not on the Mac mini shows its
+  grey e-ink screens (`screens/`) instead of only its title.
+- **Music** (the Nutcracker's dances, copy moves) plays `MUSIC_GAIN_DB` (8 dB) louder than on Reachy, where it is a
+  bed under his voice in a room; on a phone it is often all there is to hear.
 - **Joining in:**
   - **Noises and chorus lines:** the phone listens after the line has played. Anything clearly louder than the
     car's hum counts.
@@ -49,45 +53,58 @@ flowchart LR
   Session -- "choice audio + hints" --> Scribe["Scribe v2 (else local request model)"]
 ```
 
-- **`phone_story.PhoneStory`** gives `StoryGame` a `GameServices` whose `say_audio` sends the clip to the phone,
-  then a mark. It waits until the phone says the mark played, then returns, as Reachy's `say_audio` does once he
-  has said a line.
+- **`phone_story.AudioStream`** is the story's sound as one endless MP3 stream. It runs one ffmpeg per session
+  (`ENCODER`: 24 kHz mono PCM in, 48 kb/s MP3 out as it is made, about 6 KB/s). Queued audio goes out in order with
+  silence between, written `STREAM_LEAD_S` (1 s) ahead of the stream's own clock, which stops while paused. So a
+  place in the stream, in seconds, is a moment on the phone's playback clock, and `queue()` returns where queued
+  audio ends.
+- **`phone_story.PhoneStory`** gives `StoryGame` a `GameServices` whose `say_audio` queues the clip on the stream
+  and sends a mark with where it ends (plus `MARK_DELAY_S` for the encoder's leading silence). It waits until the
+  phone says it has played that far, then returns, as Reachy's `say_audio` does once he has said a line.
   - **Questions:** with an answer handler, a background task waits for the phone's recording of the listening
     window and makes it text:
     - `cloud=False` (noise, chorus): `joined_in`, loudness only, answers `♪` or `""`;
     - `cloud=True` (choice, again, offer): the `GameTranscriber` (Scribe) with the hints from `hint_answers`,
       else the `RequestTranscriber` in the story's language.
-  - **Music:** `play_audio` sends the pieces straight on.
+  - **Music:** `play_audio` queues the pieces on the stream, `MUSIC_GAIN_DB` louder (peaks clipped). Only music
+    comes this way.
   - **Pictures:** `show` sends each picture as a JPEG data URL (at most 1024 px).
   - **Unused parts:** lines without a recording are skipped, and Reachy's head, emotions, lights and screen are
     no-ops.
-  - **Order:** everything goes through one outbox, so audio and marks never overtake each other.
+  - **Order:** everything goes through one outbox. Marks carry their place in the stream, so they need not
+    arrive in step with the audio.
+  - **No encoder:** if ffmpeg cannot start, the phone is told "Stories on the phone need ffmpeg on the Mac mini."
   - **Clock:** a tick counts `played_s` while not paused, as the game host does. A mark the phone never reports
     counts as played after its length plus `PLAYED_MARGIN_S`.
-- **`PhoneStories`** holds the story factories built by `main._story_games(game_data, "pictures")`, so stories
-  read the drawings, not the e-ink screens. It also holds the transcribers and allows one phone at a time.
+- **`PhoneStories`** holds the story factories built by `main._story_games(game_data, ("pictures", "screens"))`,
+  so stories read the drawings, and the e-ink screens where a story has none. It also holds the transcribers and
+  the encoder, and allows one phone at a time.
 - **Control API:** `WS /phone-story` runs the session and the phone's messages side by side. Either ending ends
   both, and `busy` is cleared.
 - **Admin server:** `WS /api/phone-story` accepts only `[A-Za-z0-9_]` keys, relays to the app and audits.
 - **Story engine:** `GameServices.can_pat` (default True) tells `StoryGame._pat` there is no head.
-  `StoryVoice(folder, cast, screens)` picks the pictures folder.
-- **Phone:** one 24 kHz `AudioContext`.
-  - **Playback:** buffers are scheduled back to back with a 0.25 s lead, into a `MediaStreamDestination` played
-    by `#phone-story-audio`. A mark sends `played` from the last buffer's `onended`, which is not a timer, so it
-    still works in the background.
-  - **Mic:** the intercom's `AudioWorklet`, at 24 kHz. Samples are sent only while listening, counted in samples,
-    in 100 ms pieces, then `heard`.
-  - **Pause:** suspends the context, so playback and listening stop together.
+  `StoryVoice(folder, cast, screens)` reads each picture from the first of the `screens` folders that has it.
+- **Phone:**
+  - **Playback:** a `MediaSource` with one `audio/mpeg` `SourceBuffer` (`sequence` mode) behind
+    `#phone-story-audio`. Stream pieces are appended as they come, and what was played more than
+    `STORY_KEEP_S` ago is removed. A plain media element is what Android keeps playing while locked; the first
+    version fed Web Audio into the element through a `MediaStream`, which stopped soon after locking, stuttered at
+    the start and chopped the music (pieces arriving late were rescheduled with gaps).
+  - **Marks:** `played` is sent once the element's `currentTime` passes a mark's `at`, checked on `timeupdate` and
+    every 200 ms.
+  - **Mic:** the intercom's `AudioWorklet` in a 24 kHz `AudioContext` of its own. Samples are sent only while
+    listening, counted in samples, in 100 ms pieces, then `heard`.
+  - **Pause:** pauses the element (and the stream's clock on the Mac mini); listening waits too.
   - **Screen:** a wake lock while pictures are on.
 
 ## Wire contract
 
 | Direction | Message |
 |---|---|
-| app → phone | `{"ready": true, "rate": 24000}` once; `{"story": key, "title": str}` at each story; binary: story audio, 24 kHz mono 16-bit little-endian PCM; `{"clip": n, "listen": seconds}` after each line (`listen` 0: no answer wanted); `{"picture": "data:image/jpeg;base64,…"}`; `{"end": true}`; `{"error": str}` then close |
+| app → phone | `{"ready": true, "audio": "audio/mpeg"}` once; `{"story": key, "title": str}` at each story; binary: the next piece of the MP3 stream; `{"clip": n, "at": seconds, "listen": seconds}` for each line (`at`: where it ends in the stream; `listen` 0: no answer wanted); `{"picture": "data:image/jpeg;base64,…"}`; `{"end": true}`; `{"error": str}` then close |
 | phone → app | `{"played": n}` when line `n` has played; binary while listening: the mic, 24 kHz mono 16-bit PCM (at most `MAX_HEARD_S` kept, odd lengths dropped); `{"heard": n}` when the window is over; `{"pause": true/false}` |
 
-Constants (`phone_story.py`): `LISTEN_TAIL_S` 1.5 (the window runs past the story's own wait), `DEFAULT_LISTEN_S`
+Constants (`phone_story.py`): `STREAM_LEAD_S` 1, `MARK_DELAY_S` 0.15, `MUSIC_GAIN_DB` 8, `LISTEN_TAIL_S` 1.5 (the window runs past the story's own wait), `DEFAULT_LISTEN_S`
 6, `PLAYED_MARGIN_S` 10, `HEARD_MARGIN_S` 5, `MAX_HEARD_S` 20. The noise check takes 50 ms frames. The hum is the
 20th percentile of the window's frames, and the noise must last `JOIN_S` 0.3 s at `JOIN_DB` 10 dB over the hum and
 over `JOIN_FLOOR_DB` -45 dBFS. `games/story.py`: `PHONE_PAT_PAUSE_S` 1.5.
@@ -96,8 +113,8 @@ over `JOIN_FLOOR_DB` -45 dBFS. `games/story.py`: `PHONE_PAT_PAUSE_S` 1.5.
 
 - **Safe:** tuning the join thresholds from the `Phone story noise hum_db=… peak_db=… loud_s=…` log lines, and
   restyling the player.
-- **Keep:** one outbox (order matters), marks answered from playback events (not timers), and listening only after
-  a mark has played (the phone must not hear itself).
+- **Keep:** one continuous stream (gaps filled with silence, so stream time is playback time), marks answered from
+  the element's playback position, and listening only after a mark has played (the phone must not hear itself).
 - **Clap to knock:** add a `phone` line to pat steps in the story files (recorded by `story_build.py`). Then, when
   `can_pat` is false, ask it as a noise (`cloud=False`) in place of the pause.
 
@@ -110,18 +127,23 @@ over `JOIN_FLOOR_DB` -45 dBFS. `games/story.py`: `PHONE_PAT_PAUSE_S` 1.5.
   mic permission is the gate.
 - **One phone at a time.** It runs alongside anything Reachy does.
 - **Dropped connection:** the story ends on the Mac mini, and the phone says so. There is no resume.
-- **Data:** about 48 KB/s of audio (around 20 MB for a 7-minute story), plus pictures.
-- **Not yet verified:** that Android Chrome keeps the mic and playback going with the screen locked. The fallback
-  is pictures on, which keeps the screen awake.
+- **Data:** about 6 KB/s of MP3 (under 3 MB for a 7-minute story), plus pictures (about 100 KB each).
+- **ffmpeg** with `libmp3lame` is needed on the Mac mini (Homebrew's has it).
+- **Latency grows with network stalls:** the phone plays everything it was sent, so a stall delays the rest of the
+  story by as long (marks still match, since they follow playback). A long stall is not skipped.
+- **Locked screen (2026-12-18):** the first version, Web Audio through a `MediaStream`, stopped soon after the
+  phone locked. The MP3 stream in a plain media element is what music sites do. Whether the mic keeps recording
+  while locked is not yet verified; the fallback is pictures on, which keeps the screen awake.
 
 ## Tests
 
 | File | What |
 |---|---|
-| `tests/test_phone_story.py` | roar over a car's hum counts, hum or a faint blip does not; a story on the phone: marks, roar → `♪`, choice via Scribe with hints, picture, end; silence and Scribe falling back to the local model in the story's language; the next story told; pause holds it; refusals |
-| `tests/games/test_story.py` | `test_a_story_on_a_phone_skips_the_pat_and_knocks_after_a_pause` |
-| `tests/test_control_api.py` | `test_a_story_plays_on_the_phone_until_it_ends` (with privacy on), `test_a_story_on_the_phone_is_refused` |
+| `tests/test_phone_story.py` | roar over a car's hum counts, hum or a faint blip does not; a story on the phone: marks, roar → `♪`, choice via Scribe with hints, picture, end; silence and Scribe falling back to the local model in the story's language; the next story told; pause holds it; refusals; the stream puts lines in order with silence between and stops while paused; no encoder tells the phone why |
+| `tests/games/test_story.py` | `test_a_story_on_a_phone_skips_the_pat_and_knocks_after_a_pause`, `test_a_phone_gets_the_drawing_and_the_screen_where_a_story_has_no_drawings` |
+| `tests/test_control_api.py` | `test_a_story_plays_on_the_phone_until_it_ends` (with privacy on, the stream reaching the phone), `test_a_story_on_the_phone_is_refused` |
 | `tests/admin/test_server.py` | `test_a_story_on_the_phone_is_relayed_and_audited` |
 
+The tests stream through the `passthrough_encoder` fixture (`tests/conftest.py`), so they do not need ffmpeg.
 Run on 2026-12-18: `ruff check . --fix && ruff format . && mypy --pretty --show-error-codes && pytest tests/ -v`.
 Results are in the plan's progress log. The phone side is not tested automatically.

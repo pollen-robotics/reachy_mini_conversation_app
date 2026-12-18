@@ -617,3 +617,22 @@ def test_turnaround_scenes_keep_who_a_character_is_but_not_its_pose() -> None:
     assert "turnaround sheet" in free and "never copy a pose" in free
     assert "exactly as on their sheets" in scene_prompt("Clara looks up", ["clara"], looks)
     assert all(story.turnaround for story in load_stories().values())  # every story since 2026-11-11
+
+
+def test_a_phone_gets_the_drawing_and_the_screen_where_a_story_has_no_drawings(tmp_path: Path) -> None:
+    """The phone reads ``pictures/`` first; a story whose drawings were never copied still shows its e-ink screens."""
+    folder = _folder(tmp_path)
+    story = load_story(folder / "test_story" / "story.yaml", folder)
+    forest, house = (picture for picture in story.pictures() if picture.id in {"forest", "house-red"})
+    data = tmp_path / "data" / "test_story"
+    for name, content in (
+        ("pictures/forest.png", b"drawing"),
+        ("screens/forest.png", b"screen"),
+        ("screens/house-red.png", b"screen red"),
+    ):
+        (data / name).parent.mkdir(parents=True, exist_ok=True)
+        (data / name).write_bytes(content)
+    phone = StoryVoice(data, load_cast(folder), ("pictures", "screens"))
+    assert phone.screen(forest) == b"drawing"
+    assert phone.screen(house) == b"screen red"
+    assert StoryVoice(data, load_cast(folder)).screen(forest) == b"screen"

@@ -423,10 +423,11 @@ def _build_games(deps: Any, runtime: Any, movement: Any, robot: Any, calls: Any)
     return host
 
 
-def _story_games(game_data: Path, screens: str = "screens") -> dict[str, Callable[[], Any]]:
+def _story_games(game_data: Path, screens: tuple[str, ...] = ("screens",)) -> dict[str, Callable[[], Any]]:
     """Return a factory for each story file that reads (games/story.py), recordings under ``game_data/stories``.
 
-    ``screens`` is the pictures' folder: the e-ink screens for Reachy, the drawings ("pictures") for a phone.
+    ``screens`` are the pictures' folders, in order: the e-ink screens for Reachy; for a phone, the drawings
+    ("pictures"), or the screens where a story's drawings were not copied to this computer.
     """
     from reachy_mini_conversation_app.games.story import StoryGame, StoryVoice
     from reachy_mini_conversation_app.games.catalog import GAMES
@@ -1326,7 +1327,9 @@ def run(
         games, writing = deps.games, deps.writing
         # Stories told on a phone from the admin app, with its drawings and the same ways of hearing answers.
         phone_stories = PhoneStories(
-            _story_games(Path(config.GAME_DATA_DIR), "pictures"), cloud=game_transcriber, local=request_transcriber
+            _story_games(Path(config.GAME_DATA_DIR), ("pictures", "screens")),
+            cloud=game_transcriber,
+            local=request_transcriber,
         )
 
         def room_heard(text: str) -> bool:

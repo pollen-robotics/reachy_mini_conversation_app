@@ -1,7 +1,9 @@
 """Stories on a phone: the story engine runs here, with a phone as its speaker and microphone (docs/features/phone-stories.md).
 
 The admin app opens ``/phone-story`` on the control API through its relay and stays connected for the whole story.
-Every line goes to the phone as audio, followed by a mark; the phone says when the mark has played, and for a
+The story's sound goes to the phone as one MP3 stream (ffmpeg), silence filling the gaps, so the phone plays it in
+a plain ``<audio>`` element: Android keeps that going with the screen locked, as it does music. Each line comes
+with a mark, the place in the stream where it ends; the phone says when it has played that far, and for a
 question it then records for the listening window and sends that back. Noises and the lines everybody says count
 when the microphone gets clearly louder than the car's hum (no speech model); a choice and "¿Otro cuento?" are
 heard by Scribe with the options as keyterms, or by the local speech model when Scribe is unavailable. Nothing is
@@ -15,7 +17,8 @@ import base64
 import asyncio
 import logging
 from typing import Any, Final
-from collections.abc import Mapping, Callable, Awaitable
+from collections import deque
+from collections.abc import Mapping, Callable, Sequence, Awaitable
 
 import numpy as np
 from PIL import Image
@@ -47,12 +50,24 @@ JOIN_FLOOR_DB: Final[float] = -45.0
 JOIN_S: Final[float] = 0.3
 # What a noise heard answers (the story only checks that something was said).
 JOINED: Final[str] = "♪"
+# The stream runs this far ahead of its clock, so the phone has some sound in hand over a cell network.
+STREAM_LEAD_S: Final[float] = 1.0
+# A mark is reported this much after its place in the stream: the MP3 encoder puts about 70 ms of silence first.
+MARK_DELAY_S: Final[float] = 0.15
+# RATE mono 16-bit PCM in, MP3 out as it is made (about 6 KB/s).
+ENCODER: Final[tuple[str, ...]] = (
+    "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "pipe:0",
+    "-c:a", "libmp3lame", "-b:a", "48k", "-flush_packets", "1", "-f", "mp3", "pipe:1",
+)  # fmt: skip
+# Music is levelled to sit well under Richie's voice in a room (kids_audio.MUSIC_DB); on a phone in a car it is often
+# all there is to hear (the Nutcracker's dances), so it is turned up this much, peaks clipped.
+MUSIC_GAIN_DB: Final[float] = 8.0
 # Pictures go to the phone as JPEGs at most this wide.
 PICTURE_SIDE: Final[int] = 1024
 PICTURE_QUALITY: Final[int] = 75
 _TICK_S: Final[float] = 0.05
 
-# Something for the phone: JSON text, or story audio (RATE mono 16-bit little-endian PCM).
+# Something for the phone: JSON text, or a piece of the story's MP3 stream.
 Send = Callable[[str | bytes], Awaitable[None]]
 Answer = Callable[[str], Awaitable[object]]
 
@@ -95,6 +110,84 @@ def phone_picture(png: bytes) -> str | None:
     return "data:image/jpeg;base64," + base64.b64encode(jpeg.getvalue()).decode("ascii")
 
 
+class AudioStream:
+    """The story's sound as one endless stream: queued audio in order, silence between, paced by its own clock.
+
+    The stream is written STREAM_LEAD_S ahead of its clock, which stops while paused; a place in the stream (in
+    seconds) is therefore a moment on the phone's playback clock.
+    """
+
+    def __init__(self, post: Callable[[bytes], None], encoder: Sequence[str] = ENCODER) -> None:
+        """Encode with ``encoder`` (PCM on stdin, the stream on stdout) and hand each piece made to ``post``."""
+        self._post = post
+        self._encoder = encoder
+        self._pending: deque[Audio] = deque()
+        self._pending_samples = 0
+        self._written = 0
+        self._clock_s = 0.0
+        self.paused = False
+
+    def queue(self, samples: Audio) -> float:
+        """Add ``samples`` after everything queued; return where they end in the stream, in seconds."""
+        end = self._written + self._pending_samples + len(samples)
+        if len(samples):
+            self._pending.append(samples)
+            self._pending_samples += len(samples)
+        return end / RATE
+
+    def _take(self, count: int) -> Audio:
+        """Return the next ``count`` samples: queued audio first, then silence."""
+        pieces: list[Audio] = []
+        while count > 0 and self._pending:
+            head = self._pending[0]
+            piece, rest = head[:count], head[count:]
+            pieces.append(piece)
+            count -= len(piece)
+            self._pending_samples -= len(piece)
+            if len(rest):
+                self._pending[0] = rest
+            else:
+                self._pending.popleft()
+        if count > 0:
+            pieces.append(np.zeros(count, dtype=np.int16))
+        return np.concatenate(pieces)
+
+    async def run(self) -> None:
+        """Run the encoder until cancelled; raises OSError when it cannot start."""
+        process = await asyncio.create_subprocess_exec(
+            *self._encoder,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert process.stdin is not None and process.stdout is not None
+        stdin, stdout = process.stdin, process.stdout
+
+        async def read() -> None:
+            while piece := await stdout.read(4096):
+                self._post(piece)
+
+        reading = asyncio.create_task(read())
+        last = time.monotonic()
+        try:
+            while not reading.done():
+                now = time.monotonic()
+                if not self.paused:
+                    self._clock_s += now - last
+                last = now
+                due = int((self._clock_s + STREAM_LEAD_S) * RATE) - self._written
+                if due > 0:
+                    stdin.write(self._take(due).astype("<i2").tobytes())
+                    self._written += due
+                    await stdin.drain()
+                await asyncio.sleep(_TICK_S)
+        finally:
+            reading.cancel()
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+
 class PhoneStory:
     """One phone telling stories: the first one named, then any the children pick at "¿Otro cuento?"."""
 
@@ -105,6 +198,7 @@ class PhoneStory:
         *,
         cloud: GameTranscriber | None = None,
         local: RequestTranscriber | None = None,
+        encoder: Sequence[str] = ENCODER,
     ) -> None:
         """Tell ``stories`` (key to game factory) through ``send``; answers heard by ``cloud``, else ``local``."""
         self._stories = stories
@@ -112,6 +206,7 @@ class PhoneStory:
         self._cloud = cloud
         self._local = local
         self._outbox: asyncio.Queue[str | bytes | None] = asyncio.Queue()
+        self._stream = AudioStream(self._post, encoder)
         self._marks = 0
         self._played: dict[int, asyncio.Future[None]] = {}
         self._heard: dict[int, asyncio.Future[None]] = {}
@@ -145,6 +240,7 @@ class PhoneStory:
                 self._listening = None
             self._settle(self._heard, mark)
         elif isinstance(paused := payload.get("pause"), bool) and self._context is not None:
+            self._stream.paused = paused
             if paused:
                 self._context.running.clear()
             else:
@@ -162,16 +258,23 @@ class PhoneStory:
     async def tell(self, key: str, language: str) -> None:
         """Tell story ``key`` in ``language``, then the next one picked, until one ends without another."""
         writer = asyncio.create_task(self._write())
+        streaming = asyncio.create_task(self._stream.run())
         try:
-            self._post({"ready": True, "rate": RATE})
-            following: str | None = key
-            while following is not None and following in self._stories:
-                following = await self._tell_one(following, language)
-            self._post({"end": True})
+            self._post({"ready": True, "audio": "audio/mpeg"})
+            await asyncio.sleep(0)  # the encoder starts, or fails to
+            if streaming.done() and streaming.exception() is not None:
+                logger.warning("Phone story encoder did not start: %s", type(streaming.exception()).__name__)
+                self._post({"error": "Stories on the phone need ffmpeg on the Mac mini."})
+            else:
+                following: str | None = key
+                while following is not None and following in self._stories:
+                    following = await self._tell_one(following, language)
+                self._post({"end": True})
             self._outbox.put_nowait(None)
             await writer
         finally:
             writer.cancel()
+            streaming.cancel()
             for task in list(self._tasks):
                 task.cancel()
 
@@ -225,7 +328,9 @@ class PhoneStory:
             self._spawn(answer(""))
 
         def play_audio(rate: int, samples: Audio) -> bool:
-            self._post(self._pcm(rate, samples))
+            # Only music comes this way: lines and sounds come through say_audio.
+            louder = self._at_rate(rate, samples).astype(np.float32) * 10 ** (MUSIC_GAIN_DB / 20)
+            self._stream.queue(np.clip(louder, -32768, 32767).astype(np.int16))
             return True
 
         def show(png: bytes) -> None:
@@ -259,12 +364,12 @@ class PhoneStory:
         )
 
     @staticmethod
-    def _pcm(rate: int, samples: Audio) -> bytes:
-        """Return ``samples`` as RATE PCM (story audio is already RATE; anything else is resampled crudely)."""
+    def _at_rate(rate: int, samples: Audio) -> Audio:
+        """Return ``samples`` at RATE (story audio already is; anything else is resampled crudely)."""
         if rate != RATE and len(samples):
             positions = np.linspace(0, len(samples) - 1, int(len(samples) * RATE / rate))
             samples = np.interp(positions, np.arange(len(samples)), samples).astype(np.int16)
-        return samples.astype("<i2").tobytes()
+        return samples
 
     def _spawn(self, coroutine: Awaitable[object]) -> None:
         async def run() -> None:
@@ -295,10 +400,10 @@ class PhoneStory:
         if answer is not None:
             self._heard[mark] = loop.create_future()
             self._mic[mark] = []
-        self._post(self._pcm(rate, samples))
-        self._post({"clip": mark, "listen": listen})
+        at = self._stream.queue(self._at_rate(rate, samples)) + MARK_DELAY_S
+        self._post({"clip": mark, "at": round(at, 3), "listen": listen})
         try:
-            await self._wait_playing(played, len(samples) / rate + PLAYED_MARGIN_S)
+            await self._wait_playing(played, len(samples) / rate + STREAM_LEAD_S + PLAYED_MARGIN_S)
         finally:
             self._played.pop(mark, None)
         if answer is not None:
@@ -360,11 +465,13 @@ class PhoneStories:
         *,
         cloud: GameTranscriber | None = None,
         local: RequestTranscriber | None = None,
+        encoder: Sequence[str] = ENCODER,
     ) -> None:
-        """Tell ``stories`` (key to game factory), with answers heard by ``cloud``, else ``local``."""
+        """Tell ``stories`` (key to game factory), with answers heard by ``cloud``, else ``local``, sound by ``encoder``."""
         self.stories = stories
         self._cloud = cloud
         self._local = local
+        self._encoder = encoder
         self.busy = False
 
     def refusal(self, key: str) -> str:
@@ -377,4 +484,4 @@ class PhoneStories:
 
     def session(self, send: Send) -> PhoneStory:
         """Return a new session that talks to the phone through ``send``."""
-        return PhoneStory(self.stories, send, cloud=self._cloud, local=self._local)
+        return PhoneStory(self.stories, send, cloud=self._cloud, local=self._local, encoder=self._encoder)

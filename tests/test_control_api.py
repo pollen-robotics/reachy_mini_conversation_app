@@ -2,6 +2,7 @@
 
 import io
 import sys
+import json
 import asyncio
 import threading
 from types import SimpleNamespace
@@ -502,21 +503,29 @@ class _PhoneStory(Game):
         await context.services.say_audio(RATE, np.zeros(240, dtype=np.int16), "Había una vez", context.language, None)
 
 
-def test_a_story_plays_on_the_phone_until_it_ends(switch: PrivacySwitch) -> None:
-    """The phone gets the story's audio and a mark, says it played, and the story ends; privacy does not stop it."""
+def test_a_story_plays_on_the_phone_until_it_ends(switch: PrivacySwitch, passthrough_encoder: tuple[str, ...]) -> None:
+    """The phone gets the story's stream and a mark, says it played, and the story ends; privacy does not stop it."""
     switch.set(True)
     api, _, _ = _api()
-    stories = PhoneStories({"cuento": _PhoneStory})
+    stories = PhoneStories({"cuento": _PhoneStory}, encoder=passthrough_encoder)
     api._phone_stories = stories
     with _client(api).websocket_connect("/phone-story?key=cuento&language=it", headers=AUTH) as socket:
-        assert socket.receive_json() == {"ready": True, "rate": RATE}
-        assert socket.receive_json() == {"story": "cuento", "title": "La storia"}
-        assert len(socket.receive_bytes()) == 480
-        mark = socket.receive_json()
-        assert mark == {"clip": 1, "listen": 0.0}
+        texts: list[dict[str, Any]] = []
+        streamed = 0
+        while not any("clip" in text for text in texts):
+            message = socket.receive()
+            if message.get("bytes"):
+                streamed += len(message["bytes"])
+            else:
+                texts.append(json.loads(message["text"]))
+        assert texts[:2] == [{"ready": True, "audio": "audio/mpeg"}, {"story": "cuento", "title": "La storia"}]
+        assert texts[2]["clip"] == 1 and texts[2]["listen"] == 0.0 and texts[2]["at"] > 0
         assert stories.busy
+        while not streamed:  # the stream reaches the phone before anything has played
+            streamed += len(socket.receive_bytes())
         socket.send_json({"played": 1})
-        assert socket.receive_json() == {"end": True}
+        while (message := socket.receive()).get("text") is None or "end" not in message["text"]:
+            pass
     assert _eventually(lambda: not stories.busy)
 
 

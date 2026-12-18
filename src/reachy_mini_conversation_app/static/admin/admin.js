@@ -1176,13 +1176,15 @@ function renderGames(status) {
 }
 
 // Stories on the phone ---------------------------------------------------------------------------
-// The story plays here instead of on Reachy (phone_story.py): the Mac mini sends each line, and after a question
-// the phone records the kids for the listening window, and only then. The sound goes through an <audio> element,
-// so it keeps playing with the screen locked, like a music app, with pause and stop on the lock screen. Pictures
-// are optional: on, they fill the screen and keep it awake; off, it is sound only and the phone can lock.
+// The story plays here instead of on Reachy (phone_story.py): the Mac mini streams its sound as MP3, played by a
+// plain <audio> element through Media Source, so Android keeps it going with the screen locked, like music, with
+// pause and stop on the lock screen. Each line comes with a mark (where it ends in the stream); once the player has
+// passed it the phone says so, and after a question records the kids for the listening window, and only then.
+// Pictures are optional: on, they fill the screen and keep it awake; off, it is sound only and the phone can lock.
 
-const STORY_PLAY_LEAD_S = 0.25; // a little buffer against the cell network's jitter
+const STORY_MIC_RATE = 24000;
 const STORY_MIC_CHUNK_S = 0.1;
+const STORY_KEEP_S = 30; // stream already played is dropped past this, so a long session stays small
 
 function storyPictures() {
   try {
@@ -1193,8 +1195,8 @@ function storyPictures() {
 }
 
 const story = {
-  socket: null, context: null, out: null, rate: 24000, playAt: 0, last: null, mic: null, listening: null,
-  paused: false, title: "", art: "", pictures: storyPictures(), wakeLock: null,
+  socket: null, context: null, source: null, buffer: null, chunks: [], marks: [], mic: null, listening: null,
+  paused: false, title: "", art: "", pictures: storyPictures(), wakeLock: null, timer: 0,
 };
 
 function storyShown(stateText) {
@@ -1239,14 +1241,25 @@ async function storyAwake() {
 
 async function openPhoneStory(key, title) {
   if (story.socket || story.context) return; // already playing, or asking for the mic
+  if (!window.MediaSource || !MediaSource.isTypeSupported("audio/mpeg")) {
+    toast("This phone can't play stories here.", "bad");
+    return;
+  }
   const { storyLanguage } = gamePrefs();
   // Made on the tap, so the phone lets it play and asks for the mic now, not in the middle of the story.
-  const context = new AudioContext({ sampleRate: story.rate, latencyHint: "playback" });
-  story.context = context;
-  const out = context.createMediaStreamDestination();
   const player = $("#phone-story-audio");
-  player.srcObject = out.stream;
-  player.play().catch(() => {});
+  const source = new MediaSource();
+  player.src = URL.createObjectURL(source);
+  player.play().catch(() => {}); // it starts once the first sound arrives
+  source.addEventListener("sourceopen", () => {
+    URL.revokeObjectURL(player.src);
+    story.buffer = source.addSourceBuffer("audio/mpeg");
+    story.buffer.mode = "sequence";
+    story.buffer.addEventListener("updateend", storyAppend);
+    storyAppend();
+  }, { once: true });
+  const context = new AudioContext({ sampleRate: STORY_MIC_RATE });
+  Object.assign(story, { context, source, buffer: null, chunks: [], marks: [], listening: null, paused: false, title, art: "" });
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -1273,9 +1286,9 @@ async function openPhoneStory(key, title) {
   const silent = context.createGain();
   silent.gain.value = 0;
   context.createMediaStreamSource(stream).connect(node);
-  node.connect(silent).connect(out); // kept in the graph so it runs
+  node.connect(silent).connect(context.destination); // kept in the graph so it runs
   node.port.onmessage = (event) => storyHeard(event.data);
-  Object.assign(story, { context, out, mic: { stream, node, pending: [] }, playAt: 0, last: null, listening: null, paused: false, title, art: "" });
+  story.mic = { stream, node, pending: [] };
 
   const query = new URLSearchParams({ key, language: storyLanguage });
   const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/phone-story?${query}`);
@@ -1287,6 +1300,8 @@ async function openPhoneStory(key, title) {
     toast("The story stopped: the connection to Richie was lost.", "bad");
     closePhoneStory();
   };
+  player.ontimeupdate = storyPlayed;
+  story.timer = setInterval(storyPlayed, 200);
   storyActions({ play: () => storyPause(false), pause: () => storyPause(true), stop: closePhoneStory });
   storyMetadata();
   $("#phone-story").hidden = false;
@@ -1296,7 +1311,10 @@ async function openPhoneStory(key, title) {
 
 function storyMessage(socket, data) {
   if (story.socket !== socket) return;
-  if (typeof data !== "string") return storyPlay(data);
+  if (typeof data !== "string") {
+    story.chunks.push(data);
+    return storyAppend();
+  }
   let message = {};
   try {
     message = JSON.parse(data);
@@ -1306,8 +1324,6 @@ function storyMessage(socket, data) {
   if (message.error) {
     toast(message.error, "bad");
     closePhoneStory();
-  } else if (message.ready) {
-    story.rate = message.rate || story.rate;
   } else if (message.story) {
     story.title = message.title || story.title;
     story.art = "";
@@ -1319,7 +1335,8 @@ function storyMessage(socket, data) {
     storyMetadata();
     storyShown();
   } else if (message.clip !== undefined) {
-    storyMark(message.clip, message.listen || 0);
+    story.marks.push({ mark: message.clip, at: message.at || 0, listen: message.listen || 0 });
+    storyPlayed();
   } else if (message.end) {
     story.socket = null;
     socket.close();
@@ -1328,38 +1345,39 @@ function storyMessage(socket, data) {
   }
 }
 
-function storyPlay(buffer) {
-  const context = story.context;
-  const samples = new Int16Array(buffer);
-  if (!context || !samples.length) return;
-  const audio = context.createBuffer(1, samples.length, story.rate);
-  const channel = audio.getChannelData(0);
-  for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
-  const now = context.currentTime;
-  if (story.playAt < now) story.playAt = now + STORY_PLAY_LEAD_S;
-  const source = context.createBufferSource();
-  source.buffer = audio;
-  source.connect(story.out);
-  source.start(story.playAt);
-  story.playAt += audio.duration;
-  story.last = source;
+// Hand the stream's pieces to the player, one append at a time, dropping what was played long ago.
+function storyAppend() {
+  const buffer = story.buffer;
+  if (!buffer || buffer.updating) return;
+  const played = $("#phone-story-audio").currentTime;
+  if (buffer.buffered.length && played - buffer.buffered.start(0) > 2 * STORY_KEEP_S) {
+    return buffer.remove(0, played - STORY_KEEP_S);
+  }
+  if (!story.chunks.length) return;
+  const total = story.chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const joined = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of story.chunks) {
+    joined.set(new Uint8Array(chunk), at);
+    at += chunk.byteLength;
+  }
+  story.chunks = [];
+  buffer.appendBuffer(joined);
 }
 
-// A mark follows each line: once the line has played, say so, then listen if it was a question.
-function storyMark(mark, listen) {
-  const last = story.last;
-  story.last = null;
-  const played = () => {
+// The player has passed a line's mark: say so, then listen if it was a question.
+function storyPlayed() {
+  const now = $("#phone-story-audio").currentTime;
+  while (story.marks.length && story.marks[0].at <= now) {
+    const { mark, listen } = story.marks.shift();
     if (!story.socket || story.socket.readyState !== WebSocket.OPEN) return;
     story.socket.send(JSON.stringify({ played: mark }));
     if (listen > 0) {
       story.mic.pending = [];
-      story.listening = { mark, left: Math.round(listen * story.rate) };
+      story.listening = { mark, left: Math.round(listen * STORY_MIC_RATE) };
       storyShown();
     }
-  };
-  if (last && story.context.currentTime < story.playAt) last.onended = played;
-  else played();
+  }
 }
 
 function storyHeard(floats) {
@@ -1370,7 +1388,7 @@ function storyHeard(floats) {
   story.mic.pending.push(take);
   const total = story.mic.pending.reduce((sum, part) => sum + part.length, 0);
   const done = listening.left <= 0;
-  if (total >= story.rate * STORY_MIC_CHUNK_S || done) {
+  if (total >= STORY_MIC_RATE * STORY_MIC_CHUNK_S || done) {
     const pcm = new Int16Array(total);
     let at = 0;
     for (const part of story.mic.pending) {
@@ -1389,8 +1407,9 @@ function storyHeard(floats) {
 function storyPause(paused) {
   if (!story.socket || story.paused === paused) return;
   story.paused = paused;
-  if (paused) story.context.suspend();
-  else story.context.resume();
+  const player = $("#phone-story-audio");
+  if (paused) player.pause();
+  else player.play().catch(() => {});
   if (story.socket.readyState === WebSocket.OPEN) story.socket.send(JSON.stringify({ pause: paused }));
   storyShown();
 }
@@ -1402,8 +1421,13 @@ function closePhoneStory() {
   if (story.mic) story.mic.stream.getTracks().forEach((track) => track.stop());
   if (story.context) story.context.close();
   if (story.wakeLock) story.wakeLock.release().catch(() => {});
-  Object.assign(story, { context: null, out: null, mic: null, last: null, listening: null, wakeLock: null, art: "" });
-  $("#phone-story-audio").srcObject = null;
+  clearInterval(story.timer);
+  Object.assign(story, { context: null, source: null, buffer: null, chunks: [], marks: [], mic: null, listening: null, wakeLock: null, art: "", timer: 0 });
+  const player = $("#phone-story-audio");
+  player.ontimeupdate = null;
+  player.pause();
+  player.removeAttribute("src");
+  player.load();
   $("#phone-story-picture").removeAttribute("src");
   if ("mediaSession" in navigator) navigator.mediaSession.metadata = null;
   storyActions({ play: null, pause: null, stop: null });

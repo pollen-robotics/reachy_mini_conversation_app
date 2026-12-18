@@ -43,3 +43,10 @@ def _private_usage_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     from reachy_mini_conversation_app import usage_costs
 
     monkeypatch.setattr(usage_costs, "_ledger", usage_costs.UsageLedger(tmp_path / "usage.jsonl"))
+
+
+@pytest.fixture
+def passthrough_encoder() -> tuple[str, ...]:
+    """Return a stand-in for phone stories' ffmpeg encoder: the PCM straight through, as it comes."""
+    loop = "import sys\nwhile piece := sys.stdin.buffer.read1(4096):\n    sys.stdout.buffer.write(piece)\n    sys.stdout.buffer.flush()"
+    return (sys.executable, "-c", loop)

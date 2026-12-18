@@ -1,6 +1,6 @@
 # Plan: Stories on the phone
 
-- Status: `in-progress` (deployed to the Mac mini 2026-12-18; not yet tried on a phone)
+- Status: `in-progress` (deployed 2026-12-18; first phone try found four problems, fixed the same day)
 - Owner: Eduardo
 - Created: 2026-12-18
 - Last updated: 2026-12-18
@@ -36,12 +36,13 @@ mic, head, screen and lights are not used.
   request model when Scribe fails.
 - `control_api.py`: `WS /phone-story?key=&language=`.
 - `admin/server.py`: `WS /api/phone-story`, relayed and audited.
-- `admin.js`: an **On phone** button on each story card, and a full-screen player. Sound goes through an `<audio>`
-  element fed by Web Audio, with Media Session metadata and play, pause and stop handlers, so it keeps going while
-  locked. The mic runs with echo cancellation and without noise suppression or auto-gain.
+- `admin.js`: an **On phone** button on each story card, and a full-screen player. The sound is one MP3 stream
+  (ffmpeg on the Mac mini, silence in the gaps) played by a plain `<audio>` element through Media Source, with
+  Media Session metadata and play, pause and stop handlers, so it keeps going while locked. The mic runs with echo
+  cancellation and without noise suppression or auto-gain.
 - `games/story.py`: `GameServices.can_pat` false skips the pat's ask line, pauses `PHONE_PAT_PAUSE_S` and plays
-  the knock with the "without" line. `StoryVoice` takes the pictures folder, so the phone gets the drawings
-  (`pictures/`) rather than the e-ink screens.
+  the knock with the "without" line. `StoryVoice` takes the pictures folders, so the phone gets the drawings
+  (`pictures/`), or the e-ink screens where a story has none on the mini.
 
 ## Acceptance criteria
 
@@ -62,18 +63,17 @@ mic, head, screen and lights are not used.
 - `tests/games/test_story.py`: `test_a_story_on_a_phone_skips_the_pat_and_knocks_after_a_pause`.
 - `tests/test_control_api.py`: the `/phone-story` socket end to end with privacy on, and its refusals.
 - `tests/admin/test_server.py`: the relay with its audit entry, and a bad key refused.
-- Not automated: the phone side (Web Audio, mic, locked-screen playback, Media Session).
+- Not automated: the phone side (Media Source playback, mic, locked-screen playback, Media Session).
 
 ## Risks and open questions
 
-- **Locked-screen playback and mic on Android Chrome.** Playing through an `<audio>` element with a media session
-  should keep the page running and the mic open while locked, but this is not verified on the family's phones.
-  This is the first thing to check. If the mic stops while locked, the fallback is pictures on (screen awake).
+- **Locked-screen playback and mic on Android Chrome.** The first version stopped soon after locking (see the
+  log). The MP3 stream in a plain media element should keep playing, but whether the mic keeps recording while
+  locked is not verified. If it stops, the fallback is pictures on (screen awake).
 - **Thresholds.** `JOIN_DB` (10 dB over the hum) and `JOIN_FLOOR_DB` (-45 dBFS) are guesses from synthetic audio.
   Each noise check logs `hum_db`, `peak_db` and `loud_s`, which are the numbers to tune them on after a drive.
 - **Dropped connection** (a tunnel): the story ends and the phone says so. There is no resume.
-- **Data use:** 24 kHz 16-bit audio is about 48 KB/s, roughly 20 MB for a 7-minute story. Compressing it is the
-  next step if that matters.
+- **Data use:** about 6 KB/s of MP3, under 3 MB for a 7-minute story, plus pictures.
 - Lines without a recording are skipped on the phone. Every shipped story is fully recorded.
 
 ## Progress log
@@ -83,3 +83,16 @@ mic, head, screen and lights are not used.
   `pytest tests/` 3748 passed, 4 skipped. `node --check admin.js` passes; the phone side has not been tried on a
   phone. Deployed to the Mac mini the same day (3f0471b): Reachy and the admin app restarted cleanly, no errors
   in the log. Next: one story on a phone with the screen locked, then a drive.
+- 2026-12-18, first try on Eduardo's phone:
+  - the sound stuttered at the start, then settled;
+  - the Nutcracker's music was very quiet and choppy;
+  - with the screen locked, it played a little longer, then stopped;
+  - some stories (La gran carrera) showed only their title, not their pictures.
+
+  The first three came from Web Audio fed into the `<audio>` element through a `MediaStream`. Android does not keep
+  that playing while locked, and music pieces that arrived late were rescheduled with gaps. Now the Mac mini sends
+  one continuous MP3 stream (ffmpeg, silence in the gaps) to a plain media element through Media Source, as music
+  sites do. Marks carry their place in the stream, and data use drops from about 48 KB/s to 6 KB/s. Music on the
+  phone is 8 dB louder: it is levelled as a bed under Reachy's voice in a room. The pictures: the phone read only
+  `pictures/` (the drawings), which some stories do not have on the mini (only their e-ink `screens/`); it now
+  falls back to the screens.
