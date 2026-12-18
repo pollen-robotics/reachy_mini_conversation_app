@@ -1,6 +1,6 @@
 # Plan: Stories on the phone
 
-- Status: `in-progress` (built and tested on the laptop 2026-12-18; not yet deployed or tried on a phone)
+- Status: `in-progress` (deployed to the Mac mini 2026-12-18; not yet tried on a phone)
 - Owner: Eduardo
 - Created: 2026-12-18
 - Last updated: 2026-12-18
@@ -81,4 +81,5 @@ mic, head, screen and lights are not used.
 - 2026-12-18: decisions above; built `phone_story.py`, the control socket, the admin relay and the phone player;
   tests added. Gate on the laptop: `ruff check . --fix && ruff format .` clean, `mypy` no issues (204 files),
   `pytest tests/` 3748 passed, 4 skipped. `node --check admin.js` passes; the phone side has not been tried on a
-  phone. Not deployed.
+  phone. Deployed to the Mac mini the same day (3f0471b): Reachy and the admin app restarted cleanly, no errors
+  in the log. Next: one story on a phone with the screen locked, then a drive.

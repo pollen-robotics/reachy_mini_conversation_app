@@ -1,6 +1,6 @@
 # Feature: Stories on the phone
 
-- Status: `in-progress` (built and tested on the laptop 2026-12-18; not deployed or tried on a phone yet)
+- Status: `in-progress` (deployed to the Mac mini 2026-12-18; not tried on a phone yet)
 - Last updated: 2026-12-18
 - Plan: [phone-stories.md](../plans/phone-stories.md)
 

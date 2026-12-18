@@ -16,7 +16,7 @@ the implementation.
 | Hybrid runtime | [hybrid-runtime.md](hybrid-runtime.md) | in-progress |
 | Timers and alarms | [timers.md](timers.md) | in-progress: built and tested, living-room try pending |
 | Event-loop watchdog | [loop-watchdog.md](loop-watchdog.md) | in-progress: logs the stack of whatever blocks the asyncio loop for 30 s |
-| Stories on the phone | [phone-stories.md](phone-stories.md) | in-progress: built and tested 2026-12-18; not deployed or tried on a phone |
+| Stories on the phone | [phone-stories.md](phone-stories.md) | in-progress: deployed 2026-12-18; not tried on a phone yet |
 | Games | [games.md](games.md) | in-progress: game host and color hunt built and tested; not yet played on the robot |
 | Big Brain (team quiz show) | [big-brain.md](big-brain.md) | in-progress: played twice on 2026-11-01 and fixed after each; Hogwarts (Harry Potter), Middle-earth (Lord of the Rings), Galactic (Star Wars) and Disney editions |
 | Scribble Rush (drawing race) | [scribble-rush.md](scribble-rush.md) | in-progress: built and tested with fakes on 2026-11-01; not yet played, vision guesses not yet measured on real drawings |
