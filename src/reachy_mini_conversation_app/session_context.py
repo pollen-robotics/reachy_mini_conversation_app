@@ -95,8 +95,11 @@ def record_session_start(
     memory: MemorySession, previous: SessionContext, *, now: datetime, network: str | None
 ) -> None:
     """Count a new conversation and file the topic of the last one if it never went to sleep."""
+    moved = bool(network and previous.network and network != previous.network)
     update_context(
         memory,
+        # The cached zone may belong to the previous place: forget it so the lookup retries until it succeeds.
+        timezone=None if moved else previous.timezone,
         session_count=previous.session_count + 1,
         last_started_at=int(now.timestamp() * 1000),
         network=network or previous.network,

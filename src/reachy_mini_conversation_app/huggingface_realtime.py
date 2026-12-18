@@ -43,7 +43,7 @@ from reachy_mini_conversation_app.config import (
     parse_hf_realtime_url,
     get_hf_connection_selection,
 )
-from reachy_mini_conversation_app.memory import MemorySession
+from reachy_mini_conversation_app.memory import MemorySession, normalize_memory_text
 from reachy_mini_conversation_app.prompts import (
     get_session_voice,
     get_session_language,
@@ -247,10 +247,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._context_tool: str | None = None
         self._greeting_opening_pending = False  # the next assistant transcript is the greeting
         self._scene_frame: bytes | None = None  # the greeting's picture, described once the greeting is spoken
+        self._briefing_item_ids: list[str] = []  # deleted from the live history when memory is cleared or disabled
         self._timezone_refresh: asyncio.Task[None] | None = None
         self._conversation_started = False  # counted in the session context
         self._user_turns = 0
         self._user_turns_at_topic_note = 0
+        # Set when memory resumes mid-conversation: notes leave out what was said before.
+        self._memory_resumed_at_turn: int | None = None
+        self._first_turn_since_resume: str | None = None
         self._topics_saved = asyncio.Event()
         self._in_flight_tool_calls: set[str] = set()
         self._tool_batch_needs_response = False
@@ -626,16 +630,45 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def refresh_instructions(self) -> bool:
         """Push freshly built instructions to the live session, if there is one."""
-        if self.connection is None:
-            return False
-        await self.connection.session.update(
-            session=RealtimeSessionCreateRequestParam(
-                type="realtime",
-                instructions=get_session_instructions(self.instance_path),
-            ),
+        if self.connection is not None:
+            await self.connection.session.update(
+                session=RealtimeSessionCreateRequestParam(
+                    type="realtime",
+                    instructions=get_session_instructions(self.instance_path),
+                ),
+            )
+            logger.info("Refreshed session instructions")
+            if not self._memory.active:
+                # The briefing is a conversation item, not part of the instructions: remove it too.
+                while self._briefing_item_ids:
+                    await self.connection.conversation.item.delete(item_id=self._briefing_item_ids.pop())
+        if config.MEMORY_ENABLED and not self._memory.active:
+            self._resume_memory()
+        return self.connection is not None
+
+    def _resume_memory(self) -> None:
+        """Take notes again right after memory is cleared or turned back on, from this point of the conversation."""
+        # A new session: work started before keeps the old one, which stays inactive and cannot write.
+        self._memory = MemorySession(self.instance_path)
+        self._context_requests.clear()
+        self._context_tool = None
+        self._scene_frame = None
+        self._greeting_opening_pending = False
+        self._memory_resumed_at_turn = self._user_turns_at_topic_note = self._user_turns
+        self._first_turn_since_resume = None
+        if not self._conversation_started:
+            # Memory was off when the conversation started: count it now.
+            record_session_start(self._memory, read_context(self._memory), now=datetime.now(UTC), network=None)
+            self._conversation_started = True
+        logger.info("Memory resumed for the rest of the conversation")
+
+    def _since_resume(self) -> str:
+        if self._first_turn_since_resume is None:
+            return ""
+        return (
+            f' Memory was turned back on when the user said "{self._first_turn_since_resume}": '
+            "leave out everything said before that."
         )
-        logger.info("Refreshed session instructions")
-        return True
 
     async def refresh_tools(self) -> bool:
         """Push the current tool list to the live session, if there is one."""
@@ -1041,13 +1074,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         try:
             if frame is not None and self._memory.active and self.deps.camera_enabled:
                 await self.connection.conversation.item.create(item=self._picture_item(frame))
-            if briefing and self._memory.active:
-                greeting_prompt = f"{briefing}\n\n{greeting_prompt}"
-            await self.connection.conversation.item.create(
-                item=RealtimeConversationItemUserMessageParam(
-                    type="message", role="user", content=[{"type": "input_text", "text": greeting_prompt}]
-                ),
+            greeting_item = RealtimeConversationItemUserMessageParam(
+                type="message", role="user", content=[{"type": "input_text", "text": greeting_prompt}]
             )
+            if briefing and self._memory.active:
+                greeting_item["content"] = [{"type": "input_text", "text": f"{briefing}\n\n{greeting_prompt}"}]
+                greeting_item["id"] = f"briefing_{uuid.uuid4().hex[:20]}"
+                self._briefing_item_ids.append(greeting_item["id"])
+            await self.connection.conversation.item.create(item=greeting_item)
             self._startup_greeting_sent = True
             self._greeting_opening_pending = self._memory.active
             self._scene_frame = frame if self._memory.active else None
@@ -1102,11 +1136,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def wrap_up(self, timeout: float = WRAP_UP_TIMEOUT_S) -> None:
         """Have the model consolidate its topic notes before the app stops."""
-        if self._user_turns == 0 or not self._memory.active:
+        if self._user_turns == (self._memory_resumed_at_turn or 0) or not self._memory.active:
             return
         self._topics_saved.clear()
         try:
-            requested = await self._force_silent_tool_call("save_topics", wrap_up_request(read_context(self._memory)))
+            request = wrap_up_request(read_context(self._memory)) + self._since_resume()
+            requested = await self._force_silent_tool_call("save_topics", request)
             if requested:
                 await asyncio.wait_for(self._topics_saved.wait(), timeout=timeout)
         except asyncio.TimeoutError:
@@ -1449,6 +1484,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
                         if self._context_tool:
                             del self._context_requests[self._context_tool]
+                            # Silent: run the tool call, but never play or show anything it says.
+                            if event.response.id:
+                                self._discarded_response_ids.append(event.response.id)
                         self._playback_interrupted = False
                         self._mark_activity("response_created")
                         self.deps.movement_manager.set_speaking(True)
@@ -1531,6 +1569,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
                         self._user_turns += 1
+                        if self._memory_resumed_at_turn is not None and self._first_turn_since_resume is None:
+                            self._first_turn_since_resume = normalize_memory_text(transcript)
                         self._turn_had_reaction = False
                         self._play_gesture(transcript, "react")
 
@@ -1569,7 +1609,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         ):
                             self._user_turns_at_topic_note = self._user_turns
                             await self._force_silent_tool_call(
-                                "note_topic", topic_note_request(read_context(self._memory))
+                                "note_topic", topic_note_request(read_context(self._memory)) + self._since_resume()
                             )
 
                     # Handle audio delta
@@ -1706,6 +1746,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._context_tool = None
                 self._scene_frame = None
                 self._greeting_opening_pending = False
+                self._briefing_item_ids.clear()  # a new connection starts with an empty history
                 self._active_response_id = None
                 self._audio_response_id = None
                 # Stop the response sender worker.
