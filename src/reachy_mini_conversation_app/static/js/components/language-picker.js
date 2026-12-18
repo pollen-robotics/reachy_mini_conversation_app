@@ -3,7 +3,9 @@
  * saves it for the active personality only or for all of them.
  */
 
-import { describeError, getLanguage, setLanguage, untilReady } from "../api.js";
+import { confirmDialog } from "./confirm-dialog.js";
+import { voiceLanguageWarning } from "./voice-picker.js";
+import { describeError, getCurrentVoice, getLanguage, setLanguage, untilReady } from "../api.js";
 import { h, prettifyProfileName } from "../ui.js";
 
 const AUTO_CHOICE = Object.freeze({ code: "auto", name: "Auto-detect", native_name: "Auto-detect", flag: "🌐" });
@@ -146,6 +148,25 @@ export function createLanguagePicker({ root, signal, onStatus }) {
     busy = true;
     for (const option of optionsEl.children) option.disabled = true;
     try {
+      if (code !== state.language) {
+        const target = choiceFor(code);
+        const current = await getCurrentVoice().catch((error) => {
+          console.warn("Could not check the current voice", error);
+          return null;
+        });
+        if (signal.aborted) return;
+        const message = current?.voice && voiceLanguageWarning(current.voice, target);
+        if (message) {
+          setOpen(false);
+          const confirmed = await confirmDialog({
+            title: `Switch to ${target.name}?`,
+            message,
+            confirmLabel: "Switch anyway",
+            signal,
+          });
+          if (signal.aborted || !confirmed) return;
+        }
+      }
       state = await setLanguage(code, scope);
       if (signal.aborted) return;
       setOpen(false);

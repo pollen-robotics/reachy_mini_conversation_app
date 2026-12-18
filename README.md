@@ -121,7 +121,7 @@ and wins over them, so a toggle always does what it says.
 
 Choose a voice in **Settings → Voice** or in the personality editor. **Apply voice** tries it until you switch personalities or restart. **Save for personality** keeps it for that personality. Voice and conversation language are independent.
 
-In **Settings → Voice** and the personality editor, choose a language to browse its voices, or browse Presets, Multilingual and Robotic when available. Filtering leaves the selected voice and conversation language unchanged.
+In **Settings → Voice** and the personality editor, choose a language to browse its voices, or browse Presets, Multilingual and Robotic when available. Filtering leaves the selected voice and conversation language unchanged. If you switch the conversation to a different language or Auto-detect while using a language-specific voice, the app warns you before switching. You can keep the voice or cancel.
 
 Hosted mode gets the voice list and default from the public Reachy service when you connect or open a voice picker. The app refreshes the list on demand every 15 minutes. If the service is unavailable, the app uses the last good list saved on disk and retries on the next request after a minute or the server's retry delay (up to 15 minutes). With no cached list, the nine original voices are available with Aiden as the default. Local mode always uses those nine voices and preserves any hosted choices saved in profiles.
 

@@ -16,6 +16,15 @@ export function describeVoice(id) {
   return { id, code, group: language, label, detail: kind === "f" ? "Female" : "Male" };
 }
 
+/** Only language-specific voices have a known mismatch. */
+export function voiceLanguageWarning(id, target) {
+  const { code, group, label } = describeVoice(id);
+  if (!code || code === "auto" || code === target.code) return "";
+  const source = group === "Robotic" ? label : group;
+  const destination = target.code === "auto" ? "other languages" : target.name;
+  return `Your selected voice is set up for ${source}. It may sound different in ${destination}. You can change it in Settings → Voice.`;
+}
+
 /** Build the same voice chooser for live settings and saved personality edits. */
 export function voicePicker(voices, current, { allowDefault = false } = {}) {
   const choices = voices.map(describeVoice);
