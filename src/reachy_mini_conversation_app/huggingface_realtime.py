@@ -252,9 +252,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._conversation_started = False  # counted in the session context
         self._user_turns = 0
         self._user_turns_at_topic_note = 0
-        # Set when memory resumes mid-conversation: notes leave out what was said before.
-        self._memory_resumed_at_turn: int | None = None
-        self._first_turn_since_resume: str | None = None
+        # After memory resumes mid-conversation, notes see only what the user said since, never the full history.
+        self._turns_since_resume: list[str] | None = None
+        self._pending_input_items: set[str] = set()  # speech started but not yet transcribed
+        self._items_before_resume: set[str] = set()  # finish after the resume but were spoken before it
+        self._context_isolated = False  # the current context response sees only the turns since the resume
+        self._isolated_call_ids: set[str] = set()  # their calls are not in the conversation: no output to send
         self._topics_saved = asyncio.Event()
         self._in_flight_tool_calls: set[str] = set()
         self._tool_batch_needs_response = False
@@ -654,21 +657,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._context_tool = None
         self._scene_frame = None
         self._greeting_opening_pending = False
-        self._memory_resumed_at_turn = self._user_turns_at_topic_note = self._user_turns
-        self._first_turn_since_resume = None
+        self._user_turns_at_topic_note = self._user_turns
+        self._turns_since_resume = []
+        self._items_before_resume = set(self._pending_input_items)
         if not self._conversation_started:
             # Memory was off when the conversation started: count it now.
             record_session_start(self._memory, read_context(self._memory), now=datetime.now(UTC), network=None)
             self._conversation_started = True
         logger.info("Memory resumed for the rest of the conversation")
-
-    def _since_resume(self) -> str:
-        if self._first_turn_since_resume is None:
-            return ""
-        return (
-            f' Memory was turned back on when the user said "{self._first_turn_since_resume}": '
-            "leave out everything said before that."
-        )
 
     async def refresh_tools(self) -> bool:
         """Push the current tool list to the live session, if there is one."""
@@ -1106,20 +1102,28 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         tool = core_tools.get_tools().get(tool_name)
         if tool is None or (picture is not None and not self.deps.camera_enabled):
             return False
+        metadata = {"context_request": uuid.uuid4().hex}
+        isolated: dict[str, Any] = {}
+        if self._turns_since_resume is not None:
+            # Out of band, on a fresh context: what was said before memory resumed cannot reach the notes.
+            said = "\n".join(f"- {turn}" for turn in self._turns_since_resume)
+            instruction = f"What the user said since memory was turned back on:\n{said}\n\n{instruction}"
+            metadata["isolated"] = "1"
+            isolated["conversation"] = "none"
         items = [self._picture_item(picture)] if picture is not None else []
         items.append(
             RealtimeConversationItemUserMessageParam(
                 type="message", role="user", content=[{"type": "input_text", "text": instruction}]
             )
         )
-        request_id = uuid.uuid4().hex
-        self._context_requests[tool_name] = request_id
+        self._context_requests[tool_name] = metadata["context_request"]
         await self._safe_response_create(
             response={
                 "input": items,
-                "metadata": {"context_request": request_id},
+                "metadata": metadata,
                 "tool_choice": "required",
                 "tools": to_realtime_tools_config([tool.spec()]),
+                **isolated,
             }
         )
         return True
@@ -1136,12 +1140,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def wrap_up(self, timeout: float = WRAP_UP_TIMEOUT_S) -> None:
         """Have the model consolidate its topic notes before the app stops."""
-        if self._user_turns == (self._memory_resumed_at_turn or 0) or not self._memory.active:
+        if self._user_turns == 0 or self._turns_since_resume == [] or not self._memory.active:
             return
         self._topics_saved.clear()
         try:
-            request = wrap_up_request(read_context(self._memory)) + self._since_resume()
-            requested = await self._force_silent_tool_call("save_topics", request)
+            requested = await self._force_silent_tool_call("save_topics", wrap_up_request(read_context(self._memory)))
             if requested:
                 await asyncio.wait_for(self._topics_saved.wait(), timeout=timeout)
         except asyncio.TimeoutError:
@@ -1284,7 +1287,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
 
         try:
-            send_result_to_model = not completed_tool.is_idle_tool_call
+            send_result_to_model = (
+                not completed_tool.is_idle_tool_call and completed_tool.id not in self._isolated_call_ids
+            )
+            self._isolated_call_ids.discard(str(completed_tool.id))
             if send_result_to_model:
                 self._mark_activity("tool_result_ready")
             model_result_submitted = False
@@ -1449,6 +1455,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 async for event in self.connection:
                     logger.debug("Realtime event: %s", event.type)
+                    if event.type in (
+                        "input_audio_buffer.speech_started",
+                        "input_audio_buffer.committed",
+                        "conversation.item.input_audio_transcription.delta",
+                    ) and getattr(event, "item_id", None):
+                        self._pending_input_items.add(event.item_id)
+
                     if event.type == "input_audio_buffer.speech_started":
                         self._mark_activity("user_speech_started")
                         self._turn_user_done_at = None
@@ -1484,9 +1497,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
                         if self._context_tool:
                             del self._context_requests[self._context_tool]
-                            # Silent: run the tool call, but never play or show anything it says.
-                            if event.response.id:
-                                self._discarded_response_ids.append(event.response.id)
+                        self._context_isolated = bool(self._context_tool and metadata.get("isolated"))
+                        # Silent even when its request was dropped meanwhile: never play or show what it says.
+                        if request_id and event.response.id:
+                            self._discarded_response_ids.append(event.response.id)
                         self._playback_interrupted = False
                         self._mark_activity("response_created")
                         self.deps.movement_manager.set_speaking(True)
@@ -1549,6 +1563,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     # Handle completed transcription (user finished speaking)
                     if event.type == "conversation.item.input_audio_transcription.completed":
                         self._mark_activity("user_transcription_completed")
+                        input_item = getattr(event, "item_id", None)
+                        self._pending_input_items.discard(input_item)
+                        spoken_before_resume = input_item in self._items_before_resume
+                        self._items_before_resume.discard(input_item)
                         raw_transcript = event.transcript or ""
                         transcript = raw_transcript.strip()
                         logger.debug("User transcript: %s", raw_transcript)
@@ -1568,9 +1586,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
-                        self._user_turns += 1
-                        if self._memory_resumed_at_turn is not None and self._first_turn_since_resume is None:
-                            self._first_turn_since_resume = normalize_memory_text(transcript)
+                        if not spoken_before_resume:
+                            self._user_turns += 1
+                            if self._turns_since_resume is not None:
+                                self._turns_since_resume.append(normalize_memory_text(transcript))
                         self._turn_had_reaction = False
                         self._play_gesture(transcript, "react")
 
@@ -1609,7 +1628,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         ):
                             self._user_turns_at_topic_note = self._user_turns
                             await self._force_silent_tool_call(
-                                "note_topic", topic_note_request(read_context(self._memory)) + self._since_resume()
+                                "note_topic", topic_note_request(read_context(self._memory))
                             )
 
                     # Handle audio delta
@@ -1675,6 +1694,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 logger.warning("Ignoring unexpected context call: %s", tool_name)
                                 continue
                             self._context_tool = None
+                            if self._context_isolated:
+                                self._isolated_call_ids.add(call_id)
                             deps = replace(self.deps, session_memory=self._memory, scene_network=self._scene_network)
                         else:
                             logger.info(
@@ -1747,6 +1768,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._scene_frame = None
                 self._greeting_opening_pending = False
                 self._briefing_item_ids.clear()  # a new connection starts with an empty history
+                self._pending_input_items.clear()
+                self._items_before_resume.clear()
                 self._active_response_id = None
                 self._audio_response_id = None
                 # Stop the response sender worker.

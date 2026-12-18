@@ -499,7 +499,7 @@ async def test_clearing_or_disabling_memory_deletes_the_briefing_from_the_live_h
 async def test_memory_resumes_right_away_and_notes_leave_out_what_came_before(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str
 ) -> None:
-    """Notes restart in the same conversation, but work started before cannot write and the cutoff is named."""
+    """Notes restart in the same conversation, but work started before cannot write."""
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(
         hf_mod.core_tools, "get_tools", lambda: {"note_topic": NoteTopic(), "save_topics": SaveTopics()}
@@ -529,10 +529,3 @@ async def test_memory_resumes_right_away_and_notes_leave_out_what_came_before(
     assert handler._user_turns_at_topic_note == 5
     await handler.wrap_up(timeout=0)  # nothing said since: nothing to save
     assert handler._pending_responses.qsize() == 1
-
-    handler._user_turns = 6
-    handler._first_turn_since_resume = "Let's talk about kites"
-    handler._pending_responses.get_nowait()
-    await handler.wrap_up(timeout=0)
-    request = handler._pending_responses.get_nowait()["response"]["input"][0]["content"][0]["text"]
-    assert request.endswith('said "Let\'s talk about kites": leave out everything said before that.')
