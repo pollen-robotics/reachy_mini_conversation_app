@@ -247,6 +247,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._context_tool: str | None = None
         self._greeting_opening_pending = False  # the next assistant transcript is the greeting
         self._scene_frame: bytes | None = None  # the greeting's picture, described once the greeting is spoken
+        self._briefing_item_ids: list[str] = []  # deleted from the live history when memory is cleared or disabled
         self._timezone_refresh: asyncio.Task[None] | None = None
         self._conversation_started = False  # counted in the session context
         self._user_turns = 0
@@ -635,6 +636,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             ),
         )
         logger.info("Refreshed session instructions")
+        if not self._memory.active:
+            # The briefing is a conversation item, not part of the instructions: remove it too.
+            while self._briefing_item_ids:
+                await self.connection.conversation.item.delete(item_id=self._briefing_item_ids.pop())
         return True
 
     async def refresh_tools(self) -> bool:
@@ -1041,13 +1046,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         try:
             if frame is not None and self._memory.active and self.deps.camera_enabled:
                 await self.connection.conversation.item.create(item=self._picture_item(frame))
-            if briefing and self._memory.active:
-                greeting_prompt = f"{briefing}\n\n{greeting_prompt}"
-            await self.connection.conversation.item.create(
-                item=RealtimeConversationItemUserMessageParam(
-                    type="message", role="user", content=[{"type": "input_text", "text": greeting_prompt}]
-                ),
+            greeting_item = RealtimeConversationItemUserMessageParam(
+                type="message", role="user", content=[{"type": "input_text", "text": greeting_prompt}]
             )
+            if briefing and self._memory.active:
+                greeting_item["content"] = [{"type": "input_text", "text": f"{briefing}\n\n{greeting_prompt}"}]
+                greeting_item["id"] = f"briefing_{uuid.uuid4().hex[:20]}"
+                self._briefing_item_ids.append(greeting_item["id"])
+            await self.connection.conversation.item.create(item=greeting_item)
             self._startup_greeting_sent = True
             self._greeting_opening_pending = self._memory.active
             self._scene_frame = frame if self._memory.active else None
@@ -1449,6 +1455,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
                         if self._context_tool:
                             del self._context_requests[self._context_tool]
+                            # Silent: run the tool call, but never play or show anything it says.
+                            if event.response.id:
+                                self._discarded_response_ids.append(event.response.id)
                         self._playback_interrupted = False
                         self._mark_activity("response_created")
                         self.deps.movement_manager.set_speaking(True)
@@ -1706,6 +1715,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._context_tool = None
                 self._scene_frame = None
                 self._greeting_opening_pending = False
+                self._briefing_item_ids.clear()  # a new connection starts with an empty history
                 self._active_response_id = None
                 self._audio_response_id = None
                 # Stop the response sender worker.

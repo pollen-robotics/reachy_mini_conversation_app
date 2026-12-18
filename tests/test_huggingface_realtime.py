@@ -2044,3 +2044,30 @@ async def test_only_the_requested_response_can_write_a_note_once(monkeypatch: An
         routine = start_tool.await_args.kwargs["tool_call_routine"]
         assert await routine(handler.tool_manager) == {"status": "noted"}
         assert hf_mod.read_context(handler._memory).current_topic.endswith(": castle")
+
+
+@pytest.mark.asyncio
+async def test_a_silent_context_response_never_plays_or_shows_what_it_says(monkeypatch: Any) -> None:
+    """A note request answered with speech as well as the tool call stays silent, and the call still runs."""
+    created = SimpleNamespace(id="note-response", metadata={"context_request": "token"})
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created", response=created),
+            _FakeEvent("response.output_audio_transcript.delta", response_id="note-response", delta="Noted!"),
+            _FakeEvent(
+                "response.output_audio.delta",
+                response_id="note-response",
+                delta=base64.b64encode(np.zeros(320, dtype=np.int16).tobytes()).decode(),
+            ),
+            _FakeEvent("response.output_audio_transcript.done", response_id="note-response", transcript="Noted!"),
+        ),
+    )
+    handler._context_requests["note_topic"] = "token"
+
+    await handler._run_realtime_session()
+
+    items = _drain(handler)
+    assert not [item for item in items if isinstance(item, tuple)]
+    assert not [message for message in _messages(items) if message["role"] == "assistant"]
+    assert "note-response" in handler._discarded_response_ids

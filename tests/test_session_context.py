@@ -433,3 +433,62 @@ async def test_clear_drops_a_queued_note_but_keeps_the_next_reply(
     await asyncio.wait_for(handler._response_sender_loop(), 1)
     connection.response.create.assert_awaited_once_with()
     connection.conversation.item.create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_move_forgets_the_zone_until_a_lookup_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Paris -> Tokyo with a failed lookup: the next start on the Tokyo Wi-Fi must not use Paris time."""
+    memory = MemorySession(tmp_path)
+    update_context(memory, timezone="Europe/Paris", network="Home", last_started_at=THREE_DAYS_AGO_MS)
+    lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(session_context_mod, "lookup_ip_timezone", lookup)
+
+    for _ in range(2):
+        previous = read_context(memory)
+        briefing = build_greeting_context(previous, now=NOW, network="Tokyo", has_image=False)
+        assert "The local time is unknown" in briefing
+        record_session_start(memory, previous, now=NOW, network="Tokyo")
+        await refresh_timezone(memory, previous, "Tokyo")
+
+    assert lookup.await_count == 2
+    assert read_context(memory).timezone is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["clear", "disable"])
+async def test_clearing_or_disabling_memory_deletes_the_briefing_from_the_live_history(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str
+) -> None:
+    """The briefing is a conversation item, so refreshing the instructions alone would leave old topics in reach."""
+    memory = MemorySession(tmp_path)
+    update_context(memory, topics=["2026-12-16: Marigold 456"], last_started_at=THREE_DAYS_AGO_MS)
+    handler = HuggingFaceRealtimeHandler(
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), instance_path=tmp_path),
+        instance_path=str(tmp_path),
+    )
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock()
+    handler.connection.conversation.item.delete = AsyncMock()
+    handler.connection.session.update = AsyncMock()
+    monkeypatch.setattr(hf_mod, "get_session_greeting_prompt", lambda: "Greet the user.")
+    monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
+    monkeypatch.setattr(hf_mod, "read_network", lambda _deps: None)
+    monkeypatch.setattr(hf_mod, "refresh_timezone", AsyncMock())
+
+    await handler._send_startup_greeting_prompt()
+    item = handler.connection.conversation.item.create.await_args.kwargs["item"]
+    assert "Marigold 456" in item["content"][0]["text"]
+
+    await handler.refresh_instructions()  # memory still on: a fact edit keeps the briefing
+    handler.connection.conversation.item.delete.assert_not_awaited()
+
+    if action == "clear":
+        clear_memory_facts(tmp_path)
+    else:
+        monkeypatch.setattr(config, "MEMORY_ENABLED", False)
+    await handler.refresh_instructions()
+    handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item["id"])
+    await handler.refresh_instructions()
+    handler.connection.conversation.item.delete.assert_awaited_once()
