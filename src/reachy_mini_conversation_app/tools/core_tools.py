@@ -14,6 +14,7 @@ from dataclasses import field, dataclass
 
 from reachy_mini import ReachyMini
 from reachy_mini_conversation_app.config import config, list_tool_module_names
+from reachy_mini_conversation_app.memory import MemorySession
 from reachy_mini_conversation_app.mcp_client import McpToolTimeoutError, McpToolInvocationError
 from reachy_mini_conversation_app.tool_spaces import build_remote_client, read_installed_tool_spaces
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
@@ -27,6 +28,9 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+CONTEXT_TOOLS = frozenset({"save_scene", "note_topic", "save_topics"})
 
 
 class MissingToolFileError(FileNotFoundError):
@@ -49,6 +53,9 @@ class ToolDependencies:
     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader
     pending_nfc_write: "dict[str, str] | None" = None  # {"code", "personality"} waiting for a blank tag
     recently_written_codes: "set[str]" = field(default_factory=set)  # written but not yet welcomed
+    # Only supplied to a matching app-requested context tool.
+    session_memory: MemorySession | None = None
+    scene_network: str | None = None
 
 
 class ToolSpec(TypedDict):
@@ -486,7 +493,11 @@ def get_tool_specs(exclusion_list: list[str] | None = None) -> list[ToolSpec]:
     initialize_tools()
     exclusion_list = exclusion_list or []
     with _TOOLS_LOCK:
-        return [tool.spec() for tool in ALL_TOOLS.values() if tool.name not in exclusion_list]
+        return [
+            tool.spec()
+            for tool in ALL_TOOLS.values()
+            if tool.name not in exclusion_list and tool.name not in CONTEXT_TOOLS
+        ]
 
 
 def get_tools() -> dict[str, Tool]:

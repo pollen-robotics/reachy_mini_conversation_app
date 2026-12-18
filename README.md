@@ -34,7 +34,7 @@ Conversational app for the Reachy Mini robot combining realtime voice, vision, p
 ## Overview
 
 - Low-latency audio conversation through the Hugging Face realtime backend, using the built-in server or a local endpoint.
-- Vision is handled by the realtime backend when the `camera` tool is used.
+- The realtime backend receives images when the `camera` tool is used and at startup when camera, memory and `save_scene` are enabled.
 - Layered motion system queues primary moves (dances, emotions, goto poses, breathing) while blending speech-reactive wobble.
 - Async tools integrate motion, camera capture, and MCP Tool Spaces. The optional web UI (`--ui`) manages conversations, personalities, tools, and settings, and its Talk view can show the live transcript. The backend's per-turn latencies appear there when **Settings → Developer options → Show response latencies** is on; the choice is saved across launches.
 
@@ -112,7 +112,7 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `HF_TOKEN` | Optional token for Hugging Face access. Local endpoints receive only this explicitly configured token. |
 | `REACHY_MINI_APP_TIMEOUT_MINUTES` | Minutes of inactivity before Reachy goes to sleep and the app stops. Defaults to `1440` (one day); set to `0` to disable. |
 | `REACHY_MINI_INSTANCE_PATH` | Directory for this instance's data: long-term memory, user personalities and settings. Defaults to `conversation_app` beside the daemon's own config (`~/.config/reachy_mini` on Linux). Data written by an older version inside the installed package is copied over once. |
-| `REACHY_MINI_MEMORY_ENABLED` | Long-term memory. When `false`, remembered facts stay on disk but are not injected into the prompt, and the `remember` / `forget` tools decline. Defaults to `true`. |
+| `REACHY_MINI_MEMORY_ENABLED` | Long-term memory. When `false`, stored facts and conversation context stay on disk. The app skips the startup briefing, camera snapshot and automatic notes, and the `remember` / `forget` tools decline. Defaults to `true`. |
 | `REACHY_MINI_CAMERA_ENABLED` | Camera tool. `--no-camera` forces it off regardless. Defaults to `true`. |
 
 These variables are the starting value. What you change through the settings UI
@@ -222,13 +222,16 @@ Every bundled profile enables `head_tracking` by default; users can still disabl
 | `volume_control` | Read or change Reachy's speaker or microphone volume. | Core install only. Uses the daemon REST API. |
 | `robot_status` | Read one status topic: `name`, `software` (version, update available), `wifi` (IP address, network), `account` (Hugging Face sign-in), `imu` (which way the head is tilted, motion, temperature), `apps` (installed apps). | Core install only. Uses the daemon REST API. The update check and the Wi-Fi network details are wireless-version only; the IP address is reported on any robot. |
 | `get_time` | Report the current date and time for a timezone or the user's local time, or the difference between two timezones. | Core install only. Explicit timezone queries work offline. An empty timezone honors an explicit process timezone (`TZ`); otherwise, it estimates the local timezone once per session through [ipwho.is](https://ipwho.is). Lookup failure returns host time with a warning and retries after one minute. |
+| `save_scene` | Store a short description of the place the camera sees, so the next conversation can tell whether the robot moved. | Core install only. With memory and camera enabled, the app sends the startup frame to the backend for the greeting and scene description. Only the description and its Wi-Fi network are saved locally. |
+| `note_topic` | Note what the conversation is about now, and summarize the topic it moved on from. | Core install only. With memory enabled, the app requests a silent note every 3 user turns. |
+| `save_topics` | Store a consolidated list of dated summaries of past conversations. | Core install only. With memory enabled, the app requests a summary before sleep and keeps up to 8 topics. |
 | `pollen_robotics_reachy_mini_search_tool__search_web` | Search the web and return a short list of results. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-search-tool`. |
 | `pollen_robotics_reachy_mini_weather_tool__get_weather` | Report today's weather for a place: current conditions, high and low temperature, and rain chance. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-weather-tool`. |
 | `pollen_robotics_reachy_mini_knowledge_tool__get_info` | Read the official overview, capabilities, versions, and prices for a Pollen Robotics product or the company. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-knowledge-tool`. |
 | `pollen_robotics_reachy_mini_knowledge_tool__search_docs` | Search the official Reachy Mini FAQ and troubleshooting documentation. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-knowledge-tool`. |
 
 > [!NOTE]
-> `remember`/`forget` facts are stored in `memory.v1.json` inside the app's instance data directory (`~/.local/share/reachy_mini_conversation_app/` by default, or the instance path used by the desktop launcher). `forget` only removes facts matched by query. To reset all remembered facts, delete this file.
+> `remember`/`forget` facts are stored in `memory.v1.json` inside the app's instance data directory (`~/.local/share/reachy_mini_conversation_app/` by default, or the instance path used by the desktop launcher). `forget` only removes facts matched by query. The greeting uses a separate `session_context.v1.json` for elapsed time, recent openings, Wi-Fi, timezone, scene and topics. Without `TZ`, the app queries [ipwho.is](https://ipwho.is) when the timezone is unknown or the network changes. **Clear memory** deletes the context and clears all facts. After clearing memory or turning it back on, automatic notes resume right away and leave out what was said before.
 
 ## Creating and adding tools
 

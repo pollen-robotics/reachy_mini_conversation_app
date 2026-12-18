@@ -17,13 +17,31 @@ _IP_LOOKUP_TIMEOUT_S = 3.0
 _TIMEZONE_RETRY_DELAY_S = 60.0
 
 
-def _load_timezone(name: str) -> ZoneInfo | None:
+def load_timezone(name: str) -> ZoneInfo | None:
     """Return the IANA timezone with this name, or None when it is unknown."""
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError, OSError):
         # OSError: region folders like "Canada" or "US" exist in the zoneinfo tree but are not zones.
         return None
+
+
+async def lookup_ip_timezone() -> ZoneInfo | None:
+    """Estimate this host's timezone from its public IP, or None when the lookup fails."""
+    try:
+        async with httpx.AsyncClient(timeout=_IP_LOOKUP_TIMEOUT_S) as client:
+            response = await client.get(_IP_TIMEZONE_URL)
+            response.raise_for_status()
+            payload: object = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Could not resolve local timezone from the public IP: %s", exc)
+        return None
+    timezone = payload.get("timezone") if isinstance(payload, dict) and payload.get("success") else None
+    located_name = timezone.get("id") if isinstance(timezone, dict) else None
+    located_zone = load_timezone(located_name) if isinstance(located_name, str) else None
+    if located_zone is None:
+        logger.warning("IP timezone lookup returned no valid IANA timezone")
+    return located_zone
 
 
 def _offset_minutes(now: datetime) -> int:
@@ -83,46 +101,26 @@ class GetTime(Tool):
         compare_name = str(kwargs.get("compare_timezone") or "").strip()
         logger.info("Tool call: get_time timezone=%s compare_timezone=%s", timezone_name, compare_name)
 
-        compare_zone = _load_timezone(compare_name) if compare_name else None
+        compare_zone = load_timezone(compare_name) if compare_name else None
         if compare_name and compare_zone is None:
             return {"error": f"unknown timezone '{compare_name}'; pass an IANA name like 'Asia/Tokyo'"}
 
         note = None
         zone: ZoneInfo | None = None
         if timezone_name:
-            zone = _load_timezone(timezone_name)
+            zone = load_timezone(timezone_name)
             if zone is None:
                 return {"error": f"unknown timezone '{timezone_name}'; pass an IANA name like 'Europe/Paris'"}
         elif process_timezone := os.environ.get("TZ"):
-            zone = _load_timezone(process_timezone.removeprefix(":"))
+            zone = load_timezone(process_timezone.removeprefix(":"))
             timezone_name = zone.key if zone is not None else ""
         else:
             zone = self._located_timezone
             if zone is None:
                 async with self._lookup_lock:
                     if self._located_timezone is None and monotonic() >= self._retry_after:
-                        located_zone: ZoneInfo | None = None
-                        try:
-                            async with httpx.AsyncClient(timeout=_IP_LOOKUP_TIMEOUT_S) as client:
-                                response = await client.get(_IP_TIMEZONE_URL)
-                                response.raise_for_status()
-                                payload: object = response.json()
-                        except (httpx.HTTPError, ValueError) as exc:
-                            logger.warning("Could not resolve local timezone from the public IP: %s", exc)
-                        else:
-                            timezone = (
-                                payload.get("timezone")
-                                if isinstance(payload, dict) and payload.get("success")
-                                else None
-                            )
-                            located_name = timezone.get("id") if isinstance(timezone, dict) else None
-                            if isinstance(located_name, str):
-                                located_zone = _load_timezone(located_name)
-                            if located_zone is None:
-                                logger.warning("IP timezone lookup returned no valid IANA timezone")
-                        if located_zone is not None:
-                            self._located_timezone = located_zone
-                        else:
+                        self._located_timezone = await lookup_ip_timezone()
+                        if self._located_timezone is None:
                             self._retry_after = monotonic() + _TIMEZONE_RETRY_DELAY_S
                     zone = self._located_timezone
             if zone is not None:

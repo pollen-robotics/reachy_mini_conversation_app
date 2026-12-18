@@ -23,6 +23,7 @@ HandlerOutput: TypeAlias = AudioFrame | AdditionalOutputs | None
 QueueItem: TypeAlias = AudioFrame | AdditionalOutputs
 
 FINISH_SPEAKING_TIMEOUT_S = 30.0  # longest a pending sleep waits for the goodbye to play out
+WRAP_UP_TIMEOUT_S = 15.0  # longest a pending sleep waits for the model to save its notes
 
 
 class VADStatus(TypedDict):
@@ -157,6 +158,9 @@ class ConversationHandler(AsyncStreamHandler, ABC):
                 return
             await asyncio.sleep(0.05)
         logger.warning("Speech still playing after %.0f s; not waiting any longer", timeout)
+
+    async def wrap_up(self, timeout: float = WRAP_UP_TIMEOUT_S) -> None:
+        """Save what is worth keeping from the conversation before the app stops; nothing by default."""
 
     @abstractmethod
     def _is_connected(self) -> bool:

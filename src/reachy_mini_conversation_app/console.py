@@ -65,6 +65,7 @@ from reachy_mini_conversation_app.personality_routes import (
 from reachy_mini_conversation_app.profile_tool_routes import register_profile_tool_methods
 from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
 from reachy_mini_conversation_app.conversation_handler import (
+    WRAP_UP_TIMEOUT_S,
     FINISH_SPEAKING_TIMEOUT_S,
     VADStatus,
     AudioFrame,
@@ -1071,15 +1072,24 @@ class LocalStream:
         Called before going to sleep, from the tool's worker thread or a
         watcher thread, never from the stream loop itself.
         """
+        self._wait_on_stream_loop(self.handler.finish_speaking, timeout, "speech to finish")
+
+    def wrap_up(self, timeout: float = WRAP_UP_TIMEOUT_S) -> None:
+        """Block the calling thread until the handler has saved its notes, before going to sleep."""
+        self._wait_on_stream_loop(self.handler.wrap_up, timeout, "the notes to be saved")
+
+    def _wait_on_stream_loop(
+        self, handler_method: Callable[[float], Coroutine[Any, Any, None]], timeout: float, what: str
+    ) -> None:
         loop = self._asyncio_loop
         if loop is None or not loop.is_running():
             return
-        future = asyncio.run_coroutine_threadsafe(self.handler.finish_speaking(timeout), loop)
+        future = asyncio.run_coroutine_threadsafe(handler_method(timeout), loop)
         try:
             future.result(timeout + 1.0)
         except Exception as e:
             future.cancel()
-            logger.warning("Could not wait for speech to finish: %s: %s", type(e).__name__, e)
+            logger.warning("Could not wait for %s: %s: %s", what, type(e).__name__, e)
 
     async def clear_audio_queue(self) -> None:
         """Invalidate pending chunks and flush SDK playback without blocking microphone capture."""

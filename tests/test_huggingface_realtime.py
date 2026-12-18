@@ -16,9 +16,12 @@ import reachy_mini_conversation_app.gestures as gestures_mod
 import reachy_mini_conversation_app.conversation_handler as conv_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 from reachy_mini_conversation_app.config import config, get_default_voice, refresh_runtime_config_from_env
+from reachy_mini_conversation_app.memory import MemorySession, clear_memory_facts
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.tools.note_topic import NoteTopic
+from reachy_mini_conversation_app.tools.save_topics import SaveTopics
 from reachy_mini_conversation_app.conversation_handler import VADStatus
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolState, ToolNotification
@@ -29,6 +32,14 @@ def _restore_selected_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the profile selected by apply_personality from leaking into other tests."""
     monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", config.REACHY_MINI_CUSTOM_PROFILE)
     monkeypatch.delenv("REACHY_MINI_CUSTOM_PROFILE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_session_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the startup briefing off the network and out of the real data directory."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr(hf_mod, "read_network", lambda _deps: None)
+    monkeypatch.setattr(hf_mod, "refresh_timezone", AsyncMock())
 
 
 HF_DEFAULT_VOICE = get_default_voice()
@@ -1379,7 +1390,7 @@ async def test_server_interrupt_discards_late_audio_but_allows_next_response(mon
             _FakeEvent("input_audio_buffer.speech_started"),
             _FakeEvent("response.output_audio.delta", delta=delta),
             _FakeEvent("response.done"),
-            _FakeEvent("response.created", response=SimpleNamespace(id="response-2")),
+            _FakeEvent("response.created", response=SimpleNamespace(id="response-2", metadata=None)),
             _FakeEvent("response.output_audio.delta", response_id="response-2", delta=delta),
             _FakeEvent("response.output_audio.delta", response_id="response-1", delta=delta),
             _FakeEvent("response.output_audio.done", response_id="response-1"),
@@ -1667,6 +1678,36 @@ async def test_reply_sentence_waits_for_the_users_sentence_to_be_matched(monkeyp
     handler.deps.movement_manager.play_gesture.assert_called_once_with(move)
 
 
+@pytest.mark.asyncio
+async def test_topic_note_follows_every_third_user_turn_but_never_the_greeting(monkeypatch: Any) -> None:
+    """The greeting reply is not a turn; the reply after the third user turn asks for a silent topic note."""
+
+    def turn(text: str) -> tuple[_FakeEvent, _FakeEvent]:
+        return (
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript=text),
+            _FakeEvent("response.output_audio_transcript.done", transcript=f"Reply to {text}"),
+        )
+
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.output_audio_transcript.done", transcript="Hello!"),
+            *turn("one"),
+            *turn("two"),
+            *turn("three"),
+            *turn("four"),
+        ),
+    )
+    handler._greeting_opening_pending = True
+    handler._force_silent_tool_call = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    await handler._run_realtime_session()
+
+    handler._force_silent_tool_call.assert_awaited_once()
+    assert handler._force_silent_tool_call.await_args.args[0] == "note_topic"
+    assert handler._user_turns_at_topic_note == 3
+
+
 def _user_turn_then_reply() -> tuple[_FakeEvent, ...]:
     return (
         _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="I won my chess game!"),
@@ -1931,3 +1972,193 @@ async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(mo
     session = handler.connection.session.update.await_args.kwargs["session"]
     assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
     assert "instructions" not in session
+
+
+@pytest.mark.asyncio
+async def test_coalescing_empty_response_requests_keeps_an_explicit_one() -> None:
+    """Duplicate empty requests merge into one, but an explicit request queued behind them is still sent."""
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    sent: list[dict[str, Any]] = []
+
+    async def create(**kwargs: Any) -> None:
+        sent.append(kwargs)
+        handler._response_started_or_rejected_event.set()
+        handler._response_done_event.set()
+
+    handler.connection = MagicMock()
+    handler.connection.response.create = create
+    explicit = {"response": {"tool_choice": "required"}}
+    for request in ({}, {}, explicit, {}):
+        handler._pending_responses.put_nowait(request)
+
+    sender = asyncio.create_task(handler._response_sender_loop())
+    for _ in range(100):
+        if len(sent) >= 2:
+            break
+        await asyncio.sleep(0.01)
+    sender.cancel()
+
+    assert sent == [{}, explicit]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_only_the_requested_response_can_write_a_note_once(monkeypatch: Any, interrupted: bool) -> None:
+    """An unrelated, interrupted or replayed model call cannot write memory."""
+    monkeypatch.setattr(config, "MEMORY_ENABLED", True)
+    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"note_topic": NoteTopic()})
+    handler = _session_handler(monkeypatch, ())
+    handler.connection = MagicMock()
+    assert await handler._force_silent_tool_call("note_topic", "Note the topic")
+    response = handler._pending_responses.get_nowait()["response"]
+    created = _FakeEvent("response.created", response=SimpleNamespace(id="note", metadata=response["metadata"]))
+
+    def call_event(response_id: str, tool: str = "note_topic") -> _FakeEvent:
+        return _FakeEvent(
+            "response.function_call_arguments.done",
+            response_id=response_id,
+            name=tool,
+            arguments='{"topic":"castle"}',
+            call_id="call",
+        )
+
+    events = [
+        _FakeEvent("response.created"),
+        call_event("response-1"),
+        _FakeEvent("response.done"),
+        created,
+        call_event("other"),
+        call_event("note", "save_topics"),
+    ]
+    if interrupted:
+        events.append(_FakeEvent("input_audio_buffer.speech_started"))
+    events.extend([call_event("note"), call_event("note")])
+    handler.client = _make_fake_realtime_client(events=tuple(events))
+    start_tool = AsyncMock()
+    monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
+
+    await handler._run_realtime_session()
+
+    if interrupted:
+        start_tool.assert_not_awaited()
+    else:
+        start_tool.assert_awaited_once()
+        routine = start_tool.await_args.kwargs["tool_call_routine"]
+        assert await routine(handler.tool_manager) == {"status": "noted"}
+        assert hf_mod.read_context(handler._memory).current_topic.endswith(": castle")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_dropped", [False, True])
+async def test_a_silent_context_response_never_plays_or_shows_what_it_says(
+    monkeypatch: Any, request_dropped: bool
+) -> None:
+    """A note request answered with speech stays silent, even when a clear dropped the request before it started."""
+    created = SimpleNamespace(id="note-response", metadata={"context_request": "token"})
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created", response=created),
+            _FakeEvent("response.output_audio_transcript.delta", response_id="note-response", delta="Noted!"),
+            _FakeEvent(
+                "response.output_audio.delta",
+                response_id="note-response",
+                delta=base64.b64encode(np.zeros(320, dtype=np.int16).tobytes()).decode(),
+            ),
+            _FakeEvent("response.output_audio_transcript.done", response_id="note-response", transcript="Noted!"),
+        ),
+    )
+    if not request_dropped:
+        handler._context_requests["note_topic"] = "token"
+
+    await handler._run_realtime_session()
+
+    items = _drain(handler)
+    assert not [item for item in items if isinstance(item, tuple)]
+    assert not [message for message in _messages(items) if message["role"] == "assistant"]
+    assert "note-response" in handler._discarded_response_ids
+
+
+class _ClearMemoryNow:
+    """A fake event that clears memory in the middle of the event stream, as the memory panel would."""
+
+    def __init__(self, handler: HuggingFaceRealtimeHandler, instance_path: Path) -> None:
+        self._handler = handler
+        self._instance_path = instance_path
+
+    @property
+    def type(self) -> str:
+        clear_memory_facts(self._instance_path)
+        self._handler._resume_memory()
+        return "test.memory_cleared"
+
+
+@pytest.mark.asyncio
+async def test_notes_after_a_clear_only_see_turns_spoken_after_it(monkeypatch: Any, tmp_path: Path) -> None:
+    """Earlier turns, including one whose transcript lands after the clear, never reach the notes model."""
+    monkeypatch.setattr(config, "MEMORY_ENABLED", True)
+    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"save_topics": SaveTopics()})
+    handler = _session_handler(monkeypatch, ())
+    handler.instance_path = str(tmp_path)
+    handler._memory = MemorySession(tmp_path)
+
+    def said(item_id: str, text: str) -> _FakeEvent:
+        return _FakeEvent("conversation.item.input_audio_transcription.completed", item_id=item_id, transcript=text)
+
+    handler.client = _make_fake_realtime_client(
+        events=(
+            said("a", "We are planning a surprise trip to Kyoto."),
+            _FakeEvent("input_audio_buffer.speech_started", item_id="b"),
+            _ClearMemoryNow(handler, tmp_path),  # type: ignore[arg-type]
+            said("b", "The Kyoto hotel is booked."),
+            said("c", "How do I grow tomatoes on a balcony?"),
+        )
+    )
+
+    await handler._run_realtime_session()
+    handler.connection = MagicMock()
+    await handler.wrap_up(timeout=0)
+
+    response = handler._pending_responses.get_nowait()["response"]
+    assert response["conversation"] == "none"  # a fresh context: the rest of the conversation is not sent
+    sent = json.dumps(response["input"])
+    assert "tomatoes on a balcony" in sent
+    assert "Kyoto" not in sent
+    assert handler._user_turns == 2
+
+
+@pytest.mark.asyncio
+async def test_an_isolated_note_call_sends_no_output_to_the_conversation(monkeypatch: Any) -> None:
+    """Out-of-band calls are not in the conversation, so their result is not sent back to it."""
+    monkeypatch.setattr(config, "MEMORY_ENABLED", True)
+    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"note_topic": NoteTopic()})
+    handler = _session_handler(monkeypatch, ())
+    handler.connection = MagicMock()
+    handler._turns_since_resume = ["Tomatoes"]
+    assert await handler._force_silent_tool_call("note_topic", "Note the topic")
+    metadata = handler._pending_responses.get_nowait()["response"]["metadata"]
+    handler.client = _make_fake_realtime_client(
+        events=(
+            _FakeEvent("response.created", response=SimpleNamespace(id="note", metadata=metadata)),
+            _FakeEvent(
+                "response.function_call_arguments.done",
+                response_id="note",
+                name="note_topic",
+                arguments='{"topic":"tomatoes"}',
+                call_id="call",
+            ),
+            _FakeEvent("response.done", response=SimpleNamespace(id="note", metadata=metadata)),
+        )
+    )
+    monkeypatch.setattr(type(handler.tool_manager), "start_tool", AsyncMock())
+    await handler._run_realtime_session()
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock()
+
+    await handler._handle_tool_result(
+        ToolNotification(
+            id="call", tool_name="note_topic", is_idle_tool_call=False, status=ToolState.COMPLETED, result={}
+        )
+    )
+
+    handler.connection.conversation.item.create.assert_not_awaited()

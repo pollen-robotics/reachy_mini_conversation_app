@@ -274,6 +274,7 @@ def run(
 
             # The model usually says goodbye in the same response that calls the tool.
             stream_manager.finish_speaking()
+            stream_manager.wrap_up()
 
             logger.info("Going to sleep before stopping conversation app.")
             # First, while the app can still reach clients: the phone can't tell an exit from silence.

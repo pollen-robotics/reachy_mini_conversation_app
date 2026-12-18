@@ -9,7 +9,12 @@ from fastapi.testclient import TestClient
 
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.memory import add_memory_fact, list_memory_facts, format_memory_for_prompt
+from reachy_mini_conversation_app.memory import (
+    MemorySession,
+    add_memory_fact,
+    list_memory_facts,
+    format_memory_for_prompt,
+)
 from reachy_mini_conversation_app.memory_routes import register_memory_methods
 
 
@@ -135,6 +140,7 @@ def test_set_enabled_stops_prompt_injection(tmp_path: Path, monkeypatch: pytest.
     add_memory_fact(tmp_path, "Has a dog named Mochi")
     assert "Mochi" in format_memory_for_prompt(tmp_path)
 
+    memory = MemorySession(tmp_path)
     calls: list[bool] = []
     refreshed: list[bool] = []
     result = _rpc_call(_client(tmp_path, calls, refreshed), "memory.set_enabled", {"enabled": False})["result"]
@@ -145,6 +151,10 @@ def test_set_enabled_stops_prompt_injection(tmp_path: Path, monkeypatch: pytest.
     assert refreshed == [True]
     assert format_memory_for_prompt(tmp_path) == ""
     assert len(list_memory_facts(tmp_path)) == 1
+
+    _rpc_call(_client(tmp_path), "memory.set_enabled", {"enabled": True})
+    assert not memory.active
+    assert MemorySession(tmp_path).active
 
 
 def test_set_enabled_rejects_non_boolean(tmp_path: Path) -> None:
