@@ -54,6 +54,7 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.privacy import listening_allowed
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_instructions
+from reachy_mini_conversation_app.nfc_hats import hat_voice
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16, resample_audio, audio_to_float32
 from reachy_mini_conversation_app.face_routes import register_face_routes
 from reachy_mini_conversation_app.hybrid_runtime import RuntimeMode, HybridRuntime
@@ -748,7 +749,7 @@ class LocalStream:
                 return self.handler
             raise RuntimeError("No handler factory is configured")
         previous_handle = getattr(self.handler, "resumption_handle", None)
-        handler = self._handler_factory(self._voice_override)
+        handler = self._handler_factory(self.get_startup_voice())
         set_resumption_handle = getattr(handler, "set_resumption_handle", None)
         recap = self._conversation_recap.render(config.LOCAL_CONTEXT_MAX_CHARS)
         if self._continue_after_provider_end and isinstance(previous_handle, str) and callable(set_resumption_handle):
@@ -803,8 +804,8 @@ class LocalStream:
             return False
         return True
 
-    def _mark_restart_requested(self, reason: str) -> None:
-        """Request a backend restart from a synchronous route handler."""
+    def mark_restart_requested(self, reason: str) -> None:
+        """Request a backend restart from another thread or a synchronous route handler."""
         logger.info("Backend restart requested: %s", reason)
         self._set_backend_connection_state("connecting")
         loop = self._asyncio_loop
@@ -1039,8 +1040,8 @@ class LocalStream:
             return get_default_voice() if get_realtime_provider() == HF_BACKEND else ""
 
     def get_startup_voice(self) -> Optional[str]:
-        """Return the voice override that the next provider generation should use."""
-        return self._voice_override
+        """Return the voice the next provider generation should use: the worn hat's, else the override."""
+        return hat_voice() or self._voice_override
 
     async def change_voice(self, voice: str) -> str:
         """Change the voice through the active handler without rebuilding the backend."""
@@ -1503,7 +1504,7 @@ class LocalStream:
             if self._hybrid_runtime is not None:
                 message = "Connection saved. It will apply on the next activation."
             elif self._can_rebuild_handler():
-                self._mark_restart_requested("backend_config_changed")
+                self.mark_restart_requested("backend_config_changed")
                 message = "Connection saved. Reconnecting backend."
             else:
                 message = "Connection saved. Restart Reachy Mini Conversation from the desktop app to apply it."

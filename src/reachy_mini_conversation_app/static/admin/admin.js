@@ -11,7 +11,7 @@ const state = {
 // A request that hangs (the phone woke up, Tailscale reconnected) gives up instead of freezing the screen.
 const GET_TIMEOUT_MS = 20000;
 const CHANGE_TIMEOUT_MS = 45000;
-const SLOW_TIMEOUT_MS = { "/api/restart": 180000 };
+const SLOW_TIMEOUT_MS = { "/api/restart": 180000, "/api/hats/link": 20000, "/api/hats/clear": 20000 };
 
 async function send(path, options, timeout) {
   const controller = new AbortController();
@@ -213,7 +213,7 @@ function showTab() {
   }
   if ($("#person-sheet").open) $("#person-sheet").close();
   if ($("#viewer").open) $("#viewer").close();
-  for (const sheet of document.querySelectorAll("#costs-sheet, #personality-sheet, #memory-sheet, #wake-sheet")) if (sheet.open) sheet.close();
+  for (const sheet of document.querySelectorAll("#costs-sheet, #personality-sheet, #hats-sheet, #memory-sheet, #wake-sheet")) if (sheet.open) sheet.close();
   $("#save-bar").hidden = true;
   window.scrollTo(0, 0);
   views[tab]();
@@ -3256,6 +3256,8 @@ const CHANGES = {
   "face forgotten": (t) => (t ? `made Reachy forget ${t}` : "made Reachy forget a face"),
   "personality changed": () => "changed Reachy's personality",
   "personality reset": () => "put Reachy's personality back to the original",
+  "hat linked": (t) => `made the hat on Reachy's head ${hatName(t)}`,
+  "hat cleared": () => "cleared the hat on Reachy's head",
   "memory corrected": (t) => (t ? `corrected something Reachy remembers about ${subjectName(t)}` : "corrected a memory"),
   "memory forgotten": (t) => (t ? `made Reachy forget something about ${subjectName(t)}` : "made Reachy forget something"),
   "picture deleted": (t) => (t === "photos" ? "deleted a photo" : "deleted a picture"),
@@ -3823,6 +3825,77 @@ for (const button of document.querySelectorAll("[data-close]")) {
   button.addEventListener("click", () => button.closest("dialog").close());
 }
 
+// Hats ------------------------------------------------------------------------------------------
+
+const HAT_NAMES = { captain_circuit: "Captain Circuit", chef_bot_appetit: "Chef Bot Appétit", queen_antennette: "Queen Antennette" };
+
+function hatName(profile) {
+  const name = profile.split("/").pop();
+  return HAT_NAMES[name] || titleCase(name.replace(/[_-]+/g, " "));
+}
+
+async function openHats() {
+  $("#hats-body").replaceChildren(el("p", { className: "hint" }, "Loading…"));
+  if (!$("#hats-sheet").open) $("#hats-sheet").showModal();
+  const hats = await run(null, () => api("/api/hats"));
+  if (hats) renderHats(hats);
+  else $("#hats-body").replaceChildren(el("div", { className: "empty" }, [icon("alert"), el("p", {}, "The hats can't be checked right now.")]));
+}
+
+function renderHats(hats) {
+  if (!hats.reader) {
+    $("#hats-body").replaceChildren(el("div", { className: "empty" }, [icon("plug"), el("p", {}, hats.problem || "The hat reader is not working.")]));
+    return;
+  }
+  const hat = hats.hat;
+  const now = !hat ? "Nothing on his head" : hat.profile ? hatName(hat.profile) : hat.unknown ? "A hat from another robot" : "A hat with no character yet";
+  const parts = [el("div", { className: "panel" }, el("div", { className: "row" }, [
+    icon("kid"),
+    el("span", { className: "row-text" }, [el("span", { className: "row-sub" }, "On his head now"), el("span", { className: "row-label" }, now)]),
+  ]))];
+  if (hat) {
+    parts.push(el("p", { className: "hint" }, "Give this hat a character:"));
+    parts.push(el("div", { className: "panel" }, hats.choices.map((profile) => {
+      const current = hat.profile === profile;
+      const row = el("button", { className: "row", type: "button", disabled: current }, [
+        el("span", { className: "row-text" }, el("span", { className: "row-label" }, hatName(profile))),
+        current ? icon("check") : null,
+      ]);
+      row.addEventListener("click", () => linkHat(row, profile, hat));
+      return row;
+    })));
+    if (hat.profile || hat.unknown) {
+      const clear = el("button", { className: "pill soft small", type: "button" }, [icon("x"), "Clear this hat"]);
+      clear.addEventListener("click", async () => {
+        if (!(await ask({ title: "Clear this hat?", body: "It goes back to having no character.", yes: "Clear", danger: true }))) return;
+        const updated = await run(clear, () => api("/api/hats/clear", { method: "POST", body: {} }));
+        if (updated) {
+          toast("Hat cleared.");
+          renderHats(updated);
+        }
+      });
+      parts.push(clear);
+    }
+  } else {
+    parts.push(el("p", { className: "hint" }, "Put a hat on his head to give it a character."));
+  }
+  $("#hats-body").replaceChildren(...parts);
+}
+
+async function linkHat(row, profile, hat) {
+  if (hat.profile || hat.unknown) {
+    const was = hat.profile ? hatName(hat.profile) : "another character";
+    if (!(await ask({ title: `Make it ${hatName(profile)}?`, body: `This hat is ${was} now.`, yes: "Change" }))) return;
+  }
+  const updated = await run(row, () => api("/api/hats/link", { method: "POST", body: { profile } }));
+  if (updated) {
+    toast(`This hat is ${hatName(profile)} now.`);
+    renderHats(updated);
+  }
+}
+
+$("#hats-refresh").addEventListener("click", () => openHats());
+
 // Memory ----------------------------------------------------------------------------------------
 
 const MEMORY_KINDS = [
@@ -4102,6 +4175,12 @@ function renderSettings() {
     icon("chevron"),
   ]);
   open.addEventListener("click", () => openPersonality());
+  const hatsRow = el("button", { className: "row open-row", type: "button" }, [
+    icon("kid"),
+    el("span", { className: "row-text" }, [el("span", { className: "row-label" }, "Hats"), el("span", { className: "row-sub" }, "Characters he plays when he wears one")]),
+    icon("chevron"),
+  ]);
+  hatsRow.addEventListener("click", () => openHats());
   const remembered = el("button", { className: "row open-row", type: "button" }, [
     icon("brain"),
     el("span", { className: "row-text" }, [el("span", { className: "row-label" }, "Memory"), el("span", { className: "row-sub" }, "What he remembers about everyone")]),
@@ -4113,7 +4192,7 @@ function renderSettings() {
     el("span", { className: "row-text" }, [el("span", { className: "row-label" }, "People"), el("span", { className: "row-sub" }, "Who he knows: names, faces and voices")]),
     icon("chevron"),
   ]);
-  panels.push(el("div", { className: "panel" }, [people, open, remembered]));
+  panels.push(el("div", { className: "panel" }, [people, open, hatsRow, remembered]));
 
   if (meta.QUIET_HOURS) {
     const [from, to] = (draft.QUIET_HOURS || "21:30-07:00").split("-");

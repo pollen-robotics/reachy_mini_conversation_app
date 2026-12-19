@@ -5,6 +5,7 @@ from pathlib import Path
 
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.memory import format_memory_for_prompt
+from reachy_mini_conversation_app.nfc_hats import worn_hat
 from reachy_mini_conversation_app.profile_store import (
     DEFAULT_PROFILE_NAME,
     ProfileDefinition,
@@ -75,6 +76,15 @@ def get_session_instructions(instance_path: str | Path | None = None) -> str:
             raise RuntimeError("Default profile has no usable instructions") from exc
     if not instructions:
         raise RuntimeError("Default profile has no usable instructions")
+    hat = worn_hat()
+    if hat is not None and hat != canonical_profile_name(selected_profile):
+        try:
+            character = edited_instructions(hat) or read_profile(hat).instructions.strip()
+        except (FileNotFoundError, ProfileFormatError) as exc:
+            logger.warning("Failed to load the worn hat %r: %s", hat, exc)
+            character = ""
+        if character:
+            instructions = f"{instructions}\n\n## WEARING A HAT\n{character}"
 
     memory_prompt = format_memory_for_prompt(instance_path)
     if config.HOUSEHOLD_MEMORY_ENABLED:

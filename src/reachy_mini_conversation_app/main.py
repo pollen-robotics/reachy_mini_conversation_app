@@ -24,12 +24,14 @@ from reachy_mini_conversation_app.utils import (
     settings_behind_privacy_prompt,
 )
 from reachy_mini_conversation_app.privacy import PRIVACY, quiet_now, listening_allowed
+from reachy_mini_conversation_app.nfc_hats import HatWatcher
 from reachy_mini_conversation_app.wake_clips import WakeClipRecorder, wake_clips_directory
 from reachy_mini_conversation_app.control_api import ControlApi, load_or_create_token, start_control_server
 from reachy_mini_conversation_app.phone_story import PhoneStories
 from reachy_mini_conversation_app.eink_display import render_text
 from reachy_mini_conversation_app.loop_watchdog import watch_event_loop
 from reachy_mini_conversation_app.acoustic_wake_word import OpenWakeWordDetector
+from reachy_mini_conversation_app.tools.play_emotion import queue_intent_move
 from reachy_mini_conversation_app.conversation_record import ConversationRecorder, conversation_record_directory
 from reachy_mini_conversation_app.wake_learning.store import (
     WakeLearningStore,
@@ -194,7 +196,6 @@ def _build_games(deps: Any, runtime: Any, movement: Any, robot: Any, calls: Any)
     from reachy_mini_conversation_app.games.simon_says import SimonSays
     from reachy_mini_conversation_app.games.story_limit import StoryLimit
     from reachy_mini_conversation_app.games.freeze_dance import FreezeDance
-    from reachy_mini_conversation_app.tools.play_emotion import queue_intent_move
     from reachy_mini_conversation_app.games.scribble_rush import ScribbleRush, GeminiGuesser, ScribbleSetup
     from reachy_mini_conversation_app.games.treasure_hunt import TreasureHunt
     from reachy_mini_conversation_app.tools.spotify_control import SpotifyControl
@@ -937,14 +938,15 @@ def run(
     started_asleep = app_lifecycle.wake_up_if_sleeping(robot, logger, stay_asleep=config.HYBRID_RUNTIME_ENABLED)
     started_asleep = started_asleep and config.HYBRID_RUNTIME_ENABLED
 
+    daemon_client = getattr(robot, "client", None)
+    daemon_url = f"http://{getattr(daemon_client, 'host', 'localhost')}:{getattr(daemon_client, 'port', 8000)}"
     speaker_direction = None
     if config.SPEAKER_FOLLOWING_ENABLED:
         from reachy_mini_conversation_app.moves import head_world_yaw
         from reachy_mini_conversation_app.speaker_direction import SpeakerDirection
 
-        client = getattr(robot, "client", None)
         speaker_direction = SpeakerDirection(
-            f"http://{getattr(client, 'host', 'localhost')}:{getattr(client, 'port', 8000)}",
+            daemon_url,
             # The mic array is in the head, so its directions are relative to where the head faces.
             head_yaw=lambda: head_world_yaw(robot.get_current_head_pose()),
         )
@@ -1575,6 +1577,14 @@ def run(
         ).start()
 
     PRIVACY.add_listener(privacy_changed)
+
+    def hat_changed(profile: str | None) -> None:
+        """Close any open conversation so the next is in the hat's character and voice; a new hat gets a gasp."""
+        stream_manager.mark_restart_requested("hat_changed")
+        if profile is not None:
+            queue_intent_move(movement_manager, "amazed")
+
+    hats = HatWatcher(daemon_url, hat_changed)
     if PRIVACY.on:
         privacy_changed(True)
 
@@ -1586,6 +1596,7 @@ def run(
 
     # Each async service → its own thread/loop
     movement_manager.start()
+    hats.start()
     if speaker_direction is not None:
         speaker_direction.start()
         if hybrid_runtime is None:
@@ -1645,6 +1656,7 @@ def run(
         # already in the sleep pose; on a plain stop it stays awake and
         # the daemon returns it to neutral once the process exits.
         movement_manager.stop(reset_to_neutral=False)
+        hats.stop()
         if speaker_direction is not None:
             speaker_direction.stop()
         if face_service is not None:

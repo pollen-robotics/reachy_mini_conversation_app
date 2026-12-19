@@ -830,6 +830,19 @@ def test_volume_with_the_daemon_down_is_unavailable(admin: Admin) -> None:
     assert response.status_code == 503 and admin.audit() == []
 
 
+def test_hats_with_the_daemon_down_show_no_reader(admin: Admin) -> None:
+    """The sheet still opens when the daemon is down, saying so; a change needs a personality and is refused."""
+    with admin.client() as client:
+        payload = client.get("/api/hats").json()
+        missing = client.post("/api/hats/link", headers=SAME_ORIGIN, json={})
+        refused = client.post("/api/hats/link", headers=SAME_ORIGIN, json={"profile": "captain_circuit"})
+        cleared = client.post("/api/hats/clear", headers=SAME_ORIGIN, json={})
+    assert payload["reader"] is False and payload["hat"] is None
+    assert missing.status_code == 400
+    assert refused.status_code == 409 and cleared.status_code == 409
+    assert admin.audit() == []
+
+
 # Status ------------------------------------------------------------------------------------------------
 
 

@@ -39,6 +39,7 @@ from websockets.exceptions import ConnectionClosed
 from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.qr_code import qr_svg
 from reachy_mini_conversation_app.whatsapp import WhatsAppLink
+from reachy_mini_conversation_app.admin.hats import HatError, link_hat, clear_hat, read_hats
 from reachy_mini_conversation_app.admin.wake import WakeWord, WakeReminder
 from reachy_mini_conversation_app.json_lines import JsonLines
 from reachy_mini_conversation_app.admin.costs import PERIODS, breakdown
@@ -932,6 +933,38 @@ def create_app(
         action = "personality changed" if saved["edited"] else "personality reset"
         audit.append({"who": _who(request), "action": action, "target": saved["profile"]})
         return JSONResponse(saved)
+
+    # Hats -------------------------------------------------------------------------------------------
+
+    @app.get("/api/hats")
+    async def _hats() -> JSONResponse:
+        return JSONResponse(await read_hats(http, settings.daemon_url), headers=_NO_STORE)
+
+    @app.post("/api/hats/link")
+    async def _link_hat(request: Request) -> Response:
+        payload = await _json_body(request)
+        if isinstance(payload, Response):
+            return payload
+        profile = payload.get("profile")
+        if not isinstance(profile, str):
+            return _error("profile is required", 400)
+        try:
+            await link_hat(http, settings.daemon_url, profile)
+        except ValueError:
+            return _error("There is no such personality.", 422)
+        except HatError as error:
+            return _error(str(error), 409)
+        audit.append({"who": _who(request), "action": "hat linked", "target": profile})
+        return JSONResponse(await read_hats(http, settings.daemon_url), headers=_NO_STORE)
+
+    @app.post("/api/hats/clear")
+    async def _clear_hat(request: Request) -> Response:
+        try:
+            await clear_hat(http, settings.daemon_url)
+        except HatError as error:
+            return _error(str(error), 409)
+        audit.append({"who": _who(request), "action": "hat cleared"})
+        return JSONResponse(await read_hats(http, settings.daemon_url), headers=_NO_STORE)
 
     # Settings ---------------------------------------------------------------------------------------
 

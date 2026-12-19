@@ -14,6 +14,7 @@ the implementation.
 | Gemini Live provider | [gemini-live-provider.md](gemini-live-provider.md) | in-progress |
 | Gemini Decision 2 (multimodal game judgments) | [gemini-decisions.md](gemini-decisions.md) | in-progress: decisions helper, Action & Sound Simón Dice, Freeze Dance, Big Brain audio judge |
 | Hybrid runtime | [hybrid-runtime.md](hybrid-runtime.md) | in-progress |
+| Hats (NFC accessory kit) | [nfc-hats.md](nfc-hats.md) | in-progress: built and tested; kit not installed yet |
 | Timers and alarms | [timers.md](timers.md) | in-progress: built and tested, living-room try pending |
 | Event-loop watchdog | [loop-watchdog.md](loop-watchdog.md) | in-progress: logs the stack of whatever blocks the asyncio loop for 30 s |
 | Stories on the phone | [phone-stories.md](phone-stories.md) | in-progress: deployed 2026-12-18; not tried on a phone yet |
