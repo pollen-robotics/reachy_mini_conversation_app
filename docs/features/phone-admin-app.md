@@ -16,7 +16,7 @@ Eduardo and Adriana manage Reachy from a web app installed on their phones' home
 | Camera (from Devices) | A live view from Reachy's camera (about 5 frames a second, 640 px, never recorded). A pad turns his head; while he sleeps it lifts his head without waking him, and "Lift his head" looks straight ahead. The head lowers again two minutes after the last turn. **Listen** and hold to talk (the intercom), and **Be Reachy** (full screen, his head follows the phone): see [intercom.md](intercom.md). |
 | Gallery | Photos Reachy took (sent to WhatsApp or shown on the e-ink screen, and photo edits titled by the change asked for; kept since 2026-10-31), his drawings (older styles marked), drawing lessons with their steps and pictures from the web (with where they came from), by day in a square grid. Search (title, who, lesson steps; accents ignored) and filter chips with counts. A full-screen viewer swipes between them and shares (Android share sheet), saves or deletes. |
 | Activity | Calls in, out and missed (with minutes), voice notes and photos sent, by day; who changed what in the admin app; AI costs today, this week, this month. Tapping the costs opens a breakdown for today (by hour), 7 or 30 days (by day): the total against the period before, a bar chart (tap a bar for its amount), where it goes by feature with counts, what a conversation pays for (reading its instructions and memories, hearing, seeing, speaking, thinking, writing; split by each token kind's price so the parts add up), and by model. |
-| Settings (gear in the header) | Memory (what he remembers, by person with counts, grouped into what he knows, notes, plans and for now, with when it was saved and until when; search; tap to correct or forget; replaced or done ones on request; also reachable from a person's card), Personality (his instructions as editable sections, each marked Edited or New with Undo, a new section, back to the original; used from his next conversation), quiet hours (switch and two times), languages, who may start calls (face chips), wake sensitivity (a slider), face recognition, speaker following, the song on the e-ink screen, keeping photos for the gallery. A save bar appears on a change; saving restarts Reachy. |
+| Settings (gear in the header) | Memory (what he remembers, by person with counts, grouped into what he knows, notes, plans and for now, with when it was saved and until when; search; tap to correct or forget; replaced or done ones on request; also reachable from a person's card), Personality (his instructions as editable sections, each marked Edited or New with Undo, a new section, back to the original; used from his next conversation), quiet hours (switch and two times), languages, who may start calls (face chips), wake sensitivity (a slider), face recognition, speaker following, the song on the e-ink screen, keeping photos for the gallery, and the temporary Voice model (Experimental) switch (below). A save bar appears on a change; saving restarts Reachy. |
 | People (a row at the top of Settings; a back arrow returns there) | A tile per person, including anyone Reachy only knows by face. A bottom sheet edits the name, face photos (from the phone, each cropped first by dragging a box around their head, since family photos often hold several people; Reachy checks each crop at once (`POST /api/faces/check`: no whole face, more than one face, or someone else's face) and the photo stays open to re-crop, swap for another photo, use whole or skip; problems and skipped photos are explained in the card; or from Reachy's camera; or link a face Reachy already knows: "Martin" onto "Abuelo Martín"), the WhatsApp call number, the group for voice notes and photos (by name; "New group with …" creates one with Reachy and that number; Reachy's own number is shown to add him to any other group) and other names people say (chips). Warns when two people answer to the same spoken name. |
 
 The **privacy switch** sits at the top of every tab. On: the microphone audio is dropped before anything
@@ -62,6 +62,22 @@ incoming calls are declined. The camera stays available to the admin app.
   The day it was sent is kept in `wake-reminder.json`.
 - **Switch and undo** restart Reachy at once if he is waiting for his name and not in a call. Otherwise they check
   every minute for up to 30 minutes; if he isn't running, the head loads when he next starts.
+
+## Voice model (Experimental)
+
+A temporary card at the bottom of Settings for comparing **Gemini Live 1** with **GPT-Live 1.2** at home:
+
+- **Use GPT-Live 1.2 (Experimental)** off: `REALTIME_PROVIDER=gemini`; `GEMINI_LIVE_MODEL` is never written, so
+  switching back restores Gemini Live 1 as it was. On: `REALTIME_PROVIDER=openai_live` and
+  `OPENAI_LIVE_MODEL=gpt-live-1.2` ([GPT Live provider](openai-live-provider.md)).
+- While on: **Voice** (`OPENAI_LIVE_VOICE`, Spanish voices first, default `lino`), **Live camera video**
+  (`OPENAI_LIVE_VIDEO_ENABLED`, default on; ~$0.07/min against $0.05/min) and **Reply speed**
+  (`OPENAI_LIVE_SPEECH_EAGERNESS`: Patient, Balanced (default), Quick).
+- The page keeps these four `OPENAI_LIVE_*` keys as the `.env` has them, so turning the switch on writes every
+  one, including an unset `OPENAI_LIVE_MODEL` (the app's own default is `gpt-live-1`) and voice (the app's own
+  default is `marin`). Turning it on and off again before saving changes nothing.
+- When the `.env` already selects `openai_live` with another model, the switch shows off and says which model runs.
+- `OPENAI_API_KEY`, `GEMINI_API_KEY` and `OPENAI_LIVE_TRANSPORT` are not editable here.
 
 ## Who can reach it
 
@@ -176,6 +192,7 @@ Activity is recorded in `CallManager` (`place`, `answer`, `decline`, `finished`,
 | `PHOTO_ARCHIVE_ENABLED` | 1 | Keep photos Reachy takes for the gallery. |
 | `PHOTO_ARCHIVE_DIR` | `~/.local/share/reachy/photos` | Where they are kept. |
 | `PERSONALITY_DIR` | `~/.local/share/reachy/personality` | Instructions edited in the app, one file per profile. |
+| `REALTIME_PROVIDER`, `OPENAI_LIVE_MODEL`, `OPENAI_LIVE_VOICE`, `OPENAI_LIVE_VIDEO_ENABLED`, `OPENAI_LIVE_SPEECH_EAGERNESS` | (app defaults) | Set by the Voice model (Experimental) card; see above. |
 
 ## Setting it up on the Mac mini
 
@@ -225,7 +242,7 @@ Activity is recorded in `CallManager` (`place`, `answer`, `decline`, `finished`,
 | `tests/test_moves.py` | Peek while asleep, expiry, replace, wake, go to sleep; tracking refused while private. |
 | `tests/test_eink_display.py` | Resting card swap, battery voltage. |
 | `tests/test_whatsapp_calls.py`, `tests/test_quick_commands.py`, `tests/tools/test_take_photo.py` | Activity entries for calls (with seconds, missed, declined), voice notes, photos; incoming calls declined during privacy and quiet hours; `CallManager.linked`. |
-| `tests/admin/` | Records, people (round trip through the app's own loaders), settings, Web Push (RFC 8291 vector, VAPID signature), notifier and watch, app link, the server's guard and every route. |
+| `tests/admin/` | Records, people (round trip through the app's own loaders), settings (including the GPT-Live keys: choices the app's config accepts, secrets refused, switching back keeps `GEMINI_LIVE_MODEL`), Web Push (RFC 8291 vector, VAPID signature), notifier and watch, app link, the server's guard and every route. |
 | `tests/admin/test_game_cards.py` | Every game in the catalog has a Games-tab card on a shelf and its art; the kids' games are on the little ones' shelf. |
 | `tests/admin/test_wake.py` | The wake summary, clips to check and their audio, answers (bad, unknown, already answered), missed and takes relayed, switch/keep/undo with the restart now, when free or on start; the reminder bundled, once a day, after quiet hours, nothing when nothing waits, the proposal marked only when delivered, the voice refresh, the payload's actions. |
 

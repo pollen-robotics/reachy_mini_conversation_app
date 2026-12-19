@@ -100,6 +100,14 @@ OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 OPENAI_LIVE_MODEL_ENV = "OPENAI_LIVE_MODEL"
 OPENAI_LIVE_BACKEND_MODEL_ENV = "OPENAI_LIVE_BACKEND_MODEL"
 OPENAI_LIVE_VOICE_ENV = "OPENAI_LIVE_VOICE"
+OPENAI_LIVE_1_2_MODEL = "gpt-live-1.2"
+OPENAI_LIVE_TRANSPORT_ENV = "OPENAI_LIVE_TRANSPORT"
+OPENAI_LIVE_TRANSPORT_AUTO = "auto"
+OPENAI_LIVE_TRANSPORT_WEBRTC = "webrtc"
+OPENAI_LIVE_TRANSPORT_WEBSOCKET = "websocket"
+OPENAI_LIVE_VIDEO_ENV = "OPENAI_LIVE_VIDEO_ENABLED"
+OPENAI_LIVE_SPEECH_EAGERNESS_ENV = "OPENAI_LIVE_SPEECH_EAGERNESS"
+OPENAI_LIVE_SPEECH_EAGERNESS_LEVELS: tuple[str, ...] = ("low", "medium", "high")
 DEFAULT_OPENAI_LIVE_MODEL = "gpt-live-1"
 DEFAULT_OPENAI_LIVE_BACKEND_MODEL = "gpt-5.6-luna"
 DEFAULT_OPENAI_LIVE_VOICE = "marin"
@@ -117,6 +125,13 @@ OPENAI_LIVE_AVAILABLE_VOICES: tuple[str, ...] = (
     "delta",
     "cinder",
     "marin",
+    "lino",
+    "senda",
+    "luciernaga",
+    "destello",
+    "calandria",
+    "compas",
+    "hornero",
 )
 HYBRID_RUNTIME_ENABLED_ENV = "HYBRID_RUNTIME_ENABLED"
 HYBRID_CLOUD_INACTIVITY_SECONDS_ENV = "HYBRID_CLOUD_INACTIVITY_SECONDS"
@@ -304,6 +319,38 @@ def _normalize_realtime_provider(value: str | None) -> str:
             f"{REALTIME_PROVIDER_OPENAI_LIVE!r}."
         )
     return candidate
+
+
+def _uses_live_1_2(model: str | None) -> bool:
+    selected = os.getenv(OPENAI_LIVE_MODEL_ENV, "") if model is None else model
+    return selected.strip().lower().startswith(OPENAI_LIVE_1_2_MODEL)
+
+
+def resolve_openai_live_transport(model: str | None = None, value: str | None = None) -> str:
+    """Choose the configured transport or the model's default."""
+    raw = os.getenv(OPENAI_LIVE_TRANSPORT_ENV, "") if value is None else value
+    transport = raw.strip().lower() or OPENAI_LIVE_TRANSPORT_AUTO
+    if transport in (OPENAI_LIVE_TRANSPORT_WEBRTC, OPENAI_LIVE_TRANSPORT_WEBSOCKET):
+        return transport
+    if transport != OPENAI_LIVE_TRANSPORT_AUTO:
+        logger.warning("Invalid %s, using auto", OPENAI_LIVE_TRANSPORT_ENV)
+    return OPENAI_LIVE_TRANSPORT_WEBRTC if _uses_live_1_2(model) else OPENAI_LIVE_TRANSPORT_WEBSOCKET
+
+
+def is_openai_live_video_enabled(model: str | None = None) -> bool:
+    """Default to continuous camera input for GPT Live 1.2."""
+    return _env_flag(OPENAI_LIVE_VIDEO_ENV, default=_uses_live_1_2(model))
+
+
+def resolve_openai_live_speech_eagerness(value: str | None = None) -> str | None:
+    """Leave speech eagerness to the provider unless a supported level was selected."""
+    raw = os.getenv(OPENAI_LIVE_SPEECH_EAGERNESS_ENV, "") if value is None else value
+    level = raw.strip().lower()
+    if level in OPENAI_LIVE_SPEECH_EAGERNESS_LEVELS:
+        return level
+    if level:
+        logger.warning("Ignoring invalid %s", OPENAI_LIVE_SPEECH_EAGERNESS_ENV)
+    return None
 
 
 def is_gemini_extended_thinking_model(model: str | None = None) -> bool:
@@ -781,6 +828,9 @@ class Config:
     GEMINI_CONTEXT_TRIGGER_TOKENS = resolve_gemini_context_trigger_tokens()
     OPENAI_API_KEY = os.getenv(OPENAI_API_KEY_ENV)
     OPENAI_LIVE_MODEL = (os.getenv(OPENAI_LIVE_MODEL_ENV) or "").strip() or DEFAULT_OPENAI_LIVE_MODEL
+    OPENAI_LIVE_TRANSPORT = resolve_openai_live_transport(OPENAI_LIVE_MODEL)
+    OPENAI_LIVE_VIDEO_ENABLED = is_openai_live_video_enabled(OPENAI_LIVE_MODEL)
+    OPENAI_LIVE_SPEECH_EAGERNESS = resolve_openai_live_speech_eagerness()
     OPENAI_LIVE_BACKEND_MODEL = (
         os.getenv(OPENAI_LIVE_BACKEND_MODEL_ENV) or ""
     ).strip() or DEFAULT_OPENAI_LIVE_BACKEND_MODEL
@@ -1081,6 +1131,9 @@ def refresh_runtime_config_from_env() -> None:
     config.GEMINI_CONTEXT_TRIGGER_TOKENS = resolve_gemini_context_trigger_tokens()
     config.OPENAI_API_KEY = os.getenv(OPENAI_API_KEY_ENV)
     config.OPENAI_LIVE_MODEL = (os.getenv(OPENAI_LIVE_MODEL_ENV) or "").strip() or DEFAULT_OPENAI_LIVE_MODEL
+    config.OPENAI_LIVE_TRANSPORT = resolve_openai_live_transport(config.OPENAI_LIVE_MODEL)
+    config.OPENAI_LIVE_VIDEO_ENABLED = is_openai_live_video_enabled(config.OPENAI_LIVE_MODEL)
+    config.OPENAI_LIVE_SPEECH_EAGERNESS = resolve_openai_live_speech_eagerness()
     config.OPENAI_LIVE_BACKEND_MODEL = (
         os.getenv(OPENAI_LIVE_BACKEND_MODEL_ENV) or ""
     ).strip() or DEFAULT_OPENAI_LIVE_BACKEND_MODEL

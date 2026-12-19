@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 import pytest
 from openai.types.responses.response import Response
+from openai.types.responses.response_usage import ResponseUsage
 from openai.types.responses.response_output_text import ResponseOutputText
 from openai.types.responses.response_output_message import ResponseOutputMessage
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
@@ -17,6 +18,7 @@ from openai.types.responses.response_function_web_search import (
 
 import reachy_mini_conversation_app.openai_live_backend as backend_module
 import reachy_mini_conversation_app.tools.background_tool_manager as background_module
+from reachy_mini_conversation_app.usage_costs import get_ledger
 from reachy_mini_conversation_app.tools.core_tools import ToolSpec, ToolDependencies
 from reachy_mini_conversation_app.openai_live_backend import (
     DEFAULT_MODEL,
@@ -118,11 +120,17 @@ async def _shutdown(backend: OpenAILiveDelegationBackend, manager: BackgroundToo
 @pytest.mark.asyncio
 async def test_basic_request_uses_bounded_luna_responses_configuration() -> None:
     """Use bounded Luna Responses settings and close the injected client."""
-    client = _FakeClient([_response(_text_message("ready"))])
+    reply = _response(_text_message("ready"))
+    reply.usage = ResponseUsage.model_construct(input_tokens=25, output_tokens=4)
+    client = _FakeClient([reply])
     manager = BackgroundToolManager()
     backend = OpenAILiveDelegationBackend(_deps(), client=client, tool_manager=manager)
 
     assert await backend.run("say ready") == "ready"
+    (entry,) = get_ledger().entries()
+    assert entry["feature"] == "delegation"
+    assert entry["model"] == "gpt-5.6-luna"
+    assert entry["tokens"] == {"input_text": 25, "output_text": 4}
     request = client.responses.calls[0]
     assert request["model"] == DEFAULT_MODEL
     assert request["store"] is False

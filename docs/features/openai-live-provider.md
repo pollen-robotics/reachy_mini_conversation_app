@@ -1,8 +1,8 @@
 # Feature: GPT Live provider
 
 - Status: `implemented; simulator conversation and standby accepted`
-- Last updated: 2026-09-16
-- Plan: [GPT Live migration](../plans/openai-live-migration.md)
+- Last updated: 2026-12-19
+- Plan: [GPT Live migration](../plans/openai-live-migration.md); GPT-Live 1.2: [WebRTC toggle](../plans/gpt-live-1-2-webrtc-toggle.md)
 
 ## Overview
 
@@ -29,8 +29,8 @@ HybridRuntime constructs the handler only after activation. Ambient PCM stays
 local; the existing activation barrier and bounded postactivation FIFO remain
 the shared boundary. Explicitly derived local text can seed active-session
 history. Active speech goes to GPT Live; bounded transcript context, tool
-schemas/results, and requested camera images go to Luna. GPT Live receives no
-images. No archived household recordings are used for provider validation.
+schemas/results, and requested camera images go to Luna. GPT-Live 1 receives no
+images; GPT-Live 1.2 can receive a live camera stream (see below). No archived household recordings are used for provider validation.
 
 ## Contracts and integration
 
@@ -38,9 +38,12 @@ images. No archived household recordings are used for provider validation.
 |---|---|
 | `REALTIME_PROVIDER` | Select `openai_live`; `openai-live` is normalized to the same provider. Unset still means Hugging Face. |
 | `OPENAI_API_KEY` | Required local secret; missing configuration keeps the settings surface available. |
-| `OPENAI_LIVE_MODEL` | `gpt-live-1` |
+| `OPENAI_LIVE_MODEL` | `gpt-live-1` (WebSocket); `gpt-live-1.2` is experimental (WebRTC, below) |
 | `OPENAI_LIVE_BACKEND_MODEL` | `gpt-5.6-luna` |
 | `OPENAI_LIVE_VOICE` | `marin` |
+| `OPENAI_LIVE_TRANSPORT` | `auto`: `webrtc` for `gpt-live-1.2`, `websocket` otherwise; `webrtc` or `websocket` forces one |
+| `OPENAI_LIVE_VIDEO_ENABLED` | `1` for `gpt-live-1.2`, `0` otherwise; continuous camera video over WebRTC |
+| `OPENAI_LIVE_SPEECH_EAGERNESS` | `low`, `medium` or `high`; unset sends nothing (OpenAI's default) |
 | `HYBRID_RUNTIME_ENABLED` | Set `1` for local standby; direct mode connects without a wake gate. |
 | `HYBRID_CLOUD_INACTIVITY_SECONDS` | Default `60`; `0` disables it. `30` seconds suits the supervised simulator trial. |
 
@@ -65,7 +68,9 @@ sending PCM16 mono audio at 24 kHz. Audio arrives through
 that delegation ID. Close the session and transport during standby/shutdown.
 
 Available voices: `marin`, `quartz`, `ripple`, `vesper`, `willow`, `stone`,
-`gleam`, `meridian`, `bossa`, `tempo`, `beacon`, `delta`, and `cinder`.
+`gleam`, `meridian`, `bossa`, `tempo`, `beacon`, `delta`, and `cinder`, plus the
+Spanish voices `lino`, `senda` (Spain), `luciernaga`, `destello` (Mexico), `calandria`,
+`compas` and `hornero` (Argentina).
 An unsupported startup voice resolves to `marin`; the voice-change method rejects
 unsupported selections. A saved voice takes effect on the next session.
 
@@ -305,3 +310,41 @@ mypy, lock validation, JavaScript syntax and diff checks passed. The
 lists exact commands, test inventory, skipped checks and the reproducible next
 live-validation step. Gemini spoken-memory parity and real audio/hardware
 acceptance remain unverified; the active provider was not switched.
+
+## GPT-Live 1.2: WebRTC audio and live video (experimental, 2026-12-19)
+
+`OPENAI_LIVE_MODEL=gpt-live-1.2` selects a WebRTC transport (`openai_live_webrtc.py`, on
+`aiortc>=1.14,<2`, which brings `av`, `aioice`, `pyee`, `pylibsrtp` and others; licenses and
+data-collection review are in the plan). `gpt-live-1` keeps the WebSocket path unchanged.
+
+```text
+SDK microphone (24 kHz PCM16) ─→ RTCPeerConnection audio track ─┐
+Reachy camera (~2 fps, ≤768 px) ─→ send-only video track (H.264)├─→ POST /v1/live/sessions
+oai-events data channel ←─ session/delegation events ───────────┘     (SDP offer → answer)
+remote audio track ─→ 24 kHz PCM16 ─→ quiet-packet guard ─→ speaker, movement, barge-in
+```
+
+- **Signaling.** The session configuration travels in the `POST /v1/live/sessions` body with the SDP
+  offer (`{"session": …, "transport": {"type": "webrtc", "sdp": …}}`); `session.start` is never sent
+  over `oai-events`. The handler waits for `session.started` on the data channel.
+- **Live video.** With `OPENAI_LIVE_VIDEO_ENABLED=1`, frames are captured off the event loop through
+  `camera_frames` (sharing the capture lock), so GPT-Live answers visual questions from the stream and
+  keeps the `camera` tool for closer looks. Privacy on returns no frame at once; hybrid standby opens no
+  peer connection and captures nothing.
+- **Speech eagerness.** `OPENAI_LIVE_SPEECH_EAGERNESS` (`low` | `medium` | `high`) sets how soon GPT-Live
+  answers after a pause; unset leaves it to OpenAI.
+- **Costs.** Each session records one `conversation` entry with `session_audio_s` (billed from session
+  creation with OpenAI's 15-second WebRTC minimum, $0.05/min) and, once real video frames flow,
+  `session_video_s` ($0.02/min add-on from first frame until close, matching active-track billing, so about
+  $0.07/min). Each Luna Responses call records a `delegation` entry with its tokens. See
+  [usage-costs.md](usage-costs.md).
+- **Switching.** The Phone Admin App's Settings has a temporary **Voice model (Experimental)** switch
+  between Gemini Live 1 and GPT-Live 1.2, with voice, live video and reply speed underneath; see
+  [phone-admin-app.md](phone-admin-app.md#voice-model-experimental).
+- **Live validation (2026-12-19):** A bounded synthetic WebRTC handshake probe against
+  `POST https://api.openai.com/v1/live/sessions` (`gpt-live-1.2`, voice `lino`, `speech_eagerness=medium`,
+  `delegation=client`, synthetic solid-red H.264 video frame + silence, no household media) succeeded:
+  `session.started` received over `oai-events`, remote Opus audio received and resampled, 3 video frames
+  streamed, and `session.close` → `session.closed` completed cleanly.
+- **Still pending:** Mac mini deployment, video-encoding CPU load on the Mac mini, living-room conversation
+  quality, tool delegation in live speech, and physical Reachy speaker echo in full duplex.

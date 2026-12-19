@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from reachy_mini_conversation_app import config
 from reachy_mini_conversation_app.admin.settings import (
     SETTINGS,
     SettingError,
@@ -127,6 +128,14 @@ def test_write_with_invalid_value_changes_nothing(env_file: Path) -> None:
         ("WAKE_REMINDER_TIME", "19:30", "19:30"),
         ("WAKE_REMINDER_TIME", " 7:05 ", "07:05"),
         ("WAKE_REMINDER_TIME", "off", "off"),
+        ("REALTIME_PROVIDER", "openai_live", "openai_live"),
+        ("REALTIME_PROVIDER", " gemini ", "gemini"),
+        ("OPENAI_LIVE_MODEL", "gpt-live-1.2", "gpt-live-1.2"),
+        ("OPENAI_LIVE_MODEL", "gpt-live-1", "gpt-live-1"),
+        ("OPENAI_LIVE_VOICE", "senda", "senda"),
+        ("OPENAI_LIVE_VOICE", "marin", "marin"),
+        ("OPENAI_LIVE_VIDEO_ENABLED", "0", "0"),
+        ("OPENAI_LIVE_SPEECH_EAGERNESS", "high", "high"),
     ],
 )
 def test_check_accepts_and_cleans_valid_values(key: str, value: str, cleaned: str) -> None:
@@ -162,6 +171,17 @@ def test_check_accepts_and_cleans_valid_values(key: str, value: str, cleaned: st
         ("WAKE_REMINDER_TIME", "OFF"),
         ("WAKE_REMINDER_TIME", "evening"),
         ("WAKE_REMINDER_TIME", "19:30\nGEMINI_API_KEY=x"),
+        ("OPENAI_API_KEY", "sk-x"),
+        ("GEMINI_LIVE_MODEL", "gemini-live-1"),
+        ("OPENAI_LIVE_TRANSPORT", "webrtc"),
+        ("REALTIME_PROVIDER", "huggingface"),
+        ("REALTIME_PROVIDER", "openai-live"),
+        ("OPENAI_LIVE_MODEL", "gpt-live-2"),
+        ("OPENAI_LIVE_VOICE", "alloy"),
+        ("OPENAI_LIVE_VOICE", "Lino"),
+        ("OPENAI_LIVE_VIDEO_ENABLED", "on"),
+        ("OPENAI_LIVE_SPEECH_EAGERNESS", "auto"),
+        ("REALTIME_PROVIDER", "openai_live\nOPENAI_API_KEY=x"),
     ],
 )
 def test_check_rejects_unknown_keys_and_invalid_values(key: str, value: str) -> None:
@@ -177,3 +197,49 @@ def test_hours_with_a_newline_cannot_split_the_env_line(env_file: Path) -> None:
     except SettingError:
         return
     assert len(env_file.read_text().splitlines()) == len(ENV.splitlines())
+
+
+def test_switching_to_gpt_live_and_back_keeps_gemini_and_keys_untouched(tmp_path: Path) -> None:
+    """The Voice model toggle writes the GPT-Live keys; switching back changes only the provider line."""
+    env = (
+        "GEMINI_API_KEY='sk-secret value'\n"
+        "OPENAI_API_KEY=sk-openai\n"
+        "REALTIME_PROVIDER=gemini\n"
+        "GEMINI_LIVE_MODEL=gemini-live-1\n"
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text(env)
+    assert read_settings(env_file)["OPENAI_LIVE_MODEL"] == ""  # unset, so the toggle must write it
+    turned_on = {
+        "REALTIME_PROVIDER": "openai_live",
+        "OPENAI_LIVE_MODEL": "gpt-live-1.2",
+        "OPENAI_LIVE_VOICE": "lino",
+        "OPENAI_LIVE_VIDEO_ENABLED": "1",
+        "OPENAI_LIVE_SPEECH_EAGERNESS": "medium",
+    }
+    write_settings(env_file, turned_on)
+    assert env_file.read_text() == env.replace("REALTIME_PROVIDER=gemini", "REALTIME_PROVIDER=openai_live") + (
+        "OPENAI_LIVE_MODEL=gpt-live-1.2\nOPENAI_LIVE_VOICE=lino\nOPENAI_LIVE_VIDEO_ENABLED=1\n"
+        "OPENAI_LIVE_SPEECH_EAGERNESS=medium\n"
+    )
+    assert {key: read_settings(env_file)[key] for key in turned_on} == turned_on
+    write_settings(env_file, {"REALTIME_PROVIDER": "gemini"})
+    lines = env_file.read_text().splitlines()
+    assert lines[:4] == env.splitlines()
+    assert "OPENAI_LIVE_MODEL=gpt-live-1.2" in lines
+
+
+def test_gpt_live_choices_are_ones_the_app_accepts() -> None:
+    """Every voice, model and reply speed offered is one the app's config knows, so a save never breaks startup."""
+    assert set(SETTINGS["OPENAI_LIVE_VOICE"].choices) == set(config.OPENAI_LIVE_AVAILABLE_VOICES)
+    assert SETTINGS["OPENAI_LIVE_SPEECH_EAGERNESS"].choices == config.OPENAI_LIVE_SPEECH_EAGERNESS_LEVELS
+    assert set(SETTINGS["OPENAI_LIVE_MODEL"].choices) == {
+        config.OPENAI_LIVE_1_2_MODEL,
+        config.DEFAULT_OPENAI_LIVE_MODEL,
+    }
+    assert set(SETTINGS["REALTIME_PROVIDER"].choices) == {
+        config.REALTIME_PROVIDER_GEMINI,
+        config.REALTIME_PROVIDER_OPENAI_LIVE,
+    }
+    for key in ("REALTIME_PROVIDER", "OPENAI_LIVE_MODEL", "OPENAI_LIVE_VOICE", "OPENAI_LIVE_SPEECH_EAGERNESS"):
+        assert SETTINGS[key].default in SETTINGS[key].choices

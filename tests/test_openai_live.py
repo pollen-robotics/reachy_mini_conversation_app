@@ -3,14 +3,15 @@
 import json
 import base64
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from collections.abc import Mapping, Callable
 
 import numpy as np
 import pytest
 
-from reachy_mini_conversation_app import config
+from reachy_mini_conversation_app import config, openai_live
 from reachy_mini_conversation_app.openai_live import OPENAI_LIVE_ENDPOINT, OpenAILiveHandler
+from reachy_mini_conversation_app.usage_costs import get_ledger
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.openai_live_backend import TranscriptTurn
 from reachy_mini_conversation_app.conversation_handler import AudioFrame
@@ -55,6 +56,15 @@ class FakeSocket:
         if not self.closed:
             self.closed = True
             self._events.put_nowait(None)
+
+
+class FakePeer(FakeSocket):
+    """WebRTC fake with a separate microphone track."""
+
+    def __init__(self) -> None:
+        """Reject the first packet to check traffic accounting."""
+        super().__init__()
+        self.push_audio = MagicMock(side_effect=[False, True])
 
 
 class FakeBackend:
@@ -152,6 +162,8 @@ async def test_startup_waits_for_started_and_preserves_24khz_pcm(monkeypatch: py
     """Defer all media until session.started and keep matching-rate PCM exact."""
     socket = FakeSocket()
     handler = _handler(socket, monkeypatch=monkeypatch)
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_SPEECH_EAGERNESS", "medium")
     startup_task = asyncio.create_task(handler.start_up())
     await _wait_until(lambda: len(socket.sent) == 1)
 
@@ -170,13 +182,16 @@ async def test_startup_waits_for_started_and_preserves_24khz_pcm(monkeypatch: py
     assert start["type"] == "session.start"
     session = start["session"]
     assert isinstance(session, dict)
-    assert session["model"] == "gpt-live-test"
+    assert session["model"] == "gpt-live-1"
+    assert "speech_eagerness" not in session
     assert session["audio"] == {
         "format": {"type": "audio/pcm", "rate": 24_000},
         "output": {"voice": "marin"},
     }
     assert session["delegation"] == {"type": "client"}
     await _stop(handler, startup_task)
+    (record,) = get_ledger().entries()
+    assert record["tokens"] == {"session_audio_s": 1}
 
 
 @pytest.mark.asyncio
@@ -692,5 +707,167 @@ async def test_local_barge_in_resets_on_fresh_session(monkeypatch: pytest.Monkey
         await handler._handle_event({"type": "session.output_audio.delta", "delta": base64.b64encode(loud).decode()})
         await handler.receive((24000, loud))
         clearer.assert_called_once()
+    finally:
+        await _stop(handler, startup)
+
+
+@pytest.mark.asyncio
+async def test_webrtc_media_delegation_and_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fence media until started, share playback behavior and account for active RTP."""
+    monkeypatch.setattr(config.config, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1.2")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", config.resolve_openai_live_transport("gpt-live-1.2"))
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", True)
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_SPEECH_EAGERNESS", "low")
+    monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [{"name": "camera"}])
+    monkeypatch.setattr(openai_live, "get_session_greeting_prompt", lambda: "Hello")
+    clock = MagicMock()
+    clock.monotonic.return_value = 10.0
+    monkeypatch.setattr(openai_live, "time", clock)
+    peer = FakePeer()
+    connect = AsyncMock(return_value=peer)
+    backend = FakeBackend()
+    deps = _deps()
+    deps.camera_enabled = True
+    handler = OpenAILiveHandler(deps, startup_voice="senda", webrtc_connect=connect, delegation_backend=backend)
+    handler.set_initial_context("previous question")
+    traffic = []
+    activity = []
+    handler.set_traffic_observer(lambda kind, count: traffic.append((kind, count)))
+    handler.set_activity_observer(activity.append)
+    task = asyncio.create_task(handler.start_up())
+    await _wait_until(lambda: handler.connection is peer)
+    options = connect.await_args.kwargs
+    session = options["session"]
+    assert options["media"] is deps.reachy_mini.media
+    assert session["model"] == "gpt-live-1.2"
+    assert session["audio"] == {"output": {"voice": "senda"}}
+    assert session["delegation"] == {"type": "client"}
+    assert session["speech_eagerness"] == "low"
+    assert session["input"][0]["content"][0]["text"] == "previous question"
+    assert "live video" in session["instructions"] and "closer still shot" in session["instructions"]
+    assert not options["media_allowed"]()
+    loud = np.full(480, 2000, dtype=np.int16)
+    mic = (48_000, np.full(960, 1000, dtype=np.int16))
+    await handler.receive(mic)
+    options["on_audio"](loud)
+    peer.push_audio.assert_not_called()
+    assert not peer.sent and handler.output_queue.empty()
+    peer.push({"type": "session.started"})
+    await _wait_until(lambda: len(peer.sent) == 2)
+    assert [event["type"] for event in peer.sent] == ["session.instructions.append", "session.commentary.append"]
+    assert options["media_allowed"]()
+    await handler.receive(mic)
+    assert traffic == []
+    await handler.receive(mic)
+    (pcm,) = peer.push_audio.call_args.args
+    assert pcm.shape == (480,) and pcm.dtype == np.int16
+    clock.monotonic.return_value = 25.0
+    options["on_video_frame"](1024)
+    assert traffic == [("audio", 960), ("video", 1024)]
+    quiet = np.zeros_like(loud)
+    options["on_audio"](quiet)
+    assert not activity
+    deps.movement_manager.set_speaking.assert_not_called()
+    options["on_audio"](loud)
+    assert activity == ["assistant_audio_delta"]
+    deps.movement_manager.set_speaking.assert_called_once_with(True)
+    for expected in (quiet, loud):
+        rate, samples = handler.output_queue.get_nowait()
+        assert rate == 24_000
+        np.testing.assert_array_equal(samples, expected)
+    peer.push({"type": "session.input_transcript.delta", "delta": "use a tool", "start_ms": 100, "end_ms": 160})
+    peer.push(
+        {"type": "session.delegation.created", "offset_ms": 180, "delegation": {"id": "test", "target": "client"}}
+    )
+    await _wait_until(lambda: any(event.get("delegation_id") == "test" for event in peer.sent))
+    assert backend.calls[0][0] == "use a tool"
+    assert peer.sent[-1]["content"] == "backend answer"
+    assert not any(event["type"] in ("session.start", "session.input_audio.append") for event in peer.sent)
+    clock.monotonic.return_value = 70.0
+    await _stop(handler, task)
+    assert not options["media_allowed"]()
+    (record,) = get_ledger().entries()
+    assert record["feature"] == "conversation" and record["model"] == "gpt-live-1.2"
+    assert record["tokens"] == {"session_audio_s": 60, "session_video_s": 45}
+    assert record["duration_s"] == 60 and record["cost_usd"] == pytest.approx(0.065)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("camera", "enabled"), [(False, True), (True, False)])
+async def test_webrtc_without_camera_or_ready_event(
+    monkeypatch: pytest.MonkeyPatch, camera: bool, enabled: bool
+) -> None:
+    """Do not advertise missing video; record the 15 s minimum after a WebRTC session is created."""
+    monkeypatch.setattr(config.config, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1.2")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "webrtc")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", enabled)
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_SPEECH_EAGERNESS", None)
+    monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [])
+    peer = FakePeer()
+    peer.push({"type": "session.closed"})
+    connect = AsyncMock(return_value=peer)
+    deps = _deps()
+    deps.camera_enabled = camera
+    handler = OpenAILiveHandler(deps, webrtc_connect=connect)
+    with pytest.raises(RuntimeError, match="closed before readiness"):
+        await handler.start_up()
+    options = connect.await_args.kwargs
+    assert options["media"] is None
+    assert "speech_eagerness" not in options["session"]
+    assert "receive live video" not in options["session"]["instructions"]
+    assert peer.closed and not peer.sent
+    (record,) = get_ledger().entries()
+    assert record["model"] == "gpt-live-1.2"
+    assert record["tokens"] == {"session_audio_s": 15}
+    assert record["cost_usd"] == pytest.approx(0.0125)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_webrtc_connect_closes_peer_promptly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A shutdown racing WebRTC connect closes the created session at once instead of waiting for timeout."""
+    monkeypatch.setattr(config.config, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1.2")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "webrtc")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", False)
+    monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [])
+    connect_started = asyncio.Event()
+    release_connect = asyncio.Event()
+    peer = FakePeer()
+
+    async def slow_connect(**_kwargs: object) -> FakePeer:
+        connect_started.set()
+        await release_connect.wait()
+        return peer
+
+    handler = OpenAILiveHandler(_deps(), webrtc_connect=slow_connect)
+    startup = asyncio.create_task(handler.start_up())
+    await asyncio.wait_for(connect_started.wait(), 1.0)
+    shutdown_task = asyncio.create_task(handler.shutdown())
+    await asyncio.sleep(0)
+    release_connect.set()
+    await asyncio.wait_for(shutdown_task, 1.0)
+    await asyncio.wait_for(startup, 1.0)
+    assert peer.closed
+    assert any(event.get("type") == "session.close" for event in peer.sent)
+    (record,) = get_ledger().entries()
+    assert record["tokens"] == {"session_audio_s": 15}
+
+
+@pytest.mark.asyncio
+async def test_gpt_live_1_websocket_omits_speech_eagerness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Legacy gpt-live-1 WebSocket sessions stay unchanged even when speech eagerness is configured."""
+    socket = FakeSocket()
+    handler = _handler(socket, monkeypatch=monkeypatch)
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "websocket")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_SPEECH_EAGERNESS", "high")
+    startup = await _start_ready(handler, socket)
+    try:
+        start_event = next(event for event in socket.sent if event.get("type") == "session.start")
+        session = start_event["session"]
+        assert isinstance(session, dict)
+        assert "speech_eagerness" not in session
     finally:
         await _stop(handler, startup)

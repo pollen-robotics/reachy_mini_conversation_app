@@ -3552,6 +3552,7 @@ const FEATURES = {
   display_lesson_captions: ["Lesson captions", ""],
   game_check: ["Games", "Checking what is shown to his camera, and quiz answers"],
   game_color_check: ["Color hunt", "Checking the colors shown to his camera"],
+  delegation: ["Tool brain (Luna)", "Running tools for GPT-Live"],
 };
 const PARTS = {
   input_text: ["Reading", "His instructions, memories and what was said"],
@@ -3560,6 +3561,8 @@ const PARTS = {
   output_audio: ["Speaking", "His voice"],
   output_text: ["Writing", "Text he produced"],
   thinking: ["Thinking", "Working things out"],
+  session_audio_s: ["Live voice", "Active GPT-Live audio time"],
+  session_video_s: ["Live video", "Active GPT-Live camera time"],
 };
 const costs = { days: 7, data: null, picked: null };
 
@@ -4020,6 +4023,21 @@ async function showPersonMemories(person) {
 
 const LANGUAGES = { auto: "Detect automatically", es: "Español", en: "English", it: "Italiano", pt: "Português" };
 const WAKE = { low: 0.05, high: 0.99 };
+const LIVE_VOICES = {
+  lino: "Lino (Español · España)",
+  senda: "Senda (Español · España)",
+  luciernaga: "Luciérnaga (Español · México)",
+  destello: "Destello (Español · México)",
+  calandria: "Calandria (Español · Argentina)",
+  compas: "Compás (Español · Argentina)",
+  hornero: "Hornero (Español · Argentina)",
+  marin: "Marin (English)",
+};
+const LIVE_EAGERNESS = { low: "Patient (low)", medium: "Balanced (medium)", high: "Quick (high)" };
+// Kept as the .env has them ("" when unset): the app's own defaults differ from what the card shows, so turning
+// GPT-Live 1.2 on writes every one of them (an unset OPENAI_LIVE_MODEL would run gpt-live-1).
+const OPENAI_LIVE_KEYS = ["OPENAI_LIVE_MODEL", "OPENAI_LIVE_VOICE", "OPENAI_LIVE_VIDEO_ENABLED", "OPENAI_LIVE_SPEECH_EAGERNESS"];
+const LIVE_MODEL = "gpt-live-1.2";
 
 function settingRow({ iconName, label, sub, control, body }) {
   return el("div", { className: "setting" }, [
@@ -4032,20 +4050,25 @@ function settingRow({ iconName, label, sub, control, body }) {
   ]);
 }
 
+function settingValue(key) {
+  const { draft, meta } = state.settings;
+  return draft[key] || meta[key].default;
+}
+
 function switchFor(key, label) {
   const toggle = el("button", { className: "switch", type: "button", role: "switch", ariaLabel: label });
-  toggle.setAttribute("aria-checked", String(state.settings.draft[key] === "1"));
+  toggle.setAttribute("aria-checked", String(settingValue(key) === "1"));
   toggle.addEventListener("click", () => {
-    state.settings.draft[key] = state.settings.draft[key] === "1" ? "0" : "1";
+    state.settings.draft[key] = settingValue(key) === "1" ? "0" : "1";
     toggle.setAttribute("aria-checked", String(state.settings.draft[key] === "1"));
     settingsChanged();
   });
   return toggle;
 }
 
-function selectFor(key, choices, label) {
-  const select = el("select", { ariaLabel: label }, choices.map((choice) => el("option", { value: choice }, LANGUAGES[choice] || choice)));
-  select.value = state.settings.draft[key] || choices[0];
+function selectFor(key, choices, label, names = LANGUAGES) {
+  const select = el("select", { ariaLabel: label }, choices.map((choice) => el("option", { value: choice }, names[choice] || choice.charAt(0).toUpperCase() + choice.slice(1))));
+  select.value = settingValue(key) || choices[0];
   select.addEventListener("change", () => {
     state.settings.draft[key] = select.value;
     settingsChanged();
@@ -4062,7 +4085,7 @@ async function loadSettings() {
   const original = {};
   const meta = {};
   for (const setting of payload.settings) {
-    original[setting.key] = setting.value || setting.default;
+    original[setting.key] = OPENAI_LIVE_KEYS.includes(setting.key) ? setting.value : setting.value || setting.default;
     meta[setting.key] = setting;
   }
   state.settings = { original, draft: { ...original }, meta };
@@ -4181,6 +4204,41 @@ function renderSettings() {
   ].filter(([key]) => meta[key]);
   if (flags.length) {
     panels.push(el("div", { className: "panel" }, flags.map(([key, iconName, label, sub]) => settingRow({ iconName, label, sub, control: switchFor(key, label) }))));
+  }
+
+  if (meta.REALTIME_PROVIDER && OPENAI_LIVE_KEYS.every((key) => meta[key])) {
+    const { original } = state.settings;
+    const live = draft.REALTIME_PROVIDER === "openai_live";
+    const on = live && draft.OPENAI_LIVE_MODEL === LIVE_MODEL;
+    const label = "Use GPT-Live 1.2 (Experimental)";
+    const toggle = el("button", { className: "switch", type: "button", role: "switch", ariaLabel: label });
+    toggle.setAttribute("aria-checked", String(on));
+    toggle.addEventListener("click", () => {
+      const next = state.settings.draft;
+      if (on) {
+        // Back to what was saved unless that was GPT-Live, so on-then-off changes nothing; GEMINI_LIVE_MODEL is never touched.
+        next.REALTIME_PROVIDER = original.REALTIME_PROVIDER === "openai_live" ? "gemini" : original.REALTIME_PROVIDER;
+        for (const key of OPENAI_LIVE_KEYS) next[key] = original[key];
+      } else {
+        next.REALTIME_PROVIDER = "openai_live";
+        next.OPENAI_LIVE_MODEL = LIVE_MODEL;
+        for (const key of OPENAI_LIVE_KEYS) next[key] = settingValue(key);
+      }
+      renderSettings();
+      settingsChanged();
+    });
+    const sub = live && !on
+      ? `Now ${draft.OPENAI_LIVE_MODEL || "gpt-live-1"}, set in the .env file. On: GPT-Live 1.2 with live video and Luna tools.`
+      : "Off: Gemini Live. On: OpenAI GPT-Live 1.2 with live video and Luna tools.";
+    const rows = [settingRow({ iconName: "spark", label, sub, control: toggle })];
+    if (on) {
+      rows.push(
+        settingRow({ iconName: "speaker", label: "Voice", body: selectFor("OPENAI_LIVE_VOICE", meta.OPENAI_LIVE_VOICE.choices, "Voice", LIVE_VOICES) }),
+        settingRow({ iconName: "camera", label: "Live camera video", sub: "Continuous camera stream (~$0.07/min vs $0.05/min)", control: switchFor("OPENAI_LIVE_VIDEO_ENABLED", "Live camera video") }),
+        settingRow({ iconName: "chat", label: "Reply speed", body: selectFor("OPENAI_LIVE_SPEECH_EAGERNESS", meta.OPENAI_LIVE_SPEECH_EAGERNESS.choices, "Reply speed", LIVE_EAGERNESS) }),
+      );
+    }
+    panels.push(el("h3", { className: "section-title" }, "Voice model (Experimental)"), el("div", { className: "panel" }, rows));
   }
   form.replaceChildren(...panels);
 }

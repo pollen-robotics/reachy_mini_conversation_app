@@ -664,3 +664,44 @@ def test_whatsapp_photos_need_all_three_settings(monkeypatch: pytest.MonkeyPatch
         assert _build_whatsapp() is None
     monkeypatch.undo()
     config.refresh_runtime_config_from_env()
+
+
+def test_openai_live_model_selects_transport_and_video(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Auto follows model changes, with independent camera and speech overrides."""
+    for name in (
+        "OPENAI_LIVE_MODEL",
+        "OPENAI_LIVE_TRANSPORT",
+        "OPENAI_LIVE_VIDEO_ENABLED",
+        "OPENAI_LIVE_SPEECH_EAGERNESS",
+    ):
+        monkeypatch.setattr(config.config, name, getattr(config.config, name))
+        monkeypatch.delenv(name, raising=False)
+    assert config.resolve_openai_live_transport() == "websocket"
+    assert not config.is_openai_live_video_enabled()
+    assert config.resolve_openai_live_speech_eagerness() is None
+    monkeypatch.setenv(config.OPENAI_LIVE_MODEL_ENV, "gpt-live-1.2-preview")
+    config.refresh_runtime_config_from_env()
+    assert config.config.OPENAI_LIVE_TRANSPORT == "webrtc"
+    assert config.config.OPENAI_LIVE_VIDEO_ENABLED
+    assert config.resolve_openai_live_transport(value=" AUTO ") == "webrtc"
+    assert config.resolve_openai_live_transport("gpt-live-1", " WEBRTC ") == "webrtc"
+    assert config.resolve_openai_live_transport(value="invalid") == "webrtc"
+    assert config.resolve_openai_live_speech_eagerness(" ") is None
+    assert config.resolve_openai_live_speech_eagerness("invalid") is None
+    assert config.OPENAI_LIVE_SPEECH_EAGERNESS_ENV in caplog.text
+    assert config.OPENAI_LIVE_TRANSPORT_ENV in caplog.text
+    for level in ("low", "medium", "high"):
+        assert config.resolve_openai_live_speech_eagerness(level.upper()) == level
+    monkeypatch.setenv(config.OPENAI_LIVE_TRANSPORT_ENV, " WebSocket ")
+    monkeypatch.setenv(config.OPENAI_LIVE_VIDEO_ENV, "off")
+    monkeypatch.setenv(config.OPENAI_LIVE_SPEECH_EAGERNESS_ENV, " High ")
+    config.refresh_runtime_config_from_env()
+    assert config.config.OPENAI_LIVE_TRANSPORT == "websocket"
+    assert not config.config.OPENAI_LIVE_VIDEO_ENABLED
+    assert config.config.OPENAI_LIVE_SPEECH_EAGERNESS == "high"
+    assert len(set(config.OPENAI_LIVE_AVAILABLE_VOICES)) == 20
+    assert {"lino", "senda", "luciernaga", "destello", "calandria", "compas", "hornero"} <= set(
+        config.OPENAI_LIVE_AVAILABLE_VOICES
+    )

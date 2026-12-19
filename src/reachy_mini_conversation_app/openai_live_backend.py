@@ -57,6 +57,7 @@ from openai.types.responses.response_function_call_output_item_list_param import
     ResponseFunctionCallOutputItemListParam,
 )
 
+from reachy_mini_conversation_app.usage_costs import record_openai_usage
 from reachy_mini_conversation_app.tools.core_tools import ToolSpec, ToolDependencies, get_tool_specs
 from reachy_mini_conversation_app.conversation_handler import TrafficKind
 from reachy_mini_conversation_app.tools.background_tool_manager import (
@@ -436,6 +437,7 @@ class OpenAILiveDelegationBackend:
             store=False,
             timeout=self._request_timeout_s,
         )
+        record_openai_usage("delegation", self.model, response)
         self._ensure_generation(generation)
         for byte_count in image_byte_counts:
             self._emit_traffic("video", byte_count)

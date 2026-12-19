@@ -1,7 +1,7 @@
 # Feature: AI usage and cost tracking
 
 - Status: `in-progress` (built and unit-tested; first live sessions pending)
-- Last updated: 2026-12-16
+- Last updated: 2026-12-19
 
 ## Overview
 
@@ -12,8 +12,11 @@ counts the provider reported, split by kind (`input_text`, `input_audio`,
 `input_image`/`input_video`, `input_cached`, `output_text`, `output_audio`,
 `thinking`), and an estimated cost.
 
-The OpenAI calls are memory capture, the daily memory tidy-up and the addressee
-check. The e-ink display adds `display_drawing` (Gemini image tokens), `display_picture_search`
+The OpenAI calls are memory capture, the daily memory tidy-up, the addressee
+check and, on GPT Live, `delegation`: each `gpt-5.6-luna` Responses call that runs tools
+for GPT-Live, with its tokens. A GPT-Live session records one `conversation` entry with
+active seconds instead of tokens: `session_audio_s` and, with live video, `session_video_s`.
+The e-ink display adds `display_drawing` (Gemini image tokens), `display_picture_search`
 (one Brave Image Search request, `{"request": 1}`) and `display_picture_check` (Jev's reported
 tokens); see [eink-display.md](eink-display.md).
 
@@ -61,6 +64,12 @@ on plain `gemini-3.8-live` with the same setup.
   minimum 5-minute TTL on 95%-off reads.
 - **gpt-5.6-luna:** in 0.20, cached in 0.02, out and reasoning 1.20 (standard tier
   after the 2026-07-30 price cut).
+- **gpt-live-1.2:** per second, as `session_audio_s` at $0.05/min (15-second minimum per WebRTC
+  session, matching OpenAI's initialization charge) and `session_video_s` at $0.02/min on top from
+  the first real frame until session close (about $0.07/min in all); stored per 1M seconds
+  (50,000/60 and 20,000/60).
+- **gpt-live-1:** `session_audio_s` at $0.05/min. The longest matching model prefix wins,
+  so `gpt-live-1.2` never takes `gpt-live-1`'s rates.
 - **gemini-3.1-flash-lite-image** (e-ink drawings): output image 30.00 ($0.0336 per drawing).
 - **jev** (TypeSafe, picture checks): input 0.042, output free (TypeSafe's published rate,
   2026-10-25). A check of two small images is a fraction of a cent.
@@ -77,6 +86,9 @@ on plain `gemini-3.8-live` with the same setup.
 - **Settings → AI costs:** today, last 7 and 30 days, cost by feature, and the
   latest conversations with length, turns and cost. Backed by `GET /api/usage`,
   which only answers this computer.
+- **Phone Admin App → Activity → AI costs** (`admin/costs.py`): `delegation` shows as
+  "Tool brain (Luna)"; inside a conversation, `session_audio_s` and `session_video_s`
+  show as "Live voice" and "Live video", splitting the session's cost by their rates.
 
 ## Constraints
 
@@ -92,3 +104,5 @@ on plain `gemini-3.8-live` with the same setup.
   test isolation.
 - `test_turn_usage_is_summed_into_one_cost_record_per_connection` in
   `tests/test_gemini_live.py`.
+- `tests/admin/test_costs.py`: the admin breakdown, including a `gpt-live-1.2` session
+  split into live voice and video and a separate `delegation` feature.

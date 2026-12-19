@@ -20,6 +20,8 @@ dependencies = [
     "openai==2.28.0",
     # Public GPT Live WebSocket transport; already used transitively by the SDK.
     "websockets>=15,<16",
+    # Public GPT-Live 1.2 WebRTC transport (audio + continuous live video).
+    "aiortc>=1.14,<2",
 
     #Google Gemini Live (used by the Gemini backend)
     "google-genai==2.19.0",

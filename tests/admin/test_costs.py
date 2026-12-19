@@ -54,3 +54,22 @@ def test_a_conversations_parts_add_up_to_what_it_cost() -> None:
     parts = {part["name"]: part["cost"] for part in result["conversations"]["parts"]}
     assert set(parts) == set(tokens)
     assert sum(parts.values()) == pytest.approx(0.4, abs=1e-3)
+
+
+def test_gpt_live_sessions_split_into_voice_and_video_and_delegation_is_its_own_feature() -> None:
+    """A GPT-Live 1.2 session's cost splits by its audio and video seconds; Luna's tool calls count apart."""
+    session = _entry(
+        0,
+        "conversation",
+        0.7,
+        model="gpt-live-1.2",
+        duration_s=600,
+        tokens={"session_audio_s": 600, "session_video_s": 600},
+    )
+    delegation = _entry(0, "delegation", 0.01, model="gpt-5.6-luna", tokens={"input_text": 20_000, "output_text": 500})
+    result = breakdown([session, delegation], NOW, 7)
+    assert [(f["name"], f["count"]) for f in result["features"]] == [("conversation", 1), ("delegation", 1)]
+    parts = {part["name"]: part["cost"] for part in result["conversations"]["parts"]}
+    assert parts == {"session_audio_s": pytest.approx(0.5), "session_video_s": pytest.approx(0.2)}
+    assert result["conversations"]["count"] == 1 and result["conversations"]["minutes"] == 10.0
+    assert {m["name"] for m in result["models"]} == {"gpt-live-1.2", "gpt-5.6-luna"}

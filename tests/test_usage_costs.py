@@ -158,3 +158,11 @@ def test_settings_route_serves_the_summary_to_this_computer_only(
     assert local.status_code == 200 and local.headers["cache-control"] == "no-store"
     assert local.json()["recent_conversations"][0]["turns"] == 1
     assert remote.status_code == 403
+
+
+def test_openai_live_session_rates() -> None:
+    """Bill by second, with the video add-on priced only for Live 1.2."""
+    audio = {"session_audio_s": 60}
+    assert estimate_cost("gpt-live-1", audio) == pytest.approx(0.05)
+    assert estimate_cost("gpt-live-1.2", audio) == pytest.approx(0.05)
+    assert estimate_cost("gpt-live-1.2-preview", {**audio, "session_video_s": 60}) == pytest.approx(0.07)

@@ -885,7 +885,12 @@ def test_settings_lists_the_editable_keys_with_current_values(admin: Admin) -> N
     settings = {s["key"]: s for s in response.json()["settings"]}
     assert settings["QUIET_HOURS"]["value"] == "22:00-07:00" and settings["QUIET_HOURS"]["kind"] == "hours"
     assert settings["WHATSAPP_CALLS_LANGUAGE"]["choices"] == ["es", "en", "it", "pt"]
-    assert "GEMINI_API_KEY" not in settings and "secret" not in response.text
+    assert settings["REALTIME_PROVIDER"]["choices"] == ["gemini", "openai_live"]
+    assert settings["OPENAI_LIVE_MODEL"]["value"] == "" and settings["OPENAI_LIVE_MODEL"]["default"] == "gpt-live-1.2"
+    assert settings["OPENAI_LIVE_VOICE"]["default"] == "lino" and "senda" in settings["OPENAI_LIVE_VOICE"]["choices"]
+    assert settings["OPENAI_LIVE_VIDEO_ENABLED"]["kind"] == "flag"
+    assert settings["OPENAI_LIVE_SPEECH_EAGERNESS"]["choices"] == ["low", "medium", "high"]
+    assert "GEMINI_API_KEY" not in settings and "OPENAI_API_KEY" not in settings and "secret" not in response.text
 
 
 def test_saving_settings_updates_the_env_file_and_audits(admin: Admin) -> None:
@@ -906,10 +911,34 @@ def test_saving_settings_updates_the_env_file_and_audits(admin: Admin) -> None:
     assert entry["target"] == "FACE_RECOGNITION_ENABLED, QUIET_HOURS"
 
 
+def test_saving_the_gpt_live_toggle_writes_its_keys_and_keeps_secrets(admin: Admin) -> None:
+    """Turning GPT-Live 1.2 on writes the provider and model (unset before) without touching the API key."""
+    changes = {
+        "REALTIME_PROVIDER": "openai_live",
+        "OPENAI_LIVE_MODEL": "gpt-live-1.2",
+        "OPENAI_LIVE_VOICE": "senda",
+        "OPENAI_LIVE_VIDEO_ENABLED": "0",
+        "OPENAI_LIVE_SPEECH_EAGERNESS": "low",
+    }
+    with admin.client() as client:
+        response = client.put("/api/settings", headers=SAME_ORIGIN, json={"changes": changes})
+    assert response.status_code == 200
+    values = {s["key"]: s["value"] for s in response.json()["settings"]}
+    assert {key: values[key] for key in changes} == changes
+    assert admin.settings.env_file.read_text() == (
+        "GEMINI_API_KEY=secret\nQUIET_HOURS=22:00-07:00\n" + "".join(f"{k}={v}\n" for k, v in changes.items())
+    )
+    (entry,) = admin.audit()
+    assert entry["target"] == ", ".join(sorted(changes))
+
+
 @pytest.mark.parametrize(
     "changes,status",
     [
         ({"GEMINI_API_KEY": "stolen"}, 422),
+        ({"REALTIME_PROVIDER": "openai_live", "OPENAI_API_KEY": "stolen"}, 422),
+        ({"REALTIME_PROVIDER": "huggingface"}, 422),
+        ({"OPENAI_LIVE_MODEL": "gpt-live-2"}, 422),
         ({"QUIET_HOURS": "25:00-01:00"}, 422),
         ({"FACE_RECOGNITION_ENABLED": 1}, 400),
         ("QUIET_HOURS=1", 400),

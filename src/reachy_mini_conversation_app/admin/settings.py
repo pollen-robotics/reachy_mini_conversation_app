@@ -26,6 +26,10 @@ class Setting:
 
 
 LANGUAGES: Final[tuple[str, ...]] = ("es", "en", "it", "pt")
+OPENAI_LIVE_VOICES: Final[tuple[str, ...]] = (
+    "lino", "senda", "luciernaga", "destello", "calandria", "compas", "hornero", "marin", "quartz", "ripple",
+    "vesper", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon", "delta", "cinder",
+)  # fmt: skip
 SETTINGS: Final[dict[str, Setting]] = {
     "QUIET_HOURS": Setting("Quiet hours (no wake, calls declined)", "hours"),
     "REALTIME_TRANSCRIPTION_LANGUAGE": Setting("Conversation language", "choice", ("auto", *LANGUAGES)),
@@ -40,6 +44,13 @@ SETTINGS: Final[dict[str, Setting]] = {
     "DISPLAY_MORNING_PAGE": Setting("Morning page on the e-ink screen", "flag", default="1"),
     "PHOTO_ARCHIVE_ENABLED": Setting("Keep photos in the gallery", "flag", default="1"),
     "WAKE_REMINDER_TIME": Setting("Wake word reminder", "time", default="19:30"),
+    "REALTIME_PROVIDER": Setting("Voice model", "choice", ("gemini", "openai_live"), default="gemini"),
+    "OPENAI_LIVE_MODEL": Setting("GPT-Live model", "choice", ("gpt-live-1.2", "gpt-live-1"), default="gpt-live-1.2"),
+    "OPENAI_LIVE_VOICE": Setting("GPT-Live voice", "choice", OPENAI_LIVE_VOICES, default="lino"),
+    "OPENAI_LIVE_VIDEO_ENABLED": Setting("GPT-Live camera video", "flag", default="1"),
+    "OPENAI_LIVE_SPEECH_EAGERNESS": Setting(
+        "GPT-Live reply speed", "choice", ("low", "medium", "high"), default="medium"
+    ),
 }
 _LINE = re.compile(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
 _NAMES = re.compile(r"[a-z0-9_-]+(?:,[a-z0-9_-]+)*")

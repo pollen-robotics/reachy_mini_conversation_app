@@ -1,4 +1,4 @@
-"""GPT Live WebSocket conversation provider."""
+"""GPT Live WebSocket and WebRTC conversation provider."""
 
 import json
 import time
@@ -6,7 +6,7 @@ import base64
 import asyncio
 import logging
 import binascii
-from typing import Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 from collections import deque
 from dataclasses import dataclass
 from collections.abc import Mapping, Callable, Awaitable
@@ -16,7 +16,13 @@ import websockets
 from numpy.typing import NDArray
 
 from reachy_mini_conversation_app.tools import core_tools
-from reachy_mini_conversation_app.config import OPENAI_LIVE_AVAILABLE_VOICES, config, set_custom_profile
+from reachy_mini_conversation_app.config import (
+    OPENAI_LIVE_1_2_MODEL,
+    OPENAI_LIVE_AVAILABLE_VOICES,
+    OPENAI_LIVE_TRANSPORT_WEBRTC,
+    config,
+    set_custom_profile,
+)
 from reachy_mini_conversation_app.prompts import (
     get_session_voice,
     get_session_instructions,
@@ -28,12 +34,15 @@ from reachy_mini_conversation_app.streaming import (
     audio_to_float32,
     audio_to_mono_int16,
 )
+from reachy_mini_conversation_app.usage_costs import get_ledger
 from reachy_mini_conversation_app.household_memory import (
     MemorySnapshot,
     ReviewApplyResult,
     HouseholdMemoryStore,
 )
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.openai_live_webrtc import SAMPLE_RATE as OPENAI_LIVE_SAMPLE_RATE
+from reachy_mini_conversation_app.openai_live_webrtc import AudioCallback, WebRTCTransport
 from reachy_mini_conversation_app.openai_live_backend import TranscriptTurn, OpenAILiveDelegationBackend
 from reachy_mini_conversation_app.conversation_handler import AudioFrame, ConversationHandler
 from reachy_mini_conversation_app.local_audio_backends import (
@@ -52,11 +61,14 @@ from reachy_mini_conversation_app.household_memory_session import (
 from reachy_mini_conversation_app.tools.background_tool_manager import BackgroundToolManager
 
 
+if TYPE_CHECKING:
+    from reachy_mini.media.media_manager import MediaManager
+
+
 logger = logging.getLogger(__name__)
 
 
 OPENAI_LIVE_ENDPOINT: Final[str] = "wss://api.openai.com/v1/live/sessions"
-OPENAI_LIVE_SAMPLE_RATE: Final[int] = 24_000
 OPENAI_LIVE_DEFAULT_VOICE: Final[str] = "marin"
 _SESSION_SETUP_TIMEOUT_S: Final[float] = 15.0
 _SESSION_CLOSE_TIMEOUT_S: Final[float] = 15.0
@@ -73,7 +85,7 @@ _MAX_DELEGATION_OVERFLOW: Final[int] = 8
 _MEMORY_REVISION_POLL_S: Final[float] = 0.25
 _MEMORY_CAPTURE_CLOSE_TIMEOUT_S: Final[float] = 2.0
 _MEMORY_REVIEW_CLOSE_TIMEOUT_S: Final[float] = 2.0
-# Live WebSocket output is raw PCM16 without a silence event; -50 dBFS RMS is a quiet-packet guard.
+# -50 dBFS RMS keeps quiet packets from extending the conversation.
 _OUTPUT_ACTIVITY_RMS_THRESHOLD: Final[float] = 104.0
 _FATAL_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -98,7 +110,7 @@ _LIVE_DELEGATION_POLICY: Final[str] = (
     "Interruption policy: stop speaking when the user interrupts and listen to what they say.\n"
     "Delegation policy:\n"
     "Backend tools: web search and the enabled application tools listed below.\n"
-    "Delegate to backend when: the request needs current information, web search, a tool, camera input, or an external action.\n"
+    "Delegate to backend when: the request needs current information, web search, a tool, or an external action.\n"
     "Do not delegate when: the user is making casual conversation or the request needs a capability not listed below.\n"
     "Delegate before giving an answer that depends on an action or current result. Do not guess backend results. Delegate corrections as updated requests."
 )
@@ -113,6 +125,27 @@ class _LiveSocket(Protocol):
 
     async def close(self) -> None:
         """Close the socket."""
+
+
+class _LivePeer(_LiveSocket, Protocol):
+    def push_audio(self, pcm: NDArray[np.int16]) -> bool:
+        """Return whether the microphone packet was accepted."""
+
+
+class WebRTCConnect(Protocol):
+    """Create one peer and bind its media callbacks for this session."""
+
+    async def __call__(
+        self,
+        *,
+        api_key: str,
+        session: dict[str, object],
+        media: "MediaManager | None",
+        on_audio: AudioCallback,
+        on_video_frame: Callable[[int], None],
+        media_allowed: Callable[[], bool],
+    ) -> _LivePeer:
+        """Connect to the configured Live session."""
 
 
 WebSocketConnect = Callable[[str, Mapping[str, str]], Awaitable[_LiveSocket]]
@@ -199,6 +232,7 @@ class OpenAILiveHandler(ConversationHandler):
         startup_voice: str | None = None,
         *,
         websocket_connect: WebSocketConnect | None = None,
+        webrtc_connect: WebRTCConnect | None = None,
         delegation_backend: OpenAILiveDelegationBackend | None = None,
         memory_capture_factory: MemoryCaptureFactory | None = None,
         memory_review_factory: MemoryReviewFactory | None = None,
@@ -213,6 +247,10 @@ class OpenAILiveHandler(ConversationHandler):
         self.tool_manager = BackgroundToolManager()
         self.connection: _LiveSocket | None = None
         self._connect = websocket_connect or _default_websocket_connect
+        self._webrtc_connect: WebRTCConnect = webrtc_connect or WebRTCTransport.connect
+        self._peer: _LivePeer | None = None
+        self._session_started_at: float | None = None
+        self._video_started_at: float | None = None
         self._delegation_backend = delegation_backend
         self._backend_owned = delegation_backend is None
         self._memory_capture_factory = memory_capture_factory or default_memory_capture_factory
@@ -291,6 +329,7 @@ class OpenAILiveHandler(ConversationHandler):
             and self._session_ready
             and not self._shutdown_requested
             and not self._memory_invalidated
+            and not self._memory_session.fenced
         )
 
     @staticmethod
@@ -481,7 +520,7 @@ class OpenAILiveHandler(ConversationHandler):
             }
         ]
 
-    def _build_live_instructions(self) -> str:
+    def _build_live_instructions(self, video: bool = False) -> str:
         instructions = get_session_instructions(self.instance_path)
         try:
             tool_names = [spec["name"] for spec in core_tools.get_tool_specs()]
@@ -490,28 +529,67 @@ class OpenAILiveHandler(ConversationHandler):
             tool_names = []
         capability_text = ", ".join(tool_names) if tool_names else "none"
         instructions = f"{instructions}\n\n{_LIVE_DELEGATION_POLICY}\nEnabled application tools: {capability_text}."
+        if video:
+            instructions += (
+                "\nYou receive live video from Reachy's camera. Answer visual questions directly from what you see. "
+                "Only delegate the camera tool for a closer still shot or when the view is unclear."
+            )
+        else:
+            instructions += "\nDelegate requests for camera input to the backend."
         if self.get_initial_context().strip():
             instructions = f"{instructions}\n\n{_INITIAL_CONTEXT_SECURITY_GUIDANCE}"
         return instructions
 
-    def _build_session_start(self) -> dict[str, object]:
+    def _build_session(self, *, webrtc: bool, video: bool) -> dict[str, object]:
+        audio: dict[str, object] = {"output": {"voice": self.get_current_voice()}}
+        if not webrtc:
+            audio["format"] = {"type": "audio/pcm", "rate": self.SAMPLE_RATE}
         session: dict[str, object] = {
             "model": config.OPENAI_LIVE_MODEL,
-            "instructions": self._build_live_instructions(),
-            "audio": {
-                "format": {"type": "audio/pcm", "rate": self.SAMPLE_RATE},
-                "output": {"voice": self.get_current_voice()},
-            },
+            "instructions": self._build_live_instructions(video),
+            "audio": audio,
             "delegation": {"type": "client"},
         }
+        if config.OPENAI_LIVE_SPEECH_EAGERNESS and config.OPENAI_LIVE_MODEL.strip().lower().startswith(
+            OPENAI_LIVE_1_2_MODEL
+        ):
+            session["speech_eagerness"] = config.OPENAI_LIVE_SPEECH_EAGERNESS
         initial_input = self._build_initial_context()
         if initial_input:
             session["input"] = initial_input
+        return session
+
+    def _build_session_start(self) -> dict[str, object]:
         return {
             "type": "session.start",
             "event_id": self._new_event_id("session_start"),
-            "session": session,
+            "session": self._build_session(webrtc=False, video=False),
         }
+
+    def _on_video_frame(self, byte_count: int) -> None:
+        if self._video_started_at is None:
+            self._video_started_at = time.monotonic()
+        self._emit_traffic("video", byte_count)
+
+    def _record_session_usage(self, model: str, *, webrtc: bool = False) -> None:
+        if self._session_started_at is None:
+            return
+        end = time.monotonic()
+        elapsed = max(0.0, end - self._session_started_at)
+        # OpenAI bills WebRTC Live sessions a 15-second minimum upon session creation.
+        min_audio_s = 15 if webrtc else 1
+        tokens = {"session_audio_s": max(min_audio_s, round(elapsed))}
+        if self._video_started_at is not None and end > self._video_started_at:
+            tokens["session_video_s"] = round(end - self._video_started_at)
+        try:
+            cost = get_ledger().record("conversation", model, tokens, duration_s=round(elapsed, 1))
+            logger.info(
+                "OpenAI Live session usage est_cost=%s duration_s=%.1f",
+                "unknown" if cost is None else f"${cost:.4f}",
+                elapsed,
+            )
+        except Exception as exc:
+            logger.warning("OpenAI Live usage tracking failed error=%s", type(exc).__name__)
 
     async def _send_event(self, event: Mapping[str, object]) -> bool:
         socket = self.connection
@@ -568,8 +646,10 @@ class OpenAILiveHandler(ConversationHandler):
         if not self._session_ready and event_type not in {"session.started", "session.closed", "error"}:
             return
         if event_type == "session.started":
-            if self._shutdown_requested:
+            if self._session_ready:
                 return
+            if self._session_started_at is None:
+                self._session_started_at = time.monotonic()
             self._session_ready = True
             self._connection_observer_connected = True
             self._emit_connection_state(True)
@@ -643,6 +723,11 @@ class OpenAILiveHandler(ConversationHandler):
         if complete_length == 0:
             return
         audio_data = np.frombuffer(audio_bytes[:complete_length], dtype="<i2").copy()
+        self._handle_pcm_output(audio_data)
+
+    def _handle_pcm_output(self, audio_data: NDArray[np.int16]) -> None:
+        if not self._is_connected() or not audio_data.size:
+            return
         rms = float(np.sqrt(np.mean(np.square(audio_data.astype(np.float32, copy=False)))))
         if rms >= _OUTPUT_ACTIVITY_RMS_THRESHOLD:
             self._last_barge_in_output_at = time.monotonic()
@@ -987,21 +1072,59 @@ class OpenAILiveHandler(ConversationHandler):
         self._output_pending_byte = b""
         self._clear_output_queue()
         socket: _LiveSocket | None = None
+        model = config.OPENAI_LIVE_MODEL
+        webrtc = config.OPENAI_LIVE_TRANSPORT == OPENAI_LIVE_TRANSPORT_WEBRTC
+        self._session_started_at = None
+        self._video_started_at = None
         saw_closed_event = False
         try:
             api_key = (config.OPENAI_API_KEY or "").strip()
             if not api_key:
                 raise RuntimeError("OPENAI_API_KEY is required when REALTIME_PROVIDER=openai_live")
             self._memory_session.prepare()
-            session_start = self._build_session_start()
+            media = (
+                self.deps.reachy_mini.media
+                if webrtc and config.OPENAI_LIVE_VIDEO_ENABLED and self.deps.camera_enabled
+                else None
+            )
+            session = (
+                self._build_session(webrtc=True, video=media is not None) if webrtc else self._build_session_start()
+            )
             if not await self._check_memory_snapshot():
                 raise RuntimeError("OpenAI Live memory context is unavailable")
-            socket = await asyncio.wait_for(
-                self._connect(OPENAI_LIVE_ENDPOINT, {"Authorization": f"Bearer {api_key}"}),
-                timeout=_SESSION_SETUP_TIMEOUT_S,
-            )
+            if webrtc:
+                self._peer = await asyncio.wait_for(
+                    self._webrtc_connect(
+                        api_key=api_key,
+                        session=session,
+                        media=media,
+                        on_audio=self._handle_pcm_output,
+                        on_video_frame=self._on_video_frame,
+                        media_allowed=self._is_connected,
+                    ),
+                    timeout=_SESSION_SETUP_TIMEOUT_S,
+                )
+                socket = self._peer
+                self._session_started_at = time.monotonic()
+            else:
+                socket = await asyncio.wait_for(
+                    self._connect(OPENAI_LIVE_ENDPOINT, {"Authorization": f"Bearer {api_key}"}),
+                    timeout=_SESSION_SETUP_TIMEOUT_S,
+                )
             self.connection = socket
-            if not await self._send_event(session_start):
+            if self._shutdown_requested or self._memory_invalidated or self._memory_session.fenced:
+                if webrtc:
+                    try:
+                        await asyncio.wait_for(
+                            socket.send(
+                                json.dumps({"type": "session.close", "event_id": self._new_event_id("session_close")})
+                            ),
+                            timeout=min(_SESSION_CLOSE_TIMEOUT_S, 2.0),
+                        )
+                    except Exception as exc:
+                        logger.debug("OpenAI Live early close send failed error=%s", type(exc).__name__)
+                return
+            if not webrtc and not await self._send_event(session):
                 raise RuntimeError("OpenAI Live session.start failed")
             await self._wait_for_ready(socket)
             self.tool_manager.set_loop()
@@ -1027,13 +1150,15 @@ class OpenAILiveHandler(ConversationHandler):
                 raise
             raise RuntimeError("OpenAI Live session failed") from exc
         finally:
+            self._session_ready = False
+            self._peer = None
+            self._record_session_usage(model, webrtc=webrtc)
             memory_close_error: MemorySessionCloseError | None = None
             cleanup_errors: list[Exception] = []
             try:
                 await self._memory_session.close()
             except MemorySessionCloseError as exc:
                 memory_close_error = exc
-            self._session_ready = False
             if socket is not None:
                 try:
                     await self._close_socket(socket)
@@ -1141,6 +1266,10 @@ class OpenAILiveHandler(ConversationHandler):
                 )
                 if self._barge_in_quiet_samples >= self.SAMPLE_RATE * LOCAL_BARGE_IN_REARM_MS // 1000:
                     self._barge_in_latched = False
+        if self._peer is not None:
+            if self._peer.push_audio(resampled):
+                self._emit_traffic("audio", resampled.nbytes)
+            return
         event = {
             "type": "session.input_audio.append",
             "audio": base64.b64encode(resampled.astype("<i2", copy=False).tobytes()).decode("ascii"),
