@@ -99,6 +99,7 @@ GEMINI_THINKING_LEVELS: tuple[str, ...] = ("low", "medium", "high")
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 OPENAI_LIVE_MODEL_ENV = "OPENAI_LIVE_MODEL"
 OPENAI_LIVE_BACKEND_MODEL_ENV = "OPENAI_LIVE_BACKEND_MODEL"
+OPENAI_LIVE_BACKEND_SERVICE_TIER_ENV = "OPENAI_LIVE_BACKEND_SERVICE_TIER"
 OPENAI_LIVE_VOICE_ENV = "OPENAI_LIVE_VOICE"
 OPENAI_LIVE_1_2_MODEL = "gpt-live-1.2"
 OPENAI_LIVE_TRANSPORT_ENV = "OPENAI_LIVE_TRANSPORT"
@@ -108,8 +109,10 @@ OPENAI_LIVE_TRANSPORT_WEBSOCKET = "websocket"
 OPENAI_LIVE_VIDEO_ENV = "OPENAI_LIVE_VIDEO_ENABLED"
 OPENAI_LIVE_SPEECH_EAGERNESS_ENV = "OPENAI_LIVE_SPEECH_EAGERNESS"
 OPENAI_LIVE_SPEECH_EAGERNESS_LEVELS: tuple[str, ...] = ("low", "medium", "high")
+OPENAI_LIVE_BACKEND_SERVICE_TIERS: tuple[str, ...] = ("auto", "default", "flex", "scale", "priority")
 DEFAULT_OPENAI_LIVE_MODEL = "gpt-live-1"
-DEFAULT_OPENAI_LIVE_BACKEND_MODEL = "gpt-5.6-luna"
+DEFAULT_OPENAI_LIVE_BACKEND_MODEL = "gpt-6-luna"
+DEFAULT_OPENAI_LIVE_BACKEND_SERVICE_TIER = "priority"
 DEFAULT_OPENAI_LIVE_VOICE = "marin"
 OPENAI_LIVE_AVAILABLE_VOICES: tuple[str, ...] = (
     "quartz",
@@ -351,6 +354,22 @@ def resolve_openai_live_speech_eagerness(value: str | None = None) -> str | None
     if level:
         logger.warning("Ignoring invalid %s", OPENAI_LIVE_SPEECH_EAGERNESS_ENV)
     return None
+
+
+def resolve_openai_live_backend_service_tier(value: str | None = None) -> str | None:
+    """Return the OpenAI Responses service tier for delegation, normalizing 'fast' to 'priority'."""
+    raw = os.getenv(OPENAI_LIVE_BACKEND_SERVICE_TIER_ENV, "") if value is None else value
+    tier = raw.strip().lower()
+    if not tier:
+        return DEFAULT_OPENAI_LIVE_BACKEND_SERVICE_TIER
+    if tier == "fast":
+        return "priority"
+    if tier in OPENAI_LIVE_BACKEND_SERVICE_TIERS:
+        return tier
+    logger.warning(
+        "Ignoring invalid %s, using %s", OPENAI_LIVE_BACKEND_SERVICE_TIER_ENV, DEFAULT_OPENAI_LIVE_BACKEND_SERVICE_TIER
+    )
+    return DEFAULT_OPENAI_LIVE_BACKEND_SERVICE_TIER
 
 
 def is_gemini_extended_thinking_model(model: str | None = None) -> bool:
@@ -834,6 +853,7 @@ class Config:
     OPENAI_LIVE_BACKEND_MODEL = (
         os.getenv(OPENAI_LIVE_BACKEND_MODEL_ENV) or ""
     ).strip() or DEFAULT_OPENAI_LIVE_BACKEND_MODEL
+    OPENAI_LIVE_BACKEND_SERVICE_TIER = resolve_openai_live_backend_service_tier()
     OPENAI_LIVE_VOICE = (os.getenv(OPENAI_LIVE_VOICE_ENV) or "").strip() or DEFAULT_OPENAI_LIVE_VOICE
     HYBRID_RUNTIME_ENABLED = is_hybrid_runtime_enabled()
     HYBRID_CLOUD_INACTIVITY_SECONDS = resolve_hybrid_cloud_inactivity_seconds()
@@ -1137,6 +1157,7 @@ def refresh_runtime_config_from_env() -> None:
     config.OPENAI_LIVE_BACKEND_MODEL = (
         os.getenv(OPENAI_LIVE_BACKEND_MODEL_ENV) or ""
     ).strip() or DEFAULT_OPENAI_LIVE_BACKEND_MODEL
+    config.OPENAI_LIVE_BACKEND_SERVICE_TIER = resolve_openai_live_backend_service_tier()
     config.OPENAI_LIVE_VOICE = (os.getenv(OPENAI_LIVE_VOICE_ENV) or "").strip() or DEFAULT_OPENAI_LIVE_VOICE
     config.HYBRID_RUNTIME_ENABLED = is_hybrid_runtime_enabled()
     config.HYBRID_CLOUD_INACTIVITY_SECONDS = resolve_hybrid_cloud_inactivity_seconds()

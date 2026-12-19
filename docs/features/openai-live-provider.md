@@ -39,7 +39,8 @@ images; GPT-Live 1.2 can receive a live camera stream (see below). No archived h
 | `REALTIME_PROVIDER` | Select `openai_live`; `openai-live` is normalized to the same provider. Unset still means Hugging Face. |
 | `OPENAI_API_KEY` | Required local secret; missing configuration keeps the settings surface available. |
 | `OPENAI_LIVE_MODEL` | `gpt-live-1` (WebSocket); `gpt-live-1.2` is experimental (WebRTC, below) |
-| `OPENAI_LIVE_BACKEND_MODEL` | `gpt-5.6-luna` |
+| `OPENAI_LIVE_BACKEND_MODEL` | `gpt-6-luna` |
+| `OPENAI_LIVE_BACKEND_SERVICE_TIER` | `priority` (OpenAI Fast mode; `"fast"` is normalized to `"priority"`) |
 | `OPENAI_LIVE_VOICE` | `marin` |
 | `OPENAI_LIVE_TRANSPORT` | `auto`: `webrtc` for `gpt-live-1.2`, `websocket` otherwise; `webrtc` or `websocket` forces one |
 | `OPENAI_LIVE_VIDEO_ENABLED` | `1` for `gpt-live-1.2`, `0` otherwise; continuous camera video over WebRTC |

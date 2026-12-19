@@ -129,10 +129,11 @@ async def test_basic_request_uses_bounded_luna_responses_configuration() -> None
     assert await backend.run("say ready") == "ready"
     (entry,) = get_ledger().entries()
     assert entry["feature"] == "delegation"
-    assert entry["model"] == "gpt-5.6-luna"
+    assert entry["model"] == "gpt-6-luna"
     assert entry["tokens"] == {"input_text": 25, "output_text": 4}
     request = client.responses.calls[0]
     assert request["model"] == DEFAULT_MODEL
+    assert request["service_tier"] == "priority"
     assert request["store"] is False
     assert request["parallel_tool_calls"] is False
     assert request["reasoning"] == {"effort": "low"}

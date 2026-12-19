@@ -1991,11 +1991,16 @@ class HybridRuntime:
                     self._user_speaking = False
                     self._interaction_busy = False
                     self._playback_until = 0.0
+                    use_audio_request = request_in_audio and handler.supports_burst_audio_replay
+                    if addressed_text and not handler.supports_burst_audio_replay:
+                        # Real-time WebRTC RTP cannot fast-forward a pre-recorded wake clip; send the
+                        # transcribed text on readiness instead of dropping 6+ s of audio into a 60 ms buffer.
+                        self._clear_postactivation_queue()
                     self._pending_activation_text = (
-                        (generation, addressed_text) if addressed_text and not request_in_audio else None
+                        (generation, addressed_text) if addressed_text and not use_audio_request else None
                     )
                     self._audio_request_fallback_text = (
-                        (generation, addressed_text) if addressed_text and request_in_audio else None
+                        (generation, addressed_text) if addressed_text and use_audio_request else None
                     )
                 self._transition(RuntimeMode.CLOUD_CONVERSATION, "activation_ready")
                 self._notify_cloud_session(True)
@@ -3580,7 +3585,20 @@ class HybridRuntime:
         """Submit the locally transcribed addressed turn after provider readiness."""
         current_task = asyncio.current_task()
         try:
-            async with self._provider_call_lock:
+            if handler.supports_burst_audio_replay:
+                async with self._provider_call_lock:
+                    if not self._is_current_handler(handler, generation):
+                        return
+                    try:
+                        await handler.say(text)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        logger.warning("Hybrid activation text send failed: %s", type(error).__name__)
+                    if self._is_current_handler(handler, generation):
+                        await self._flush_postactivation_locked(handler, generation)
+            else:
+                # Full-duplex WebRTC runs say() over the backend/control channel without stalling live mic RTP.
                 if not self._is_current_handler(handler, generation):
                     return
                 try:
@@ -3589,8 +3607,6 @@ class HybridRuntime:
                     raise
                 except Exception as error:
                     logger.warning("Hybrid activation text send failed: %s", type(error).__name__)
-                if self._is_current_handler(handler, generation):
-                    await self._flush_postactivation_locked(handler, generation)
         except asyncio.CancelledError:
             raise
         finally:
@@ -3983,10 +3999,13 @@ class HybridRuntime:
         with self._lifecycle_lock:
             activation_text_task = self._activation_text_task
             acoustic_ack_task = self._acoustic_ack_task
+            fallback_task = self._audio_request_fallback_task
             queue_behind_provider_turn = (
-                (
+                handler.supports_burst_audio_replay
+                and (
                     (activation_text_task is not None and not activation_text_task.done())
                     or (acoustic_ack_task is not None and not acoustic_ack_task.done())
+                    or (fallback_task is not None and not fallback_task.done())
                 )
                 and self._active_handler is handler
                 and self._generation == generation

@@ -70,7 +70,9 @@ from reachy_mini_conversation_app.tools.background_tool_manager import (
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_MODEL: Final[str] = "gpt-5.6-luna"
+DEFAULT_MODEL: Final[str] = "gpt-6-luna"
+ServiceTier: TypeAlias = Literal["auto", "default", "flex", "scale", "priority"]
+DEFAULT_SERVICE_TIER: Final[ServiceTier] = "priority"
 DEFAULT_MAX_ROUNDS: Final[int] = 4
 DEFAULT_MAX_TOOL_CALLS: Final[int] = 8
 DEFAULT_MAX_OUTPUT_TOKENS: Final[int] = 1_024
@@ -125,6 +127,7 @@ class _ResponsesResource(Protocol):
         parallel_tool_calls: bool,
         include: Sequence[ResponseIncludable],
         reasoning: Reasoning,
+        service_tier: ServiceTier | None = None,
         store: bool,
         timeout: float,
     ) -> Response:
@@ -158,6 +161,7 @@ class OpenAILiveDelegationBackend:
         deps: ToolDependencies,
         *,
         model: str = DEFAULT_MODEL,
+        service_tier: ServiceTier | None = DEFAULT_SERVICE_TIER,
         api_key: str | None = None,
         client: _ResponsesClient | None = None,
         tool_manager: BackgroundToolManager | None = None,
@@ -192,6 +196,7 @@ class OpenAILiveDelegationBackend:
 
         self.deps = deps
         self.model = normalized_model
+        self._service_tier = service_tier
         self.tool_manager = tool_manager if tool_manager is not None else BackgroundToolManager()
         self._instructions = instructions.strip()
         self._traffic_observer = traffic_observer
@@ -434,6 +439,7 @@ class OpenAILiveDelegationBackend:
             parallel_tool_calls=False,
             include=["reasoning.encrypted_content"],
             reasoning={"effort": "low"},
+            service_tier=self._service_tier,
             store=False,
             timeout=self._request_timeout_s,
         )

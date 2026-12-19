@@ -43,7 +43,11 @@ from reachy_mini_conversation_app.household_memory import (
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.openai_live_webrtc import SAMPLE_RATE as OPENAI_LIVE_SAMPLE_RATE
 from reachy_mini_conversation_app.openai_live_webrtc import AudioCallback, WebRTCTransport
-from reachy_mini_conversation_app.openai_live_backend import TranscriptTurn, OpenAILiveDelegationBackend
+from reachy_mini_conversation_app.openai_live_backend import (
+    ServiceTier,
+    TranscriptTurn,
+    OpenAILiveDelegationBackend,
+)
 from reachy_mini_conversation_app.conversation_handler import AudioFrame, ConversationHandler
 from reachy_mini_conversation_app.local_audio_backends import (
     LOCAL_BARGE_IN_ONSET_MS,
@@ -308,6 +312,11 @@ class OpenAILiveHandler(ConversationHandler):
     def tools_running(self) -> bool:
         """Return whether delegated tool work is currently running."""
         return bool(self._delegation_tasks or self._command_tasks)
+
+    @property
+    def supports_burst_audio_replay(self) -> bool:
+        """WebRTC RTP clocks audio at 1x and cannot absorb a pre-recorded post-wake burst."""
+        return config.OPENAI_LIVE_TRANSPORT != OPENAI_LIVE_TRANSPORT_WEBRTC
 
     @staticmethod
     def _normalize_voice(voice: str | None) -> str:
@@ -749,27 +758,43 @@ class OpenAILiveHandler(ConversationHandler):
             return
         self._queue_output((self.SAMPLE_RATE, audio_data))
 
-    def _handle_transcript_delta(self, event: Mapping[str, object], *, role: Literal["user", "assistant"]) -> None:
-        delta = event.get("delta")
-        if not isinstance(delta, str) or not delta:
-            return
-        start_ms = event.get("start_ms")
-        end_ms = event.get("end_ms")
+    def _append_transcript_fragment(
+        self,
+        role: Literal["user", "assistant"],
+        text: str,
+        *,
+        start_ms: int | None,
+        end_ms: int | None,
+    ) -> _TranscriptFragment:
         fragment = _TranscriptFragment(
             role=role,
-            text=delta,
-            start_ms=start_ms if isinstance(start_ms, int) else None,
-            end_ms=end_ms if isinstance(end_ms, int) else None,
+            text=text,
+            start_ms=start_ms,
+            end_ms=end_ms,
             sequence=self._transcript_sequence,
         )
         self._transcript_sequence += 1
         if len(self._transcript_fragments) == _MAX_TRANSCRIPT_TURNS:
             self._transcript_chars -= len(self._transcript_fragments.popleft().text)
         self._transcript_fragments.append(fragment)
-        self._transcript_chars += len(delta)
+        self._transcript_chars += len(text)
         while self._transcript_chars > _MAX_TRANSCRIPT_CHARS and self._transcript_fragments:
             self._transcript_chars -= len(self._transcript_fragments.popleft().text)
         self._transcript_changed.set()
+        return fragment
+
+    def _handle_transcript_delta(self, event: Mapping[str, object], *, role: Literal["user", "assistant"]) -> None:
+        delta = event.get("delta")
+        if not isinstance(delta, str) or not delta:
+            return
+        start_ms = event.get("start_ms")
+        end_ms = event.get("end_ms")
+        fragment = self._append_transcript_fragment(
+            role,
+            delta,
+            start_ms=start_ms if isinstance(start_ms, int) else None,
+            end_ms=end_ms if isinstance(end_ms, int) else None,
+        )
         if delta.strip():
             self._mark_activity(f"{role}_transcription")
         self._emit_transcript(role, delta, False)
@@ -891,12 +916,28 @@ class OpenAILiveHandler(ConversationHandler):
             }
         )
 
+    @staticmethod
+    def _resolve_backend_service_tier() -> ServiceTier | None:
+        tier = config.OPENAI_LIVE_BACKEND_SERVICE_TIER
+        if tier == "auto":
+            return "auto"
+        if tier == "default":
+            return "default"
+        if tier == "flex":
+            return "flex"
+        if tier == "scale":
+            return "scale"
+        if tier == "priority":
+            return "priority"
+        return None
+
     def _get_delegation_backend(self) -> OpenAILiveDelegationBackend:
         if self._delegation_backend is not None:
             return self._delegation_backend
         backend = OpenAILiveDelegationBackend(
             self.deps,
             model=config.OPENAI_LIVE_BACKEND_MODEL,
+            service_tier=self._resolve_backend_service_tier(),
             api_key=config.OPENAI_API_KEY,
             tool_manager=self.tool_manager,
             instructions=get_session_instructions(self.instance_path),
@@ -1330,7 +1371,9 @@ class OpenAILiveHandler(ConversationHandler):
                 if not await self._check_memory_snapshot():
                     return
                 backend = self._get_delegation_backend()
-                result = await backend.run(content, self._build_backend_context())
+                context = self._build_backend_context()
+                self._append_transcript_fragment("user", content, start_ms=None, end_ms=None)
+                result = await backend.run(content, context)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

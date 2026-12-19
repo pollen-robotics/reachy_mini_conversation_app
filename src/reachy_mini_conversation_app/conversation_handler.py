@@ -97,6 +97,11 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         return False
 
     @property
+    def supports_burst_audio_replay(self) -> bool:
+        """Return whether receive() can absorb a burst of pre-recorded post-wake audio faster than real time."""
+        return True
+
+    @property
     def playback_active(self) -> bool:
         """Return whether local playback is currently consuming provider output."""
         return self._playback_until > time.monotonic()

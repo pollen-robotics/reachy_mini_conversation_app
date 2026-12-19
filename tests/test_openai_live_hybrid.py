@@ -229,8 +229,14 @@ async def test_openai_live_handler_preserves_hybrid_privacy_and_reconnects(
 class _FakeWebRTCPeer(FakeSocket):
     """WebRTC peer fake with typed microphone acceptance."""
 
-    def push_audio(self, _pcm: object) -> bool:
+    def __init__(self) -> None:
+        """Record pushed audio frames."""
+        super().__init__()
+        self.pushed_audio: list[object] = []
+
+    def push_audio(self, pcm: object) -> bool:
         """Accept microphone audio packets."""
+        self.pushed_audio.append(pcm)
         return True
 
 
@@ -310,4 +316,79 @@ async def test_webrtc_idle_audio_allows_follow_up_window_close(monkeypatch: pyte
     assert await runtime.check_inactivity()
     assert runtime.mode is RuntimeMode.LOCAL_AMBIENT
     assert peer.closed
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_webrtc_activation_sends_text_immediately_without_blocking_mic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WebRTC sends the transcribed request on readiness without burst-replaying old audio or freezing mic frames."""
+    monkeypatch.setattr(config.config, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1.2")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "webrtc")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", False)
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VOICE", "lino")
+    monkeypatch.setattr(live_module.core_tools, "get_tool_specs", lambda: [])
+
+    peer = _FakeWebRTCPeer()
+    say_started = asyncio.Event()
+    release_say = asyncio.Event()
+    backend_tasks: list[str] = []
+
+    class SlowBackend(OpenAILiveDelegationBackend):
+        async def run(self, task_text: str, transcript_context: tuple[object, ...] = ()) -> str:
+            del transcript_context
+            backend_tasks.append(task_text)
+            say_started.set()
+            await release_say.wait()
+            return "today phrase"
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_webrtc_connect(
+        *,
+        api_key: str,
+        session: dict[str, object],
+        media: object,
+        on_audio: live_module.AudioCallback,
+        on_video_frame: Callable[[int], None],
+        media_allowed: Callable[[], bool],
+    ) -> _FakeWebRTCPeer:
+        del api_key, session, media, on_audio, on_video_frame, media_allowed
+        return peer
+
+    def build_handler() -> OpenAILiveHandler:
+        deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        handler = OpenAILiveHandler(
+            deps,
+            startup_voice="lino",
+            webrtc_connect=fake_webrtc_connect,
+            delegation_backend=SlowBackend(deps, client=FakeResponsesClient()),
+        )
+        handler.set_startup_greeting_enabled(False)
+        return handler
+
+    runtime = HybridRuntime(
+        build_handler,
+        ambient_buffer=AmbientAudioBuffer(max_seconds=2.0),
+        inactivity_timeout_s=60.0,
+        follow_up_window_s=15.0,
+    )
+    assert await runtime.activate("keyboard", addressed_text="cuál es la frase del día?")
+    peer.release_ready()
+    await asyncio.wait_for(say_started.wait(), 1.0)
+    assert backend_tasks == ["cuál es la frase del día?"]
+    active = runtime.active_handler
+    assert active is not None
+    assert not active.supports_burst_audio_replay
+
+    # Live mic frames must flow into WebRTC immediately while say() is still waiting on Luna.
+    live_frame = (24_000, np.full(480, 1000, dtype=np.int16))
+    await asyncio.wait_for(runtime.handle_frame(live_frame), 1.0)
+    assert len(peer.pushed_audio) == 1
+
+    release_say.set()
+    await wait_until(lambda: any(ev.get("type") == "session.commentary.append" for ev in peer.sent_events))
     await runtime.close()
