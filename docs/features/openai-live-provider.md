@@ -331,6 +331,10 @@ remote audio track ─→ 24 kHz PCM16 ─→ quiet-packet guard ─→ speaker,
   `camera_frames` (sharing the capture lock), so GPT-Live answers visual questions from the stream and
   keeps the `camera` tool for closer looks. Privacy on returns no frame at once; hybrid standby opens no
   peer connection and captures nothing.
+- **Silent RTP gating.** WebRTC delivers continuous 20 ms remote audio packets even during silence; packets
+  below `-50 dBFS` RMS are dropped after a 250 ms speech hangover so `LocalStream` and `HybridRuntime`
+  playback clocks expire cleanly and follow-up, music wind-down, addressee check, and inactivity close fire
+  normally. `tools_running` stays true while delegated Luna work is in flight.
 - **Speech eagerness.** `OPENAI_LIVE_SPEECH_EAGERNESS` (`low` | `medium` | `high`) sets how soon GPT-Live
   answers after a pause; unset leaves it to OpenAI.
 - **Costs.** Each session records one `conversation` entry with `session_audio_s` (billed from session

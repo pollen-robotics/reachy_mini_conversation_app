@@ -87,6 +87,8 @@ _MEMORY_CAPTURE_CLOSE_TIMEOUT_S: Final[float] = 2.0
 _MEMORY_REVIEW_CLOSE_TIMEOUT_S: Final[float] = 2.0
 # -50 dBFS RMS keeps quiet packets from extending the conversation.
 _OUTPUT_ACTIVITY_RMS_THRESHOLD: Final[float] = 104.0
+# Keep queueing quiet WebRTC packets briefly after speech so intra-word pauses never clip.
+_OUTPUT_SILENCE_HANGOVER_S: Final[float] = 0.25
 _FATAL_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
         "authentication_error",
@@ -300,6 +302,12 @@ class OpenAILiveHandler(ConversationHandler):
         self._barge_in_quiet_samples = 0
         self._barge_in_latched = False
         self._last_barge_in_output_at: float | None = None
+        self._output_tail_until: float = 0.0
+
+    @property
+    def tools_running(self) -> bool:
+        """Return whether delegated tool work is currently running."""
+        return bool(self._delegation_tasks or self._command_tasks)
 
     @staticmethod
     def _normalize_voice(voice: str | None) -> str:
@@ -728,11 +736,17 @@ class OpenAILiveHandler(ConversationHandler):
     def _handle_pcm_output(self, audio_data: NDArray[np.int16]) -> None:
         if not self._is_connected() or not audio_data.size:
             return
+        now = time.monotonic()
         rms = float(np.sqrt(np.mean(np.square(audio_data.astype(np.float32, copy=False)))))
         if rms >= _OUTPUT_ACTIVITY_RMS_THRESHOLD:
-            self._last_barge_in_output_at = time.monotonic()
+            self._last_barge_in_output_at = now
+            self._output_tail_until = now + _OUTPUT_SILENCE_HANGOVER_S
             self._mark_activity("assistant_audio_delta")
             self._mark_output_speaking(audio_data.size)
+        elif self._peer is not None and now > self._output_tail_until:
+            # WebRTC delivers a continuous 50 fps RTP stream even during silence; dropping idle
+            # packets keeps playback clocks from pinning follow-up, music wind-down, and addressee checks.
+            return
         self._queue_output((self.SAMPLE_RATE, audio_data))
 
     def _handle_transcript_delta(self, event: Mapping[str, object], *, role: Literal["user", "assistant"]) -> None:
@@ -1064,6 +1078,7 @@ class OpenAILiveHandler(ConversationHandler):
         self._barge_in_quiet_samples = 0
         self._barge_in_latched = False
         self._last_barge_in_output_at = None
+        self._output_tail_until = 0.0
         self._memory_invalidated = False
         self.deps.on_memory_forgotten = self._on_memory_forgotten
         self._session_closed.clear()
@@ -1257,6 +1272,7 @@ class OpenAILiveHandler(ConversationHandler):
                         and time.monotonic() - self._last_barge_in_output_at <= 1.0
                     ):
                         self._last_barge_in_output_at = None
+                        self._output_tail_until = 0.0
                         logger.info("Local microphone onset: clearing queued GPT Live playback")
                         self._clear_output_queue()
             else:

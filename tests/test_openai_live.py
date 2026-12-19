@@ -769,13 +769,19 @@ async def test_webrtc_media_delegation_and_usage(monkeypatch: pytest.MonkeyPatch
     options["on_audio"](quiet)
     assert not activity
     deps.movement_manager.set_speaking.assert_not_called()
+    assert handler.output_queue.empty()
     options["on_audio"](loud)
     assert activity == ["assistant_audio_delta"]
     deps.movement_manager.set_speaking.assert_called_once_with(True)
-    for expected in (quiet, loud):
+    clock.monotonic.return_value = 25.1
+    options["on_audio"](quiet)  # inside 250 ms speech hangover: kept so pauses don't clip
+    clock.monotonic.return_value = 25.5
+    options["on_audio"](quiet)  # past hangover: dropped so playback clock expires
+    for expected in (loud, quiet):
         rate, samples = handler.output_queue.get_nowait()
         assert rate == 24_000
         np.testing.assert_array_equal(samples, expected)
+    assert handler.output_queue.empty()
     peer.push({"type": "session.input_transcript.delta", "delta": "use a tool", "start_ms": 100, "end_ms": 160})
     peer.push(
         {"type": "session.delegation.created", "offset_ms": 180, "delegation": {"id": "test", "target": "client"}}

@@ -224,3 +224,90 @@ async def test_openai_live_handler_preserves_hybrid_privacy_and_reconnects(
     assert runtime.mode is RuntimeMode.LOCAL_AMBIENT
     assert sockets[1].closed
     assert clients[1].close_calls == 1
+
+
+class _FakeWebRTCPeer(FakeSocket):
+    """WebRTC peer fake with typed microphone acceptance."""
+
+    def push_audio(self, _pcm: object) -> bool:
+        """Accept microphone audio packets."""
+        return True
+
+
+@pytest.mark.asyncio
+async def test_webrtc_idle_audio_allows_follow_up_window_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Continuous silent WebRTC RTP packets must not keep HybridRuntime's playback clock pinned."""
+    monkeypatch.setattr(config.config, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1.2")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "webrtc")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", False)
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VOICE", "lino")
+    monkeypatch.setattr(live_module.core_tools, "get_tool_specs", lambda: [])
+
+    clock = FakeClock()
+    clock.value = 10.0
+    monkeypatch.setattr(live_module.time, "monotonic", clock)
+    peer = _FakeWebRTCPeer()
+    captured_on_audio: list[live_module.AudioCallback] = []
+
+    async def fake_webrtc_connect(
+        *,
+        api_key: str,
+        session: dict[str, object],
+        media: object,
+        on_audio: live_module.AudioCallback,
+        on_video_frame: Callable[[int], None],
+        media_allowed: Callable[[], bool],
+    ) -> _FakeWebRTCPeer:
+        del api_key, session, media, on_video_frame, media_allowed
+        captured_on_audio.append(on_audio)
+        return peer
+
+    def build_handler() -> OpenAILiveHandler:
+        handler = OpenAILiveHandler(
+            ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+            startup_voice="lino",
+            webrtc_connect=fake_webrtc_connect,
+            delegation_backend=OpenAILiveDelegationBackend(
+                ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+                client=FakeResponsesClient(),
+            ),
+        )
+        handler.set_startup_greeting_enabled(False)
+        return handler
+
+    runtime = HybridRuntime(
+        build_handler,
+        ambient_buffer=AmbientAudioBuffer(max_seconds=2.0),
+        clock=clock,
+        inactivity_timeout_s=60.0,
+        follow_up_window_s=15.0,
+    )
+    assert await runtime.activate("keyboard")
+    await wait_until(lambda: len(captured_on_audio) == 1)
+    peer.release_ready()
+    await wait_until(lambda: runtime.status.connected)
+
+    loud = np.full(480, 2000, dtype=np.int16)
+    silent = np.zeros(480, dtype=np.int16)
+    on_audio = captured_on_audio[0]
+    on_audio(loud)
+    emitted = await runtime.emit()
+    assert isinstance(emitted, tuple)
+    runtime.note_playback_queued(emitted[1].size / emitted[0])
+
+    # Simulate 20 seconds of continuous 50 fps silent WebRTC packets while LocalStream drains emit().
+    for _ in range(40):
+        clock.advance(0.5)
+        on_audio(silent)
+        handler = runtime.active_handler
+        assert handler is not None
+        while not handler.output_queue.empty():
+            chunk = handler.output_queue.get_nowait()
+            if isinstance(chunk, tuple):
+                runtime.note_playback_queued(chunk[1].size / chunk[0])
+
+    assert await runtime.check_inactivity()
+    assert runtime.mode is RuntimeMode.LOCAL_AMBIENT
+    assert peer.closed
+    await runtime.close()
