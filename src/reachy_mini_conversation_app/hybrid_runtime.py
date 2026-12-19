@@ -469,6 +469,8 @@ class HybridRuntime:
     _REQUEST_CLIP_START_S = 3.0
     _REQUEST_CLIP_SILENCE_S = 0.8
     _REQUEST_CLIP_MAX_S = 8.0
+    # Full-duplex WebRTC hands noisy-room speech over live rather than waiting 8 s for room silence.
+    _DUPLEX_REQUEST_CLIP_MAX_S = 3.5
     _REQUEST_CLIP_STT_TIMEOUT_S = 6.0
     # End the request clip early if sound shifts to a different room angle (another person talking nearby).
     _REQUEST_CLIP_SHIFT_MIN_SPEECH_S = 0.8
@@ -844,6 +846,8 @@ class HybridRuntime:
         self._postactivation_flush_task: asyncio.Task[None] | None = None
         self._activation_text_task: asyncio.Task[None] | None = None
         self._pending_activation_text: tuple[int, str] | None = None
+        self._pending_activation_cut_off = False
+        self._request_clip_max_s_override: tuple[int, float] | None = None
         self._audio_request_fallback_task: asyncio.Task[None] | None = None
         self._audio_request_fallback_text: tuple[int, str] | None = None
         self._postactivation_frames_dropped = 0
@@ -1740,6 +1744,9 @@ class HybridRuntime:
                 if reason != "awaited_answer" and self._cloud_gate is None:
                     # The name is confirmed: connect now, while the request is still said and transcribed.
                     prewarm = await self._start_prewarm(generation)
+                    if prewarm is not None and not prewarm.handler.supports_burst_audio_replay:
+                        with self._lifecycle_lock:
+                            self._request_clip_max_s_override = (generation, self._DUPLEX_REQUEST_CLIP_MAX_S)
                 await self._settle_local_transcript()
                 wake_text = self._segment_text(wake_segment_sequence)
                 wake_word_found = _WAKE_WORD_TRANSCRIPT_PATTERN.search(wake_text) is not None
@@ -1999,6 +2006,9 @@ class HybridRuntime:
                     self._pending_activation_text = (
                         (generation, addressed_text) if addressed_text and not use_audio_request else None
                     )
+                    self._pending_activation_cut_off = bool(
+                        addressed_text and not use_audio_request and self._request_clip_cut_off
+                    )
                     self._audio_request_fallback_text = (
                         (generation, addressed_text) if addressed_text and use_audio_request else None
                     )
@@ -2203,7 +2213,14 @@ class HybridRuntime:
                 else:
                     shift_started_at = None
                     shift_frame_index = None
-            if now - speech_started_at > self._REQUEST_CLIP_MAX_S:
+            max_clip_s = self._REQUEST_CLIP_MAX_S
+            with self._lifecycle_lock:
+                if (
+                    self._request_clip_max_s_override is not None
+                    and self._request_clip_max_s_override[0] == generation
+                ):
+                    max_clip_s = self._request_clip_max_s_override[1]
+            if now - speech_started_at > max_clip_s:
                 self._request_clip_cut_off = True
                 break
         frames = self._request_clip_frames()
@@ -3598,11 +3615,17 @@ class HybridRuntime:
                     if self._is_current_handler(handler, generation):
                         await self._flush_postactivation_locked(handler, generation)
             else:
-                # Full-duplex WebRTC runs say() over the backend/control channel without stalling live mic RTP.
+                # Full-duplex WebRTC runs say()/seed_live_utterance() without stalling live mic RTP.
                 if not self._is_current_handler(handler, generation):
                     return
+                with self._lifecycle_lock:
+                    cut_off = self._pending_activation_cut_off
+                    self._pending_activation_cut_off = False
                 try:
-                    await handler.say(text)
+                    if cut_off:
+                        await handler.seed_live_utterance(text)
+                    else:
+                        await handler.say(text)
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:

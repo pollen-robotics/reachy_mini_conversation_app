@@ -877,3 +877,55 @@ async def test_gpt_live_1_websocket_omits_speech_eagerness(monkeypatch: pytest.M
         assert "speech_eagerness" not in session
     finally:
         await _stop(handler, startup)
+
+
+@pytest.mark.asyncio
+async def test_webrtc_prewarm_holds_media_until_release_and_seeds_noisy_utterance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prewarmed WebRTC connects early, fences media until release, then supports noisy-room live seeding."""
+    monkeypatch.setattr(config.config, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1.2")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "webrtc")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", False)
+    monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [])
+    peer = FakePeer()
+    connect = AsyncMock(return_value=peer)
+    backend = FakeBackend("phrase answer")
+    handler = OpenAILiveHandler(_deps(), startup_voice="lino", webrtc_connect=connect, delegation_backend=backend)
+    handler.set_startup_greeting_enabled(False)
+    conn_events: list[bool] = []
+    handler.set_connection_observer(conn_events.append)
+    handler.hold_context()
+
+    startup = asyncio.create_task(handler.start_up())
+    await _wait_until(lambda: handler.connection is peer)
+    peer.push({"type": "session.started"})
+    await _wait_until(lambda: handler._session_ready)
+
+    # Still held: media must stay fenced and connection observer must not have fired yet.
+    assert not handler._is_connected()
+    assert conn_events == []
+    assert not connect.await_args.kwargs["media_allowed"]()
+
+    handler.set_initial_context("room context before wake")
+    handler.release_context()
+    await _wait_until(handler._is_connected)
+    assert conn_events == [True]
+    assert connect.await_args.kwargs["media_allowed"]()
+    assert any(
+        ev.get("type") == "session.instructions.append" and "room context before wake" in str(ev.get("content"))
+        for ev in peer.sent
+    )
+
+    # Noisy-room handover seeds GPT-Live and records a user transcript so immediate delegation succeeds.
+    await handler.seed_live_utterance("¿cuál es la frase del día? ruido de fondo")
+    assert any(
+        ev.get("type") == "session.commentary.append" and "frase del día" in str(ev.get("content")) for ev in peer.sent
+    )
+    peer.push(
+        {"type": "session.delegation.created", "offset_ms": 500, "delegation": {"id": "noisy-1", "target": "client"}}
+    )
+    await _wait_until(lambda: any(ev.get("delegation_id") == "noisy-1" for ev in peer.sent))
+    assert backend.calls and "frase del día" in backend.calls[0][0]
+    await _stop(handler, startup)

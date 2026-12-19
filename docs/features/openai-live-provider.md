@@ -336,6 +336,12 @@ remote audio track ─→ 24 kHz PCM16 ─→ quiet-packet guard ─→ speaker,
   below `-50 dBFS` RMS are dropped after a 250 ms speech hangover so `LocalStream` and `HybridRuntime`
   playback clocks expire cleanly and follow-up, music wind-down, addressee check, and inactivity close fire
   normally. `tools_running` stays true while delegated Luna work is in flight.
+- **Pre-connect & noisy-room handover.** `OpenAILiveHandler` implements `hold_context()` / `release_context()`
+  so `HybridRuntime` starts the WebRTC handshake as soon as the wake name is confirmed (fencing all audio/video
+  until release; unused quick-command prewarms still incur OpenAI's 15 s WebRTC minimum, ~$0.0125). In a noisy
+  room where local VAD never sees silence, full-duplex WebRTC caps the request clip at 3.5 s (vs 8 s) and
+  hands the opening transcript to GPT-Live via `seed_live_utterance()` while streaming live mic audio so
+  GPT-Live can fire a tool in the background or keep listening for the rest of the sentence.
 - **Speech eagerness.** `OPENAI_LIVE_SPEECH_EAGERNESS` (`low` | `medium` | `high`) sets how soon GPT-Live
   answers after a pause; unset leaves it to OpenAI.
 - **Costs.** Each session records one `conversation` entry with `session_audio_s` (billed from session

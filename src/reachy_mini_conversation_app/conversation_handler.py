@@ -101,6 +101,10 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         """Return whether receive() can absorb a burst of pre-recorded post-wake audio faster than real time."""
         return True
 
+    async def seed_live_utterance(self, text: str) -> None:
+        """Deliver a noisy-room opening transcript to a full-duplex session without blocking live speech."""
+        await self.say(text)
+
     @property
     def playback_active(self) -> bool:
         """Return whether local playback is currently consuming provider output."""

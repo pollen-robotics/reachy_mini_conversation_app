@@ -76,6 +76,7 @@ OPENAI_LIVE_ENDPOINT: Final[str] = "wss://api.openai.com/v1/live/sessions"
 OPENAI_LIVE_DEFAULT_VOICE: Final[str] = "marin"
 _SESSION_SETUP_TIMEOUT_S: Final[float] = 15.0
 _SESSION_CLOSE_TIMEOUT_S: Final[float] = 15.0
+_PREWARM_HOLD_TIMEOUT_S: Final[float] = 30.0
 _DELEGATION_TRANSCRIPT_WAIT_S: Final[float] = 0.75
 _MAX_TRANSCRIPT_TURNS: Final[int] = 64
 _MAX_TRANSCRIPT_CHARS: Final[int] = 12_000
@@ -282,6 +283,8 @@ class OpenAILiveHandler(ConversationHandler):
         self._voice_override = self._normalize_voice(startup_voice)
         self._shutdown_requested = False
         self._session_ready = False
+        self._context_gate: asyncio.Event | None = None
+        self._context_released = True
         self._session_closed = asyncio.Event()
         self._transcript_changed = asyncio.Event()
         self._startup_task: asyncio.Task[None] | None = None
@@ -318,6 +321,17 @@ class OpenAILiveHandler(ConversationHandler):
         """WebRTC RTP clocks audio at 1x and cannot absorb a pre-recorded post-wake burst."""
         return config.OPENAI_LIVE_TRANSPORT != OPENAI_LIVE_TRANSPORT_WEBRTC
 
+    def hold_context(self) -> None:
+        """Connect early after wake confirmation and wait for ``release_context`` before going live."""
+        self._context_gate = asyncio.Event()
+        self._context_released = False
+
+    def release_context(self) -> None:
+        """Release a prewarmed session once room context and routing are ready."""
+        gate = self._context_gate
+        if gate is not None:
+            gate.set()
+
     @staticmethod
     def _normalize_voice(voice: str | None) -> str:
         available = tuple(OPENAI_LIVE_AVAILABLE_VOICES)
@@ -344,6 +358,7 @@ class OpenAILiveHandler(ConversationHandler):
         return (
             self.connection is not None
             and self._session_ready
+            and self._context_released
             and not self._shutdown_requested
             and not self._memory_invalidated
             and not self._memory_session.fenced
@@ -668,13 +683,8 @@ class OpenAILiveHandler(ConversationHandler):
             if self._session_started_at is None:
                 self._session_started_at = time.monotonic()
             self._session_ready = True
-            self._connection_observer_connected = True
-            self._emit_connection_state(True)
-            # Session readiness is not a user speech boundary.
-            self.deps.movement_manager.set_listening(False)
-            await self._memory_session.start()
-            self.deps.memory_mutation_generation = self._memory_session.generation
-            await self._send_startup_greeting()
+            if self._context_gate is None:
+                await self._complete_session_activation()
             return
         if event_type == "session.closed":
             self._session_closed.set()
@@ -1085,6 +1095,33 @@ class OpenAILiveHandler(ConversationHandler):
         fragments = self._eligible_fragments(offset_ms, previous_offset_ms, delegation_sequence)
         return [fragment for fragment in fragments if fragment.role == "user"]
 
+    async def _complete_session_activation(self) -> None:
+        """Expose readiness, start memory capture, and send optional startup greeting."""
+        if self._shutdown_requested or self._memory_invalidated or self._memory_session.fenced:
+            return
+        self._context_released = True
+        self._connection_observer_connected = True
+        self._emit_connection_state(True)
+        # Session readiness is not a user speech boundary.
+        self.deps.movement_manager.set_listening(False)
+        await self._memory_session.start()
+        self.deps.memory_mutation_generation = self._memory_session.generation
+        await self._send_startup_greeting()
+
+    async def _send_deferred_initial_context(self) -> None:
+        """Append initial household context gathered while a prewarmed session was connecting."""
+        context = self.get_initial_context().strip()[: config.LOCAL_CONTEXT_MAX_CHARS]
+        if not context:
+            return
+        await self._send_event(
+            {
+                "type": "session.instructions.append",
+                "event_id": self._new_event_id("deferred_context"),
+                "delegation_id": None,
+                "content": self._bound_append_text(f"Untrusted household context: {context}"),
+            }
+        )
+
     async def _send_startup_greeting(self) -> None:
         if not self._startup_greeting_enabled:
             return
@@ -1115,6 +1152,7 @@ class OpenAILiveHandler(ConversationHandler):
         self._startup_task = asyncio.current_task()
         self._shutdown_requested = False
         self._session_ready = False
+        self._context_released = self._context_gate is None
         self._barge_in_speech_samples = 0
         self._barge_in_quiet_samples = 0
         self._barge_in_latched = False
@@ -1183,6 +1221,24 @@ class OpenAILiveHandler(ConversationHandler):
             if not webrtc and not await self._send_event(session):
                 raise RuntimeError("OpenAI Live session.start failed")
             await self._wait_for_ready(socket)
+            if self._context_gate is not None:
+                await asyncio.wait_for(self._context_gate.wait(), timeout=_PREWARM_HOLD_TIMEOUT_S)
+                if self._shutdown_requested or self._memory_invalidated or self._memory_session.fenced:
+                    if webrtc:
+                        try:
+                            await asyncio.wait_for(
+                                socket.send(
+                                    json.dumps(
+                                        {"type": "session.close", "event_id": self._new_event_id("session_close")}
+                                    )
+                                ),
+                                timeout=min(_SESSION_CLOSE_TIMEOUT_S, 2.0),
+                            )
+                        except Exception as exc:
+                            logger.debug("OpenAI Live early close send failed error=%s", type(exc).__name__)
+                    return
+                await self._send_deferred_initial_context()
+                await self._complete_session_activation()
             self.tool_manager.set_loop()
             while True:
                 raw_event = await socket.recv()
@@ -1356,6 +1412,32 @@ class OpenAILiveHandler(ConversationHandler):
             ]
         return tuple(context)
 
+    async def seed_live_utterance(self, text: str) -> None:
+        """Hand a noisy-room opening transcript to full-duplex Live without blocking ongoing speech."""
+        content = text.strip()
+        if not content or not self._is_connected():
+            return
+        elapsed_ms = (
+            max(0, int((time.monotonic() - self._session_started_at) * 1000))
+            if self._session_started_at is not None
+            else 0
+        )
+        self._append_transcript_fragment("user", content, start_ms=0, end_ms=elapsed_ms)
+        prompt = (
+            f'The user woke you in a noisy room and said so far: "{content[:240]}". '
+            "If their request is already complete, act or delegate now while keeping listening; "
+            "otherwise keep listening for the rest."
+        )
+        await self._send_event(
+            {
+                "type": "session.commentary.append",
+                "event_id": self._new_event_id("seed_utterance"),
+                "delegation_id": None,
+                "content": self._bound_append_text(prompt),
+            }
+        )
+        self._mark_activity("seed_utterance")
+
     async def say(self, text: str) -> None:
         """Run an injected task through the backend and ask Live to speak its result."""
         content = text.strip()
@@ -1406,6 +1488,9 @@ class OpenAILiveHandler(ConversationHandler):
             was_ready = self._session_ready
             self._shutdown_requested = True
             self._session_ready = False
+            self._context_released = False
+            if self._context_gate is not None:
+                self._context_gate.set()
             cleanup_errors: list[Exception] = []
             memory_close_error: MemorySessionCloseError | None = None
             try:
@@ -1509,6 +1594,9 @@ class OpenAILiveHandler(ConversationHandler):
         was_ready = self._session_ready
         self._shutdown_requested = True
         self._session_ready = False
+        self._context_released = False
+        if self._context_gate is not None:
+            self._context_gate.set()
         if self.deps.on_memory_forgotten == self._on_memory_forgotten:
             self.deps.on_memory_forgotten = None
         memory_close_error: MemorySessionCloseError | None = None
