@@ -724,6 +724,7 @@ async def test_webrtc_media_delegation_and_usage(monkeypatch: pytest.MonkeyPatch
     clock = MagicMock()
     clock.monotonic.return_value = 10.0
     monkeypatch.setattr(openai_live, "time", clock)
+    monkeypatch.setattr(openai_live, "_DELEGATION_TRANSCRIPT_WAIT_S", 0.01)
     peer = FakePeer()
     connect = AsyncMock(return_value=peer)
     backend = FakeBackend()
@@ -811,6 +812,7 @@ async def test_webrtc_without_camera_or_ready_event(
     monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", enabled)
     monkeypatch.setattr(config.config, "OPENAI_LIVE_SPEECH_EAGERNESS", None)
     monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(openai_live, "_DELEGATION_TRANSCRIPT_WAIT_S", 0.01)
     peer = FakePeer()
     peer.push({"type": "session.closed"})
     connect = AsyncMock(return_value=peer)
@@ -840,6 +842,7 @@ async def test_shutdown_during_webrtc_connect_closes_peer_promptly(monkeypatch: 
     monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [])
     connect_started = asyncio.Event()
     release_connect = asyncio.Event()
+    monkeypatch.setattr(openai_live, "_DELEGATION_TRANSCRIPT_WAIT_S", 0.01)
     peer = FakePeer()
 
     async def slow_connect(**_kwargs: object) -> FakePeer:
@@ -889,6 +892,7 @@ async def test_webrtc_prewarm_holds_media_until_release_and_seeds_noisy_utteranc
     monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "webrtc")
     monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", False)
     monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(openai_live, "_DELEGATION_TRANSCRIPT_WAIT_S", 0.01)
     peer = FakePeer()
     connect = AsyncMock(return_value=peer)
     backend = FakeBackend("phrase answer")
@@ -926,6 +930,50 @@ async def test_webrtc_prewarm_holds_media_until_release_and_seeds_noisy_utteranc
     peer.push(
         {"type": "session.delegation.created", "offset_ms": 500, "delegation": {"id": "noisy-1", "target": "client"}}
     )
-    await _wait_until(lambda: any(ev.get("delegation_id") == "noisy-1" for ev in peer.sent))
+    await _wait_until(
+        lambda: any(
+            ev.get("type") == "session.commentary.append" and ev.get("delegation_id") == "noisy-1" for ev in peer.sent
+        )
+    )
     assert backend.calls and "frase del día" in backend.calls[0][0]
+    thinking = [ev for ev in peer.sent if ev.get("type") == "session.thinking.append"]
+    assert any(ev.get("delegation_id") == "noisy-1" and ev.get("content") == "" for ev in thinking)
+    assert any(
+        ev.get("delegation_id") == "noisy-1" and "Completed: phrase answer" in str(ev.get("content"))
+        for ev in thinking
+    )
+
+    # A stray follow-up delegation with no new user speech gets quiet thinking (never spoken error commentary).
+    peer.push(
+        {"type": "session.delegation.created", "offset_ms": 900, "delegation": {"id": "stray-2", "target": "client"}}
+    )
+    for _ in range(50):
+        if any(
+            ev.get("type") == "session.thinking.append"
+            and ev.get("delegation_id") == "stray-2"
+            and "already completed" in str(ev.get("content"))
+            for ev in peer.sent
+        ):
+            break
+        await asyncio.sleep(0.01)
+    assert any(
+        ev.get("type") == "session.thinking.append"
+        and ev.get("delegation_id") == "stray-2"
+        and "already completed" in str(ev.get("content"))
+        for ev in peer.sent
+    )
+    assert not any(
+        ev.get("type") == "session.commentary.append" and ev.get("delegation_id") == "stray-2" for ev in peer.sent
+    )
+
+    # A subsequent real delegation sees the completed outcome in backend context so Luna won't re-run it.
+    peer.push(
+        {"type": "session.input_transcript.delta", "delta": "now check weather", "start_ms": 1200, "end_ms": 1400}
+    )
+    peer.push(
+        {"type": "session.delegation.created", "offset_ms": 1500, "delegation": {"id": "real-3", "target": "client"}}
+    )
+    await _wait_until(lambda: len(backend.calls) == 2)
+    _, second_context = backend.calls[1]
+    assert any("Completed backend action" in turn.text and "phrase answer" in turn.text for turn in second_context)
     await _stop(handler, startup)

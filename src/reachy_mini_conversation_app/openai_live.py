@@ -119,7 +119,8 @@ _LIVE_DELEGATION_POLICY: Final[str] = (
     "Backend tools: web search and the enabled application tools listed below.\n"
     "Delegate to backend when: the request needs current information, web search, a tool, or an external action.\n"
     "Do not delegate when: the user is making casual conversation or the request needs a capability not listed below.\n"
-    "Delegate before giving an answer that depends on an action or current result. Do not guess backend results. Delegate corrections as updated requests."
+    "Delegate before giving an answer that depends on an action or current result. Do not guess backend results. Delegate corrections as updated requests.\n"
+    "Once the backend confirms a completed result in thinking or commentary, treat that action as done and do not delegate the same request again unless the user explicitly asks again."
 )
 
 
@@ -300,6 +301,7 @@ class OpenAILiveHandler(ConversationHandler):
         self._transcript_fragments: deque[_TranscriptFragment] = deque(maxlen=_MAX_TRANSCRIPT_TURNS)
         self._transcript_chars = 0
         self._transcript_sequence = 0
+        self._recent_outcomes: deque[str] = deque(maxlen=6)
         self._resampler = _StreamingResampler(self.SAMPLE_RATE)
         self._output_pending_byte = b""
         self._speaking_reset_task: asyncio.Task[None] | None = None
@@ -408,6 +410,7 @@ class OpenAILiveHandler(ConversationHandler):
         self._transcript_fragments.clear()
         self._transcript_chars = 0
         self._transcript_sequence = 0
+        self._recent_outcomes.clear()
         self._transcript_changed.clear()
         self._delegation_ids.clear()
         self._delegation_id_set.clear()
@@ -881,6 +884,7 @@ class OpenAILiveHandler(ConversationHandler):
     ) -> None:
         try:
             async with self._delegation_semaphore:
+                await self._send_delegation_thinking(delegation_id, "")
                 task_text, transcript_context = await self._delegation_context(
                     offset_ms,
                     previous_offset_ms,
@@ -888,10 +892,12 @@ class OpenAILiveHandler(ConversationHandler):
                 )
                 if not task_text:
                     logger.warning("Skipping client delegation because no user transcript arrived")
-                    await self._send_delegation_commentary(
-                        delegation_id,
-                        "I couldn't identify the request from the available transcript.",
+                    note = (
+                        "No new user request arrived; the previous backend action already completed. Do not retry."
+                        if self._recent_outcomes
+                        else "No clear new user request to act on; wait for the user."
                     )
+                    await self._send_delegation_thinking(delegation_id, note)
                     return
                 if not await self._check_memory_snapshot():
                     return
@@ -899,13 +905,16 @@ class OpenAILiveHandler(ConversationHandler):
                 result = await backend.run(task_text, transcript_context)
                 if not await self._check_memory_snapshot():
                     return
-                if not result.strip():
+                cleaned = result.strip()
+                if not cleaned:
                     logger.warning("Client delegation returned no spoken context")
                     await self._send_delegation_commentary(delegation_id, "I couldn't complete that request.")
                     return
                 if not self._is_connected():
                     return
-                await self._send_delegation_commentary(delegation_id, result.strip())
+                self._record_completed_outcome(task_text, cleaned)
+                await self._send_delegation_thinking(delegation_id, f"Completed: {cleaned}")
+                await self._send_delegation_commentary(delegation_id, cleaned)
                 self._mark_activity("delegation_result")
         except asyncio.CancelledError:
             raise
@@ -913,6 +922,22 @@ class OpenAILiveHandler(ConversationHandler):
             logger.warning("Client delegation failed id=%s error=%s", delegation_id, type(exc).__name__)
             if self._is_connected():
                 await self._send_delegation_commentary(delegation_id, "I couldn't complete that request.")
+
+    def _record_completed_outcome(self, request_text: str, result_text: str) -> None:
+        summary = f"Completed backend action for '{request_text[:120]}': {result_text[:240]}"
+        self._recent_outcomes.append(summary)
+
+    async def _send_delegation_thinking(self, delegation_id: str | None, content: str) -> None:
+        if not self._is_connected():
+            return
+        await self._send_event(
+            {
+                "type": "session.thinking.append",
+                "event_id": self._new_event_id("delegation_thinking"),
+                "delegation_id": delegation_id,
+                "content": self._bound_append_text(content) if content else "",
+            }
+        )
 
     async def _send_delegation_commentary(self, delegation_id: str, content: str) -> None:
         if not self._is_connected():
@@ -980,7 +1005,7 @@ class OpenAILiveHandler(ConversationHandler):
         task_fragments = self._latest_user_group(user_fragments)
         task_text = "".join(fragment.text for fragment in task_fragments).strip()
         history = self._group_transcript_fragments(self._eligible_fragments(offset_ms))
-        context_turns = history[-_MAX_CONTEXT_TURNS:]
+        context_turns = self._with_recent_outcomes(history[-_MAX_CONTEXT_TURNS:])
         initial_context = self.get_initial_context().strip()
         if initial_context:
             context_turns = [
@@ -992,6 +1017,14 @@ class OpenAILiveHandler(ConversationHandler):
             ]
         context = tuple(context_turns)
         return task_text, context
+
+    def _with_recent_outcomes(self, turns: list[TranscriptTurn]) -> list[TranscriptTurn]:
+        if not self._recent_outcomes:
+            return turns
+        summary = self._bound_context_text(
+            "Recent completed backend actions (do not repeat unless asked again): " + " | ".join(self._recent_outcomes)
+        )
+        return [*turns[-(_MAX_CONTEXT_TURNS - 1) :], TranscriptTurn("assistant", summary)]
 
     def _has_current_user_transcript(
         self,
@@ -1400,7 +1433,9 @@ class OpenAILiveHandler(ConversationHandler):
         self._memory_session.invalidate()
 
     def _build_backend_context(self) -> tuple[TranscriptTurn, ...]:
-        context = self._group_transcript_fragments(self._eligible_fragments(None))[-_MAX_CONTEXT_TURNS:]
+        context = self._with_recent_outcomes(
+            self._group_transcript_fragments(self._eligible_fragments(None))[-_MAX_CONTEXT_TURNS:]
+        )
         initial_context = self.get_initial_context().strip()
         if initial_context:
             context = [
@@ -1465,12 +1500,16 @@ class OpenAILiveHandler(ConversationHandler):
                 return
             if not self._is_connected():
                 return
+            cleaned = result.strip() or "I couldn't complete that request."
+            if result.strip():
+                self._record_completed_outcome(content, cleaned)
+                await self._send_delegation_thinking(None, f"Completed: {cleaned}")
             await self._send_event(
                 {
                     "type": "session.commentary.append",
                     "event_id": self._new_event_id("say"),
                     "delegation_id": None,
-                    "content": self._bound_append_text(result.strip() or "I couldn't complete that request."),
+                    "content": self._bound_append_text(cleaned),
                 }
             )
             self._mark_activity("say")

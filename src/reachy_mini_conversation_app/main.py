@@ -417,7 +417,7 @@ def _build_games(deps: Any, runtime: Any, movement: Any, robot: Any, calls: Any)
         games["detectives"] = lambda: Detectives(detectives)
     games.update(_story_games(game_data))
     host = GameHost(services, games, StoryLimit(game_data / "stories-told.json"))
-    runtime.set_cloud_gate(host.addressed)
+    runtime.set_cloud_gate(host.addressed, active=lambda: host.active)
     runtime.set_announcement_hold(host.holding)
     log.info("Games enabled: %s", ", ".join(games) or "none (no camera, no Big Brain clue bank)")
     return host
@@ -1352,7 +1352,11 @@ def run(
                     return reply
                 return await game_gate(text) if game_gate is not None else None
 
-            hybrid_runtime.set_cloud_gate(cloud_gate)
+            games_host = deps.games
+            hybrid_runtime.set_cloud_gate(
+                cloud_gate,
+                active=lambda: writing_gate.active or (games_host is not None and games_host.active),
+            )
             hybrid_runtime.set_context_note(writing_gate.context_note)
         if deps.maribel is not None:
             from reachy_mini_conversation_app.maribel import MaribelReply

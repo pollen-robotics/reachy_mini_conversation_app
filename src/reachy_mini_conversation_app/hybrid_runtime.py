@@ -799,6 +799,7 @@ class HybridRuntime:
         # Answers, instead of the conversation, a wake that no quick command took (a game in progress); its
         # reply is None when the conversation should open after all.
         self._cloud_gate: QuickCommandHandler | None = None
+        self._cloud_gate_is_active: Callable[[], bool] | None = None
         # A note on what is going on that the conversation should know (the word being written), or "".
         self._context_note: Callable[[], str] | None = None
         # While it returns True (a game is playing), announcements other than the game's own wait.
@@ -1184,9 +1185,20 @@ class HybridRuntime:
         with self._lifecycle_lock:
             return self._owner_loop
 
-    def set_cloud_gate(self, gate: QuickCommandHandler | None) -> None:
+    def set_cloud_gate(
+        self,
+        gate: QuickCommandHandler | None,
+        *,
+        active: Callable[[], bool] | None = None,
+    ) -> None:
         """Offer every wake that would open the conversation to ``gate`` first; a reply keeps it closed."""
         self._cloud_gate = gate
+        self._cloud_gate_is_active = active
+
+    def _cloud_gate_active(self) -> bool:
+        if self._cloud_gate is None:
+            return False
+        return True if self._cloud_gate_is_active is None else bool(self._cloud_gate_is_active())
 
     def set_context_note(self, note: Callable[[], str] | None) -> None:
         """Add ``note()`` (when not empty) to each conversation's opening context."""
@@ -1741,7 +1753,7 @@ class HybridRuntime:
             name_in_request = False  # the name in the fast transcript or the request clip
             if reason in _LISTENING_WAKES and self._context_processor is not None:
                 quick_text = ""
-                if reason != "awaited_answer" and self._cloud_gate is None:
+                if reason != "awaited_answer" and not self._cloud_gate_active():
                     # The name is confirmed: connect now, while the request is still said and transcribed.
                     prewarm = await self._start_prewarm(generation)
                     if prewarm is not None and not prewarm.handler.supports_burst_audio_replay:
