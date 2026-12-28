@@ -142,6 +142,19 @@ def offer_answer(text: str, offered: Sequence[str], playing: str, stories: Seque
     return offered[0]
 
 
+def settles_again(text: str, playing: str) -> bool:
+    """Whether ``text`` answers "¿Otro cuento?" clearly: a story, a yes, "otra vez" or a no."""
+    return again_answer(text, playing) is not None or _first_at(normalize(text), _AGAIN_NO) is not None
+
+
+def settles_offer(text: str) -> bool:
+    """Whether ``text`` answers "¿A o B?" clearly: a story, the first or second, "otra vez" or a no."""
+    said = normalize(text)
+    return named_story(said) is not None or any(
+        _first_at(said, cues) is not None for cues in (_FIRST, _SECOND, _AGAIN_SAME, _AGAIN_NO)
+    )
+
+
 def stories_to_offer(playing: str, rng: random.Random, stories: Sequence[str] = STORIES) -> list[str]:
     """Return two stories other than ``playing``: the ones told least lately here (never told first)."""
     others = [key for key in stories if key != playing]
@@ -362,10 +375,12 @@ class StoryGame(Game):
         language = context.language
         hints = [word for option in step.options for word in option.words.get(language, ())]
         context.services.hint_answers(hints)
+        context.services.clear_answers(lambda text: picked(text, step.options, language) is not None)
         try:
             heard = await self._ask(context, step.lines["ask"], CHOICE_LISTEN_S, cloud=True)
         finally:
             context.services.hint_answers([])
+            context.services.clear_answers(None)
         option = picked(heard, step.options, language)
         if option is not None:
             context.played()
@@ -402,10 +417,12 @@ class StoryGame(Game):
         context.services.hint_answers(
             [name for key in STORIES if key in GAMES for name in GAMES[key].spoken.get(context.language, ())]
         )
+        context.services.clear_answers(lambda text: settles_again(text, self._story.key))
         try:
             heard = await self._ask(context, ask, AGAIN_LISTEN_S, cloud=True, common=True)
         finally:
             context.services.hint_answers([])
+            context.services.clear_answers(None)
         following = again_answer(heard or "", self._story.key)
         if following == OFFER:
             following = await self._offer(context)
@@ -457,10 +474,12 @@ class StoryGame(Game):
         context.services.hint_answers(
             [name for key in STORIES if key in GAMES for name in GAMES[key].spoken.get(context.language, ())]
         )
+        context.services.clear_answers(settles_offer)
         try:
             heard = await self._ask(context, second, AGAIN_LISTEN_S, cloud=True, common=True)
         finally:
             context.services.hint_answers([])
+            context.services.clear_answers(None)
         return offer_answer(heard or "", offered, self._story.key, STORIES)
 
     # Audio ---------------------------------------------------------------------------------------

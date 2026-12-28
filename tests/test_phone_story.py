@@ -12,7 +12,14 @@ from PIL import Image
 
 from reachy_mini_conversation_app import phone_story
 from reachy_mini_conversation_app.games.base import Game, GameContext
-from reachy_mini_conversation_app.phone_story import JOINED, PhoneStory, AudioStream, PhoneStories, joined_in
+from reachy_mini_conversation_app.phone_story import (
+    JOINED,
+    PhoneStory,
+    AudioStream,
+    PhoneStories,
+    joined_in,
+    answered_by,
+)
 from reachy_mini_conversation_app.games.catalog import GameInfo
 from reachy_mini_conversation_app.games.big_brain_audio import RATE
 
@@ -285,10 +292,10 @@ async def test_the_stream_places_lines_in_order_with_silence_between_and_stops_w
         assert asyncio.get_running_loop().time() < deadline, "the stream did not reach the second line"
         await asyncio.sleep(0.05)
     samples = np.frombuffer(b"".join(pieces), dtype="<i2")
-    start = int((first - 0.5) * RATE)
+    start = round((first - 0.5) * RATE)
     assert np.all(samples[:start] == 0)
     assert np.all(samples[start : start + RATE // 2] == 1000)
-    assert np.all(samples[start + RATE // 2 : int(second * RATE)] == 2000)
+    assert np.all(samples[start + RATE // 2 : round(second * RATE)] == 2000)
     stream.paused = True
     await asyncio.sleep(0.3)  # what was written before the pause comes through
     held = sum(map(len, pieces))
@@ -308,3 +315,63 @@ async def test_without_an_encoder_the_phone_is_told_why() -> None:
     session = PhoneStories({"a": lambda: _Story("a")}, encoder=("/no/such/encoder",)).session(send)
     await asyncio.wait_for(session.tell("a", "es"), 5.0)
     assert json.loads(messages[-1]) == {"error": "Stories on the phone need ffmpeg on the Mac mini."}
+
+
+def test_the_kids_are_done_only_after_a_noise_and_then_quiet() -> None:
+    """Hum, a noise still going, a pause too short, or the question's own echo at the start do not end listening."""
+    car = _car(roar=True)  # the roar is from 2 s to 3 s
+    assert answered_by(_car(roar=False), RATE) is None
+    assert answered_by(car[: int(2.8 * RATE)], RATE) is None
+    assert answered_by(car[: int(3.7 * RATE)], RATE) is None
+    assert answered_by(car[: int(4.1 * RATE)], RATE) is not None
+    echo = _noise(3.0, -35.0)
+    echo[: int(0.4 * RATE)] += _noise(0.4, -12.0, seed=3)
+    assert answered_by(echo, RATE) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cloud", "said", "early"), [(False, "", True), (True, "la roja", True), (True, "mmm", False)]
+)
+async def test_listening_ends_once_the_kids_have_answered(
+    passthrough_encoder: tuple[str, ...], cloud: bool, said: str, early: bool
+) -> None:
+    """A roar, or a choice Scribe hears clearly, stops the phone early; a muddle is heard to the end of the window."""
+    answers: list[str] = []
+    messages: list[dict[str, Any]] = []
+
+    class Asking(Game):
+        info = _info("q")
+
+        async def play(self, context: GameContext) -> None:
+            services = context.services
+            assert services.say_audio is not None
+            services.clear_answers((lambda text: "roja" in text) if cloud else None)
+            done = asyncio.Event()
+
+            async def answer(text: str) -> None:
+                answers.append(text)
+                done.set()
+
+            tone = np.full(RATE // 10, 1000, dtype=np.int16)
+            await services.say_audio(RATE, tone, "¿?", "es", answer, listen_s=1.0, cloud=cloud)
+            await done.wait()
+
+    async def scribe(audio: Any, hints: Sequence[str]) -> str:
+        return said
+
+    async def send(message: str | bytes) -> None:
+        if isinstance(message, bytes):
+            return
+        payload = json.loads(message)
+        messages.append(payload)
+        if "clip" in payload:
+            session.received(json.dumps({"played": payload["clip"]}))
+            session.received(_car(roar=True)[: int(4.5 * RATE)].astype("<i2").tobytes())
+            if not early:
+                asyncio.get_running_loop().call_later(0.6, session.received, json.dumps({"heard": payload["clip"]}))
+
+    session = PhoneStories({"q": Asking}, encoder=passthrough_encoder, cloud=scribe).session(send)
+    await asyncio.wait_for(session.tell("q", "es"), 5.0)
+    assert answers == [said if cloud else JOINED]
+    assert any("enough" in message for message in messages) is early

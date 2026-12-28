@@ -89,6 +89,8 @@ class GameServices:
     # The words the game's spoken answers are likely to be (its board's answers, its names), so the speech model
     # leans toward them; the host clears them when the game ends.
     hint_answers: Callable[[list[str]], None] = lambda words: None
+    # Whether a transcript already answers the next question, so a phone can stop listening early (None: any wait).
+    clear_answers: Callable[[Callable[[str], bool] | None], None] = lambda check: None
     # Glow ("glow") or flash ("flash") the home's color lights in a color named in ``LIGHT_COLORS``, in the
     # background; and put them back as they were (the host does, on a pause and at the end).
     light: Callable[[str, str], None] = lambda effect, color: None

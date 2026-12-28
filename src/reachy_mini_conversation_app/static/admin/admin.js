@@ -1332,6 +1332,14 @@ function storyMessage(socket, data) {
   } else if (message.picture) {
     story.arts.push({ art: message.picture, at: message.at || 0 });
     storyPlayed();
+  } else if (message.enough !== undefined) {
+    // The kids have answered: stop listening now.
+    if (story.listening && story.listening.mark === message.enough) {
+      story.listening = null;
+      story.mic.pending = [];
+      socket.send(JSON.stringify({ heard: message.enough }));
+      storyShown();
+    }
   } else if (message.skip !== undefined) {
     story.skip = message.skip;
     storyPlayed();

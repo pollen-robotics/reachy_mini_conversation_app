@@ -636,3 +636,14 @@ def test_a_phone_gets_the_drawing_and_the_screen_where_a_story_has_no_drawings(t
     assert phone.screen(forest) == b"drawing"
     assert phone.screen(house) == b"screen red"
     assert StoryVoice(data, load_cast(folder)).screen(forest) == b"screen"
+
+
+def test_a_clear_answer_ends_the_listening_and_a_muddle_does_not() -> None:
+    """A yes, a no, "otra vez" or a story settles "¿Otro cuento?"; half an answer waits for the rest."""
+    for text in ("¡Sí!", "no", "otra vez", "el de los tres cerditos"):
+        assert story_mode.settles_again(text, "patito_feo"), text
+    for text in ("", "eh", "mamá mira"):
+        assert not story_mode.settles_again(text, "patito_feo"), text
+        assert not story_mode.settles_offer(text), text
+    assert story_mode.settles_offer("el segundo")
+    assert not story_mode.settles_offer("sí")  # yes to which one?

@@ -33,6 +33,8 @@ a "clap to knock" line for pat moments.
   - **Noises and chorus lines:** the phone listens after the line has played. Anything clearly louder than the
     car's hum counts.
   - **Choices and "¿Otro cuento?":** understood from what was said.
+  - **Moving on:** once the kids have been heard and then quiet for `QUIET_S` (1 s), listening ends. For a choice
+    Scribe checks first, and only a clear answer ends it; otherwise the whole window is heard, as with silence.
   - **Pats:** "knock on my head" is skipped. After a short pause (1.5 s) the knock and the "without" line play.
   - **Copy moves:** as on Reachy, the kids are trusted.
 - **The end:** "¿Otro cuento?" works as on Reachy (a name, "otra vez", a plain yes offers two). The next story
@@ -104,7 +106,7 @@ flowchart LR
 
 | Direction | Message |
 |---|---|
-| app → phone | `{"ready": true, "audio": "audio/mpeg"}` once; `{"story": key, "title": str}` at each story; binary: the next piece of the MP3 stream; `{"clip": n, "at": seconds, "listen": seconds}` for each line (`at`: where it ends in the stream; `listen` 0: no answer wanted); `{"picture": "data:image/jpeg;base64,…", "at": seconds}` (shown when playback reaches `at`); `{"skip": seconds}` (after a question: jump there once buffered and done listening); `{"end": true}`; `{"error": str}` then close |
+| app → phone | `{"ready": true, "audio": "audio/mpeg"}` once; `{"story": key, "title": str}` at each story; binary: the next piece of the MP3 stream; `{"clip": n, "at": seconds, "listen": seconds}` for each line (`at`: where it ends in the stream; `listen` 0: no answer wanted); `{"picture": "data:image/jpeg;base64,…", "at": seconds}` (shown when playback reaches `at`); `{"enough": n}` (answered: stop listening for line `n`); `{"skip": seconds}` (after a question: jump there once buffered and done listening); `{"end": true}`; `{"error": str}` then close |
 | phone → app | `{"played": n}` when line `n` has played; binary while listening: the mic, 24 kHz mono 16-bit PCM (at most `MAX_HEARD_S` kept, odd lengths dropped); `{"heard": n}` when the window is over; `{"pause": true/false}` |
 
 Constants (`phone_story.py`): `STREAM_LEAD_S` 1, `AUDIO_LEAD_S` 4, `LINE_GAP_S` 0.2, `MARK_DELAY_S` 0.15, `MUSIC_GAIN_DB` 8, `LISTEN_TAIL_S` 1.5 (the window runs past the story's own wait), `DEFAULT_LISTEN_S`

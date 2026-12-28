@@ -49,6 +49,13 @@ HUM_PERCENTILE: Final[float] = 20.0
 JOIN_DB: Final[float] = 10.0
 JOIN_FLOOR_DB: Final[float] = -45.0
 JOIN_S: Final[float] = 0.3
+# Listening ends early once the kids have joined in and then been quiet this long.
+QUIET_S: Final[float] = 1.0
+# The start of a window never ends it: the end of the question may still come out of the car's speakers.
+ECHO_S: Final[float] = 0.5
+# Checks of a choice before its window is over: at most this many, each this long.
+EARLY_CHECKS: Final[int] = 2
+EARLY_CHECK_S: Final[float] = 2.5
 # What a noise heard answers (the story only checks that something was said).
 JOINED: Final[str] = "♪"
 # Silence runs this far ahead of the stream's clock: little, as what is said next comes after it.
@@ -90,13 +97,33 @@ def _frame_db(samples: Audio, rate: int) -> np.ndarray[Any, np.dtype[np.float64]
     return levels
 
 
+def _loud(levels: np.ndarray[Any, np.dtype[np.float64]]) -> np.ndarray[Any, np.dtype[np.bool_]]:
+    """Return which frames stand out: JOIN_DB over the hum and over JOIN_FLOOR_DB."""
+    loud: np.ndarray[Any, np.dtype[np.bool_]] = levels >= max(
+        float(np.percentile(levels, HUM_PERCENTILE)) + JOIN_DB, JOIN_FLOOR_DB
+    )
+    return loud
+
+
+def answered_by(samples: Audio, rate: int) -> int | None:
+    """Return the frame where the kids stopped, once they have joined in and been quiet for QUIET_S; else None."""
+    levels = _frame_db(samples, rate)
+    if not len(levels):
+        return None
+    loud = np.flatnonzero(_loud(levels))
+    if np.count_nonzero(loud >= round(ECHO_S / FRAME_S)) * FRAME_S < JOIN_S:
+        return None
+    last = int(loud[-1])
+    return last if (len(levels) - 1 - last) * FRAME_S >= QUIET_S else None
+
+
 def joined_in(samples: Audio, rate: int) -> bool:
     """Whether a noise stands out of ``samples``: JOIN_S of frames JOIN_DB over the hum and over JOIN_FLOOR_DB."""
     levels = _frame_db(samples, rate)
     if not len(levels):
         return False
     hum = float(np.percentile(levels, HUM_PERCENTILE))
-    loud = int(np.count_nonzero(levels >= max(hum + JOIN_DB, JOIN_FLOOR_DB)))
+    loud = int(np.count_nonzero(_loud(levels)))
     joined = loud * FRAME_S >= JOIN_S
     logger.info(
         "Phone story noise hum_db=%.0f peak_db=%.0f loud_s=%.2f joined=%s", hum, levels.max(), loud * FRAME_S, joined
@@ -249,6 +276,7 @@ class PhoneStory:
         self._last_mark: tuple[int, float] | None = None  # the last line's mark and where it ends
         self._after_question = False  # the next sound follows a listening window
         self._hints: tuple[str, ...] = ()
+        self._clear: Callable[[str], bool] | None = None  # whether a transcript answers the question already
         self._context: GameContext | None = None
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -379,6 +407,9 @@ class PhoneStory:
         def hint_answers(words: list[str]) -> None:
             self._hints = tuple(words)
 
+        def clear_answers(check: Callable[[str], bool] | None) -> None:
+            self._clear = check
+
         async def pause_music() -> None:
             return None
 
@@ -398,6 +429,7 @@ class PhoneStory:
             emotion=lambda intent: None,
             say_audio=self._say_audio,
             hint_answers=hint_answers,
+            clear_answers=clear_answers,
             can_pat=False,
         )
 
@@ -478,27 +510,48 @@ class PhoneStory:
         self._after_question = True
         self._spawn(self._answer(mark, listen, language, cloud, answer))
 
-    async def _wait_playing(self, future: asyncio.Future[None], seconds: float) -> None:
-        """Wait for ``future`` up to ``seconds`` of playing time (a paused phone stops the clock)."""
+    async def _wait_playing(
+        self, future: asyncio.Future[None], seconds: float, early: asyncio.Task[str | None] | None = None
+    ) -> None:
+        """Wait for ``future`` up to ``seconds`` of playing time (a paused phone stops the clock).
+
+        ``early`` ends the wait too, once it has something to return.
+        """
         context = self._context
         waited = 0.0
         while not future.done() and waited < seconds:
             await asyncio.wait({future}, timeout=_TICK_S)
+            if early is not None and early.done() and early.result() is not None:
+                return
             if context is None or context.running.is_set():
                 waited += _TICK_S
         if not future.done():
             logger.info("Phone story: a mark was not reported; going on")
 
     async def _answer(self, mark: int, listen_s: float, language: str, cloud: bool, answer: Answer) -> None:
-        """Wait for what the phone heard after ``mark``, make it text and hand it to ``answer``."""
+        """Wait for what the phone heard after ``mark``, make it text and hand it to ``answer``.
+
+        Once the kids have clearly answered and gone quiet, the phone is told to stop listening.
+        """
+        early = asyncio.create_task(self._early(mark, cloud))
+        text: str | None = None
         try:
-            await self._wait_playing(self._heard[mark], listen_s + HEARD_MARGIN_S)
+            await self._wait_playing(self._heard[mark], listen_s + HEARD_MARGIN_S, early)
+            if early.done():
+                text = early.result()
+            if text is not None:
+                self._post({"enough": mark})
+                logger.info("Phone story: answered, listening ended early")
         finally:
+            early.cancel()
             self._heard.pop(mark, None)
             pieces = self._mic.pop(mark, [])
             if self._listening == mark:
                 self._listening = None
-        samples = np.frombuffer(b"".join(pieces), dtype="<i2").astype(np.int16)
+        if text is not None:
+            await answer(text)
+            return
+        samples = self._samples(pieces)
         text = ""
         if len(samples):
             text = (
@@ -507,6 +560,40 @@ class PhoneStory:
                 else (JOINED if joined_in(samples, RATE) else "")
             )
         await answer(text)
+
+    @staticmethod
+    def _samples(pieces: Sequence[bytes]) -> Audio:
+        samples: Audio = np.frombuffer(b"".join(pieces), dtype="<i2").astype(np.int16)
+        return samples
+
+    async def _early(self, mark: int, cloud: bool) -> str | None:
+        """Return the answer as soon as it is in, or None when only the whole window can tell.
+
+        A noise is in once the kids stop; a choice only when Scribe hears a clear answer, else listening goes on.
+        """
+        clear, checks, checked = self._clear, 0, -1
+        if cloud and (clear is None or self._cloud is None):
+            return None
+        while True:
+            await asyncio.sleep(2 * _TICK_S)
+            samples = self._samples(self._mic.get(mark, []))
+            last = answered_by(samples, RATE)
+            if last is None or last <= checked:
+                continue
+            if not cloud:
+                return JOINED
+            assert clear is not None and self._cloud is not None
+            checked = last
+            checks += 1
+            try:
+                text = await asyncio.wait_for(self._cloud((RATE, samples), self._hints), EARLY_CHECK_S)
+            except Exception as error:
+                logger.info("Phone story early check failed (%s); hearing the whole window", type(error).__name__)
+                return None
+            if clear(text):
+                return text
+            if checks >= EARLY_CHECKS:
+                return None
 
     async def _transcribe(self, audio: AudioFrame, language: str) -> str:
         """Return what was said: Scribe with the hints, the local speech model when it fails, "" without either."""
