@@ -33,7 +33,7 @@ from reachy_mini_conversation_app.games.catalog import GAMES, STORIES, GameInfo,
 from reachy_mini_conversation_app.quick_commands import normalize
 from reachy_mini_conversation_app.games.kids_audio import KidsAudio
 from reachy_mini_conversation_app.games.story_file import Line, Step, Story, Common, Option, Picture, clip_id
-from reachy_mini_conversation_app.games.big_brain_audio import RATE, Audio, join, read_wav
+from reachy_mini_conversation_app.games.big_brain_audio import RATE, Audio, join, silence, read_wav
 from reachy_mini_conversation_app.games.big_brain_lines import shown
 
 
@@ -330,7 +330,9 @@ class StoryGame(Game):
         On a phone there is no head: its "pat my head" line is skipped, and after a short pause the knock comes.
         """
         if not context.services.can_pat:
-            await context.sleep(PHONE_PAT_PAUSE_S)
+            say_audio = context.services.say_audio
+            if say_audio is not None:  # in the stream, which runs ahead of what the phone has played
+                await say_audio(RATE, silence(PHONE_PAT_PAUSE_S), SOUND_TEXT, context.language, None)
             self._pending.append(step.sound)
             await self._say(context, step.lines["without"])
             return

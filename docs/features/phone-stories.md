@@ -55,12 +55,15 @@ flowchart LR
 
 - **`phone_story.AudioStream`** is the story's sound as one endless MP3 stream. It runs one ffmpeg per session
   (`ENCODER`: 24 kHz mono PCM in, 48 kb/s MP3 out as it is made, about 6 KB/s). Queued audio goes out in order with
-  silence between, written `STREAM_LEAD_S` (1 s) ahead of the stream's own clock, which stops while paused. So a
+  silence between, audio written up to `AUDIO_LEAD_S` (4 s) and silence `STREAM_LEAD_S` (1 s) ahead of the stream's own clock, which stops while paused. So a
   place in the stream, in seconds, is a moment on the phone's playback clock, and `queue()` returns where queued
   audio ends.
 - **`phone_story.PhoneStory`** gives `StoryGame` a `GameServices` whose `say_audio` queues the clip on the stream
-  and sends a mark with where it ends (plus `MARK_DELAY_S` for the encoder's leading silence). It waits until the
-  phone says it has played that far, then returns, as Reachy's `say_audio` does once he has said a line.
+  and sends a mark with where it ends (plus `MARK_DELAY_S` for the encoder's leading silence). A line returns once it is
+  written to the stream, so the next follows after `LINE_GAP_S` (0.2 s) plus the recordings' own silence, however
+  late the phone is. (Until 2026-12-28 every line waited for the phone's `played`: a gap of over 1 s, plus the
+  phone's delay, between all lines.) A question waits for `played`. The sound after it is preceded by a `skip`, so the
+  phone jumps the silence left, which also clears any delay from network stalls. The end waits for the last mark.
   - **Questions:** with an answer handler, a background task waits for the phone's recording of the listening
     window and makes it text:
     - `cloud=False` (noise, chorus): `joined_in`, loudness only, answers `♪` or `""`;
@@ -101,10 +104,10 @@ flowchart LR
 
 | Direction | Message |
 |---|---|
-| app → phone | `{"ready": true, "audio": "audio/mpeg"}` once; `{"story": key, "title": str}` at each story; binary: the next piece of the MP3 stream; `{"clip": n, "at": seconds, "listen": seconds}` for each line (`at`: where it ends in the stream; `listen` 0: no answer wanted); `{"picture": "data:image/jpeg;base64,…"}`; `{"end": true}`; `{"error": str}` then close |
+| app → phone | `{"ready": true, "audio": "audio/mpeg"}` once; `{"story": key, "title": str}` at each story; binary: the next piece of the MP3 stream; `{"clip": n, "at": seconds, "listen": seconds}` for each line (`at`: where it ends in the stream; `listen` 0: no answer wanted); `{"picture": "data:image/jpeg;base64,…", "at": seconds}` (shown when playback reaches `at`); `{"skip": seconds}` (after a question: jump there once buffered and done listening); `{"end": true}`; `{"error": str}` then close |
 | phone → app | `{"played": n}` when line `n` has played; binary while listening: the mic, 24 kHz mono 16-bit PCM (at most `MAX_HEARD_S` kept, odd lengths dropped); `{"heard": n}` when the window is over; `{"pause": true/false}` |
 
-Constants (`phone_story.py`): `STREAM_LEAD_S` 1, `MARK_DELAY_S` 0.15, `MUSIC_GAIN_DB` 8, `LISTEN_TAIL_S` 1.5 (the window runs past the story's own wait), `DEFAULT_LISTEN_S`
+Constants (`phone_story.py`): `STREAM_LEAD_S` 1, `AUDIO_LEAD_S` 4, `LINE_GAP_S` 0.2, `MARK_DELAY_S` 0.15, `MUSIC_GAIN_DB` 8, `LISTEN_TAIL_S` 1.5 (the window runs past the story's own wait), `DEFAULT_LISTEN_S`
 6, `PLAYED_MARGIN_S` 10, `HEARD_MARGIN_S` 5, `MAX_HEARD_S` 20. The noise check takes 50 ms frames. The hum is the
 20th percentile of the window's frames, and the noise must last `JOIN_S` 0.3 s at `JOIN_DB` 10 dB over the hum and
 over `JOIN_FLOOR_DB` -45 dBFS. `games/story.py`: `PHONE_PAT_PAUSE_S` 1.5.
@@ -129,8 +132,8 @@ over `JOIN_FLOOR_DB` -45 dBFS. `games/story.py`: `PHONE_PAT_PAUSE_S` 1.5.
 - **Dropped connection:** the story ends on the Mac mini, and the phone says so. There is no resume.
 - **Data:** about 6 KB/s of MP3 (under 3 MB for a 7-minute story), plus pictures (about 100 KB each).
 - **ffmpeg** with `libmp3lame` is needed on the Mac mini (Homebrew's has it).
-- **Latency grows with network stalls:** the phone plays everything it was sent, so a stall delays the rest of the
-  story by as long (marks still match, since they follow playback). A long stall is not skipped.
+- **Latency grows with network stalls:** the phone plays everything it was sent, so a stall longer than what it has
+  in hand (up to 4 s) delays the story until the next question's `skip`. Marks still match, since they follow playback.
 - **Locked screen (2026-12-18):** the first version, Web Audio through a `MediaStream`, stopped soon after the
   phone locked. The MP3 stream in a plain media element is what music sites do. Whether the mic keeps recording
   while locked is not yet verified; the fallback is pictures on, which keeps the screen awake.

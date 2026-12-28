@@ -204,6 +204,60 @@ async def test_a_pause_on_the_phone_holds_the_story(passthrough_encoder: tuple[s
     assert json.loads([m for m in phones if isinstance(m, str)][-1]) == {"end": True}
 
 
+@pytest.mark.asyncio
+async def test_lines_follow_each_other_however_late_the_phone_is(passthrough_encoder: tuple[str, ...]) -> None:
+    """A phone seconds behind opens no gap between lines, skips the silence after a question, and hears the end."""
+
+    class Talking(Game):
+        info = _info("t")
+
+        async def play(self, context: GameContext) -> None:
+            say = context.services.say_audio
+            assert say is not None
+            tone = np.full(RATE // 2, 1000, dtype=np.int16)
+            await say(RATE, tone, "uno", "es", None)
+            await say(RATE, tone, "dos", "es", None)
+            answered = asyncio.Event()
+
+            async def answer(text: str) -> None:
+                answered.set()
+
+            await say(RATE, tone, "¿?", "es", answer, listen_s=1.0, cloud=False)
+            await answered.wait()
+            await say(RATE, tone, "tres", "es", None)
+            await say(RATE, tone, "cuatro", "es", None)
+
+    delay = 1.5
+    messages: list[dict[str, Any]] = []
+    reported: list[int] = []
+
+    async def send(message: str | bytes) -> None:
+        if isinstance(message, bytes):
+            return
+        payload = json.loads(message)
+        messages.append(payload)
+        if "clip" in payload:
+
+            def late(clip: int = payload["clip"], listen: float = payload["listen"]) -> None:
+                reported.append(clip)
+                session.received(json.dumps({"played": clip}))
+                if listen:
+                    asyncio.get_running_loop().call_later(0.1, session.received, json.dumps({"heard": clip}))
+
+            asyncio.get_running_loop().call_later(delay, late)
+
+    session = PhoneStories({"t": Talking}, encoder=passthrough_encoder).session(send)
+    await asyncio.wait_for(session.tell("t", "es"), 15.0)
+    ends = [m["at"] for m in messages if "clip" in m]
+    step = 0.5 + phone_story.LINE_GAP_S
+    assert np.diff(ends)[[0, 1, 3]] == pytest.approx([step] * 3, abs=0.01)
+    skips = [m["skip"] for m in messages if "skip" in m]
+    assert len(skips) == 1
+    assert skips[0] == pytest.approx(ends[3] - 0.5 - phone_story.MARK_DELAY_S, abs=0.01)
+    assert reported == [1, 2, 3, 4, 5]  # the end waited for the last line
+    assert messages[-1] == {"end": True}
+
+
 def test_only_known_stories_and_one_phone_at_a_time() -> None:
     """A story that isn't here, or a second phone, is refused with a reason."""
     stories = PhoneStories({"a": lambda: _Story("a")})

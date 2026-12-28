@@ -3,8 +3,9 @@
 The admin app opens ``/phone-story`` on the control API through its relay and stays connected for the whole story.
 The story's sound goes to the phone as one MP3 stream (ffmpeg), silence filling the gaps, so the phone plays it in
 a plain ``<audio>`` element: Android keeps that going with the screen locked, as it does music. Each line comes
-with a mark, the place in the stream where it ends; the phone says when it has played that far, and for a
-question it then records for the listening window and sends that back. Noises and the lines everybody says count
+with a mark, the place in the stream where it ends. Lines are queued one after another without waiting for the
+phone, so its delay never opens a gap between them. Only a question waits: the phone says when it has played that
+far, records for the listening window and sends that back, then skips the silence left before the next line. Noises and the lines everybody says count
 when the microphone gets clearly louder than the car's hum (no speech model); a choice and "¿Otro cuento?" are
 heard by Scribe with the options as keyterms, or by the local speech model when Scribe is unavailable. Nothing is
 kept: the audio is dropped once heard. Reachy himself is not used and can do other things meanwhile.
@@ -50,8 +51,14 @@ JOIN_FLOOR_DB: Final[float] = -45.0
 JOIN_S: Final[float] = 0.3
 # What a noise heard answers (the story only checks that something was said).
 JOINED: Final[str] = "♪"
-# The stream runs this far ahead of its clock, so the phone has some sound in hand over a cell network.
+# Silence runs this far ahead of the stream's clock: little, as what is said next comes after it.
 STREAM_LEAD_S: Final[float] = 1.0
+# Lines and music run this far ahead, so the phone has some sound in hand when the cell network stalls.
+AUDIO_LEAD_S: Final[float] = 4.0
+# After audio, silence waits this long: the story gets to queue the next line first.
+SILENCE_GRACE_S: Final[float] = 0.3
+# Silence after each line, on top of the recordings' own (about 0.35 s between two of them).
+LINE_GAP_S: Final[float] = 0.2
 # A mark is reported this much after its place in the stream: the MP3 encoder puts about 70 ms of silence first.
 MARK_DELAY_S: Final[float] = 0.15
 # RATE mono 16-bit PCM in, MP3 out as it is made (about 6 KB/s).
@@ -113,8 +120,8 @@ def phone_picture(png: bytes) -> str | None:
 class AudioStream:
     """The story's sound as one endless stream: queued audio in order, silence between, paced by its own clock.
 
-    The stream is written STREAM_LEAD_S ahead of its clock, which stops while paused; a place in the stream (in
-    seconds) is therefore a moment on the phone's playback clock.
+    Audio is written AUDIO_LEAD_S ahead of its clock and silence STREAM_LEAD_S; the clock stops while paused. A place in the stream (in
+    seconds) is a moment on the phone's playback clock.
     """
 
     def __init__(self, post: Callable[[bytes], None], encoder: Sequence[str] = ENCODER) -> None:
@@ -134,6 +141,26 @@ class AudioStream:
             self._pending.append(samples)
             self._pending_samples += len(samples)
         return end / RATE
+
+    @property
+    def end_s(self) -> float:
+        """Where the next audio queued starts in the stream, in seconds."""
+        return (self._written + self._pending_samples) / RATE
+
+    @property
+    def pending_s(self) -> float:
+        """Seconds of queued audio not written yet."""
+        return self._pending_samples / RATE
+
+    @property
+    def clock_s(self) -> float:
+        """The stream's clock, in seconds."""
+        return self._clock_s
+
+    def skip_ahead(self) -> float:
+        """Move the clock over the silence already written, for a phone that skips it too; return where to."""
+        self._clock_s = max(self._clock_s, self.end_s)
+        return self.end_s
 
     def _take(self, count: int) -> Audio:
         """Return the next ``count`` samples: queued audio first, then silence."""
@@ -169,13 +196,20 @@ class AudioStream:
 
         reading = asyncio.create_task(read())
         last = time.monotonic()
+        audio_at = last - SILENCE_GRACE_S
         try:
             while not reading.done():
                 now = time.monotonic()
                 if not self.paused:
                     self._clock_s += now - last
                 last = now
-                due = int((self._clock_s + STREAM_LEAD_S) * RATE) - self._written
+                silence_due = int((self._clock_s + STREAM_LEAD_S) * RATE) - self._written
+                audio_due = int((self._clock_s + AUDIO_LEAD_S) * RATE) - self._written
+                if self._pending:
+                    due = min(audio_due, self._pending_samples)
+                    audio_at = now
+                else:
+                    due = silence_due if now - audio_at >= SILENCE_GRACE_S else 0
                 if due > 0:
                     stdin.write(self._take(due).astype("<i2").tobytes())
                     self._written += due
@@ -212,6 +246,8 @@ class PhoneStory:
         self._heard: dict[int, asyncio.Future[None]] = {}
         self._mic: dict[int, list[bytes]] = {}
         self._listening: int | None = None
+        self._last_mark: tuple[int, float] | None = None  # the last line's mark and where it ends
+        self._after_question = False  # the next sound follows a listening window
         self._hints: tuple[str, ...] = ()
         self._context: GameContext | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -269,6 +305,7 @@ class PhoneStory:
                 following: str | None = key
                 while following is not None and following in self._stories:
                     following = await self._tell_one(following, language)
+                await self._wait_last_line()
                 self._post({"end": True})
             self._outbox.put_nowait(None)
             await writer
@@ -330,13 +367,14 @@ class PhoneStory:
         def play_audio(rate: int, samples: Audio) -> bool:
             # Only music comes this way: lines and sounds come through say_audio.
             louder = self._at_rate(rate, samples).astype(np.float32) * 10 ** (MUSIC_GAIN_DB / 20)
+            self._skip_silence()
             self._stream.queue(np.clip(louder, -32768, 32767).astype(np.int16))
             return True
 
         def show(png: bytes) -> None:
             picture = phone_picture(png)
             if picture is not None:
-                self._post({"picture": picture})
+                self._post({"picture": picture, "at": round(self._stream.end_s, 3)})
 
         def hint_answers(words: list[str]) -> None:
             self._hints = tuple(words)
@@ -379,6 +417,29 @@ class PhoneStory:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    def _skip_silence(self) -> None:
+        """After a question, have the phone jump over the silence left before the sound about to be queued."""
+        if self._after_question:
+            self._after_question = False
+            self._post({"skip": round(self._stream.skip_ahead(), 3)})
+
+    async def _wait_last_line(self) -> None:
+        """Wait until the phone has played the last line, so the end does not cut it off."""
+        if self._last_mark is None:
+            return
+        mark, at = self._last_mark
+        played = self._played.get(mark)
+        if played is not None:
+            await self._wait_playing(played, max(0.0, at - self._stream.clock_s) + PLAYED_MARGIN_S)
+
+    async def _wait_written(self) -> None:
+        """Wait until everything queued is in the stream: what is queued next then follows it without a gap."""
+        left = self._stream.pending_s + PLAYED_MARGIN_S  # more than it takes, in case the encoder died
+        while self._stream.pending_s > 0 and left > 0:
+            await asyncio.sleep(_TICK_S)
+            if not self._stream.paused:
+                left -= _TICK_S
+
     async def _say_audio(
         self,
         rate: int,
@@ -390,7 +451,10 @@ class PhoneStory:
         listen_s: float | None = None,
         cloud: bool = True,
     ) -> None:
-        """Play a line on the phone and return once it has played; with ``answer``, then listen and hand it on."""
+        """Put a line in the stream and return in time for the next to follow it.
+
+        With ``answer``, return once the phone has played it, then listen and hand on what was heard.
+        """
         self._marks += 1
         mark = self._marks
         loop = asyncio.get_running_loop()
@@ -400,14 +464,19 @@ class PhoneStory:
         if answer is not None:
             self._heard[mark] = loop.create_future()
             self._mic[mark] = []
+        self._skip_silence()
         at = self._stream.queue(self._at_rate(rate, samples)) + MARK_DELAY_S
+        if self._last_mark is not None:
+            self._played.pop(self._last_mark[0], None)
+        self._last_mark = (mark, at)
         self._post({"clip": mark, "at": round(at, 3), "listen": listen})
-        try:
-            await self._wait_playing(played, len(samples) / rate + STREAM_LEAD_S + PLAYED_MARGIN_S)
-        finally:
-            self._played.pop(mark, None)
-        if answer is not None:
-            self._spawn(self._answer(mark, listen, language, cloud, answer))
+        if answer is None:
+            self._stream.queue(np.zeros(int(LINE_GAP_S * RATE), dtype=np.int16))
+            await self._wait_written()
+            return
+        await self._wait_playing(played, max(0.0, at - self._stream.clock_s) + PLAYED_MARGIN_S)
+        self._after_question = True
+        self._spawn(self._answer(mark, listen, language, cloud, answer))
 
     async def _wait_playing(self, future: asyncio.Future[None], seconds: float) -> None:
         """Wait for ``future`` up to ``seconds`` of playing time (a paused phone stops the clock)."""

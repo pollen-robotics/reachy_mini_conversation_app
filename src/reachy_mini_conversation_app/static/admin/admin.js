@@ -1195,7 +1195,7 @@ function storyPictures() {
 }
 
 const story = {
-  socket: null, context: null, source: null, buffer: null, chunks: [], marks: [], mic: null, listening: null,
+  socket: null, context: null, source: null, buffer: null, chunks: [], marks: [], arts: [], skip: null, mic: null, listening: null,
   paused: false, title: "", art: "", pictures: storyPictures(), wakeLock: null, timer: 0,
 };
 
@@ -1259,7 +1259,7 @@ async function openPhoneStory(key, title) {
     storyAppend();
   }, { once: true });
   const context = new AudioContext({ sampleRate: STORY_MIC_RATE });
-  Object.assign(story, { context, source, buffer: null, chunks: [], marks: [], listening: null, paused: false, title, art: "" });
+  Object.assign(story, { context, source, buffer: null, chunks: [], marks: [], arts: [], skip: null, listening: null, paused: false, title, art: "" });
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -1330,10 +1330,11 @@ function storyMessage(socket, data) {
     storyMetadata();
     storyShown();
   } else if (message.picture) {
-    story.art = message.picture;
-    $("#phone-story-picture").src = message.picture;
-    storyMetadata();
-    storyShown();
+    story.arts.push({ art: message.picture, at: message.at || 0 });
+    storyPlayed();
+  } else if (message.skip !== undefined) {
+    story.skip = message.skip;
+    storyPlayed();
   } else if (message.clip !== undefined) {
     story.marks.push({ mark: message.clip, at: message.at || 0, listen: message.listen || 0 });
     storyPlayed();
@@ -1365,9 +1366,31 @@ function storyAppend() {
   buffer.appendBuffer(joined);
 }
 
-// The player has passed a line's mark: say so, then listen if it was a question.
+// After a question, jump over the silence left before the next line, once enough of that line is here to play on.
+function storySkip(player) {
+  if (story.skip === null || story.listening || story.marks.some((each) => each.at <= story.skip)) return;
+  const ranges = story.buffer ? story.buffer.buffered : null;
+  const end = ranges && ranges.length ? ranges.end(ranges.length - 1) : 0;
+  if (player.currentTime < story.skip) {
+    if (end < story.skip + 0.5) return;
+    player.currentTime = story.skip;
+  }
+  story.skip = null;
+}
+
+// The player has reached a picture: show it. It has passed a line's mark: say so, then listen if it was a question.
 function storyPlayed() {
-  const now = $("#phone-story-audio").currentTime;
+  const player = $("#phone-story-audio");
+  storySkip(player);
+  const now = player.currentTime;
+  let art = "";
+  while (story.arts.length && story.arts[0].at <= now) art = story.arts.shift().art;
+  if (art) {
+    story.art = art;
+    $("#phone-story-picture").src = art;
+    storyMetadata();
+    storyShown();
+  }
   while (story.marks.length && story.marks[0].at <= now) {
     const { mark, listen } = story.marks.shift();
     if (!story.socket || story.socket.readyState !== WebSocket.OPEN) return;
@@ -1422,7 +1445,7 @@ function closePhoneStory() {
   if (story.context) story.context.close();
   if (story.wakeLock) story.wakeLock.release().catch(() => {});
   clearInterval(story.timer);
-  Object.assign(story, { context: null, source: null, buffer: null, chunks: [], marks: [], mic: null, listening: null, wakeLock: null, art: "", timer: 0 });
+  Object.assign(story, { context: null, source: null, buffer: null, chunks: [], marks: [], arts: [], skip: null, mic: null, listening: null, wakeLock: null, art: "", timer: 0 });
   const player = $("#phone-story-audio");
   player.ontimeupdate = null;
   player.pause();
