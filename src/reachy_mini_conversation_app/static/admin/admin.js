@@ -1239,6 +1239,33 @@ async function storyAwake() {
   }
 }
 
+// Open the phone's own mic without making the story a phone call. With echo cancellation, noise suppression or
+// auto-gain on, Chrome puts Android in call mode; and by default it takes a Bluetooth car's mic, which only works as
+// a call. "Speakerphone" is Chrome's name for the phone's own mic on Android. A roar must stand out of the car's hum
+// as it is, and the story is silent while listening, so none of the three is needed.
+async function storyMic() {
+  const media = navigator.mediaDevices;
+  const open = (extra) => media.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false, ...extra },
+  });
+  const own = async () => (await media.enumerateDevices())
+    .find((each) => each.kind === "audioinput" && each.deviceId && /^speakerphone$/i.test(each.label));
+  let device = await own();
+  let stream = null;
+  if (!device) {
+    // Names are hidden until the mic is allowed; other devices have no "Speakerphone" and keep this one.
+    stream = await open({});
+    device = await own();
+    if (!device) return stream;
+    stream.getTracks().forEach((track) => track.stop());
+  }
+  try {
+    return await open({ deviceId: { exact: device.deviceId } });
+  } catch (error) {
+    return open({});
+  }
+}
+
 async function openPhoneStory(key, title) {
   if (story.socket || story.context) return; // already playing, or asking for the mic
   if (!window.MediaSource || !MediaSource.isTypeSupported("audio/mpeg")) {
@@ -1262,10 +1289,7 @@ async function openPhoneStory(key, title) {
   Object.assign(story, { context, source, buffer: null, chunks: [], marks: [], arts: [], skip: null, listening: null, paused: false, title, art: "" });
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      // No noise suppression or auto-gain: a roar or a blow must stand out of the car's hum as it is.
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: false },
-    });
+    stream = await storyMic();
   } catch (error) {
     closePhoneStory();
     toast("The phone's mic isn't allowed. Allow it for this site so Richie can hear the kids.", "bad");

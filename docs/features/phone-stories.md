@@ -99,6 +99,11 @@ flowchart LR
     every 200 ms.
   - **Mic:** the intercom's `AudioWorklet` in a 24 kHz `AudioContext` of its own. Samples are sent only while
     listening, counted in samples, in 100 ms pieces, then `heard`.
+    `storyMic()` keeps the story from becoming a phone call, as it did in the car on 2026-12-28 (thin, distant,
+    choppy). Echo cancellation, noise suppression and auto-gain are all off, since any of them puts Android in call
+    mode, and it asks for the phone's own mic ("Speakerphone" in Chrome on Android), since Chrome otherwise takes
+    a Bluetooth car's mic, which works only as a call. It listens only while the story is silent, so it does not
+    need echo cancellation. From Chromium's source; not yet confirmed in the car.
   - **Pause:** pauses the element (and the stream's clock on the Mac mini); listening waits too.
   - **Screen:** a wake lock while pictures are on.
 
