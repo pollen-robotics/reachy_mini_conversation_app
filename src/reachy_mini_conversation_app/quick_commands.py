@@ -916,6 +916,12 @@ PHOTO_NO_PICTURE: Final[dict[str, str]] = {
     "it": "Scusa, la fotocamera non mi ha dato nessuna foto.",
     "pt": "Desculpa, a câmara não me deu nenhuma foto.",
 }
+MESSAGE_OFFLINE: Final[dict[str, str]] = {
+    "en": "I'm disconnected from WhatsApp. I can't record your message right now.",
+    "es": "Estoy desconectado de WhatsApp. Ahora no puedo grabar tu mensaje.",
+    "it": "Sono scollegato da WhatsApp. Ora non posso registrare il tuo messaggio.",
+    "pt": "Estou desligado do WhatsApp. Agora não consigo gravar a tua mensagem.",
+}
 MESSAGE_PROMPT: Final[dict[str, str]] = {
     "en": "Okay! Tell me your message for {name} after the beep, and touch my head when you're done.",
     "es": "¡Vale! Dime tu mensaje para {name} después del pitido, y tócame la cabeza cuando termines.",
@@ -1401,7 +1407,7 @@ class QuickCommands:
         if kind == "photo":
             return self._photo(command.language)
         if kind in ("message", "send_photo"):
-            return self._send_to(kind, command.language, command.args.get("to"))
+            return await self._send_to(kind, command.language, command.args.get("to"))
         if kind == "head_test":
             return self._head_test(command.language)
         if kind == "call":
@@ -1415,7 +1421,7 @@ class QuickCommands:
             return QuickReply(None, "es", kind, whole_request=True)
         return None
 
-    def _send_to(self, kind: str, language: str, to: str | None) -> QuickReply | None:
+    async def _send_to(self, kind: str, language: str, to: str | None) -> QuickReply | None:
         """Send a voice message or a photo to a family group; ask who when ``to`` names none of them."""
         if self._deps.whatsapp is None or (kind == "send_photo" and not self._deps.camera_enabled):
             return None
@@ -1424,7 +1430,7 @@ class QuickCommands:
             return None
         contact = find_contact(normalize(to), contacts) if to else None
         if contact is not None:
-            return self._send_reply(kind, language, contact)
+            return await self._send_reply(kind, language, contact)
         expect_answer = self._deps.expect_answer
         if expect_answer is None:
             return None
@@ -1435,7 +1441,7 @@ class QuickCommands:
             if command is not None and command.kind in ("cancel", "not_for_me"):
                 return QuickReply(None, language, kind)
             named = find_contact(strip_politeness(normalize(text)), self._contacts())
-            reply = self._send_reply(kind, language, named) if named is not None else None
+            reply = await self._send_reply(kind, language, named) if named is not None else None
             return reply or QuickReply(SEND_TO_ONLY[language].format(names=names), language, kind)
 
         async def ask() -> str | None:
@@ -1444,13 +1450,16 @@ class QuickCommands:
 
         return QuickReply(SEND_TO_WHO[language].format(names=names), language, kind, after=ask)
 
-    def _send_reply(self, kind: str, language: str, contact: Contact) -> QuickReply | None:
+    async def _send_reply(self, kind: str, language: str, contact: Contact) -> QuickReply | None:
         if kind == "send_photo":
             return self._photo(language, contact)
         record = self._deps.record_message
         if record is None:
             return None
         whatsapp = self._deps.whatsapp
+        status = await whatsapp.status()
+        if status is None or not status.connected or not status.logged_in:
+            return QuickReply(MESSAGE_OFFLINE[language], language, kind, whole_request=True)
         movement = self._deps.movement_manager
         robot = self._deps.reachy_mini
 

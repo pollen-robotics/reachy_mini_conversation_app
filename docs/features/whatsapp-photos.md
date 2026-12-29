@@ -87,6 +87,9 @@ video, replies, and text messages.
 - **No name, or one he does not know** (or two groups at once): "Who should I send it to? I can send to
   Tío Sergio." He listens once without his name (as after Maribel's questions); a known name goes on, an
   unknown one gets "Sorry, I can only send to Tío Sergio.", "never mind" ends it. Nothing is guessed.
+- **Before recording**, Reachy checks the local server with `GET /app/status`. If it is unreachable, disconnected
+  or logged out, he says WhatsApp is unavailable and skips the prompt, beep and recording. A later disconnect
+  still uses the normal send failure handling.
 - **A message.** "Okay! Tell me your message for Tío Sergio after the beep, and touch my head when you're
   done." The antennas perk, the head holds still (no breathing, no turns toward voices) and the speech
   wobble pauses; a rising two-note beep; then he records until someone touches his head, 5 s of silence
@@ -274,3 +277,11 @@ pytest tests/test_hybrid_runtime.py -v -k "countdown or message or beep"
 | 2026-10-29 | Tighter countdown: cached phrases play without their padding silence. |
 | 2026-10-29 | `take_photo` tool: Gemini sends photos too. |
 | 2026-10-29 | Initial implementation. GOWA installed on the Mac mini as a LaunchAgent and paired with the spare number; group "Reachy group". |
+
+### Verification on 2026-12-29
+
+The sustained wake and offline message regressions failed before the fixes.
+`pytest tests/test_acoustic_wake_word.py tests/test_quick_commands.py tests/test_whatsapp.py tests/test_openai_live.py -q`
+passed 369 tests. The console and rejected-wake integration checks passed 107 tests after the console fake
+declared its replay support. `ruff check . --fix && ruff format . && mypy --pretty --show-error-codes && pytest tests/ -v`
+passed with 3,878 tests and four optional simulator/native checks skipped. Live household acceptance is pending.

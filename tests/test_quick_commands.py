@@ -11,7 +11,7 @@ import pytest
 from reachy_mini_conversation_app import moves, activity_log, photographer, quick_commands
 from reachy_mini_conversation_app.maribel import MaribelReply
 from reachy_mini_conversation_app.weather import Forecast, DayForecast
-from reachy_mini_conversation_app.whatsapp import SendResult
+from reachy_mini_conversation_app.whatsapp import SendResult, ServerStatus
 from reachy_mini_conversation_app.android_tv import TVState
 from reachy_mini_conversation_app.json_lines import JsonLines
 from reachy_mini_conversation_app.home_devices import HubDevice
@@ -1037,6 +1037,11 @@ class _WhatsAppAudio(_WhatsApp):
         super().__init__(result)
         self.voice_notes: list[tuple[str, bytes]] = []
 
+    connection: ServerStatus | None = ServerStatus(True, True, "")
+
+    async def status(self) -> ServerStatus | None:
+        return self.connection
+
     async def send_audio(self, chat: str, ogg: bytes) -> SendResult:
         self.voice_notes.append((chat, ogg))
         return self.result
@@ -1113,6 +1118,18 @@ def test_put_counts_as_send_only_with_a_recipient(text: str) -> None:
 def test_messages_for_maribel_stay_hers() -> None:
     """Her hand-off owns "message Maribel"; the family groups never see it."""
     assert parse("send a message to Maribel") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection", [None, ServerStatus(False, True, ""), ServerStatus(True, False, "")])
+async def test_offline_voice_note_stops_before_prompt(family: list[str], connection: ServerStatus | None) -> None:
+    """A disconnected account never prompts for or records a voice note."""
+    runner, deps, _ = _family_runner(family)
+    deps.whatsapp.connection = connection
+    reply = await runner.handle("manda un mensaje a Sergio")
+    assert reply is not None and reply.text and "WhatsApp" in reply.text
+    assert reply.whole_request and reply.after is None
+    assert not family and not deps.whatsapp.voice_notes
 
 
 @pytest.mark.asyncio

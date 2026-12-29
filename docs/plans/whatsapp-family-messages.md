@@ -3,7 +3,7 @@
 - Status: `in-progress`
 - Owner: household
 - Created: 2026-10-29
-- Last updated: 2026-10-29
+- Last updated: 2026-12-29
 - Feature doc: [Photos to WhatsApp](../features/whatsapp-photos.md) (extended with messages)
 - Builds on: [Photos to the family WhatsApp group](whatsapp-photos.md)
 
@@ -182,3 +182,15 @@ messages, video.
   went from 3 s to 5 s. Replaying both head-test recordings: 17 touches in the touch phases, none when
   untouched, none on the breathing run. Also: the post-activation queue warned once per dropped frame
   (6,912 lines in the 90 s test); it now warns once per filling and logs the total when cleared.
+
+## 2026-12-29
+
+The message service had logged out and the separate call store had no linked device. Check status after resolving the recipient and before asking for speech. Test both offline and connected responses. A disconnect during recording can still prevent delivery. Both links require phone approval.
+
+### Verification on 2026-12-29
+
+The sustained wake and offline message regressions failed before the fixes.
+`pytest tests/test_acoustic_wake_word.py tests/test_quick_commands.py tests/test_whatsapp.py tests/test_openai_live.py -q`
+passed 369 tests. The console and rejected-wake integration checks passed 107 tests after the console fake
+declared its replay support. `ruff check . --fix && ruff format . && mypy --pretty --show-error-codes && pytest tests/ -v`
+passed with 3,878 tests and four optional simulator/native checks skipped. Live household acceptance is pending.
