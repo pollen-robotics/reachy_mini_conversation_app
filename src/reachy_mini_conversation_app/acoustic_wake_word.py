@@ -94,6 +94,8 @@ class OpenWakeWordDetector:
         self._samples = 0
         self._last_detection_sample = -COOLDOWN_SAMPLES
         self._last_shadow_samples = dict.fromkeys(self._shadow_heads, -COOLDOWN_SAMPLES)
+        self._active_head = ""
+        self._rearmed = False
         self._detections = 0
         self._suppressed = 0
         self._sample_rate: int | None = None
@@ -228,11 +230,16 @@ class OpenWakeWordDetector:
                 self._score_observer(score)
             self._track_shadow_fires(prediction, instant)
             self._track_score_event(score, head, prediction)
+            if self._rearmed and (score < self._threshold or head != self._active_head):
+                self._last_detection_sample = -COOLDOWN_SAMPLES
+                self._rearmed = False
+            self._active_head = head if score >= self._threshold else ""
             if score < self._threshold:
                 continue
             if instant - self._last_detection_sample < COOLDOWN_SAMPLES:
                 self._suppressed += 1
                 continue
+            self._rearmed = False
             self._last_detection_sample = instant
             self._detections += 1
             self._event_detected = True
@@ -282,8 +289,8 @@ class OpenWakeWordDetector:
         self._event_detected = False
 
     def rearm(self) -> None:
-        """Let the next score over the threshold wake again at once, keeping the stream (after a rejected wake)."""
-        self._last_detection_sample = -COOLDOWN_SAMPLES
+        """Accept a new wake immediately while suppressing the tail of the rejected one."""
+        self._rearmed = True
         self._event_peak = None
         self._event_detected = False
 
@@ -296,6 +303,8 @@ class OpenWakeWordDetector:
         self._sample_rate = None
         self._last_detection_sample = -COOLDOWN_SAMPLES
         self._last_shadow_samples = dict.fromkeys(self._shadow_heads, -COOLDOWN_SAMPLES)
+        self._active_head = ""
+        self._rearmed = False
         self._model.reset()
 
     def metrics_snapshot(self) -> WakeWordMetricsSnapshot:

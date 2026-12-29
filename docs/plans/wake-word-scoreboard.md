@@ -1,7 +1,7 @@
 # Plan: Measure the wake word, then improve it every night
 
 - Status: `in-progress` (build steps 1–4 live on the Mac mini since 2026-10-31 17:58; first night 2026-11-01 02:15)
-- Last updated: 2026-12-01
+- Last updated: 2026-12-29
 - Feature docs: [Wake learning](../features/wake-learning.md), [Wake word](../features/wake-word.md),
   [Hybrid runtime](../features/hybrid-runtime.md),
   [Wake clip capture](../features/wake-clip-capture.md), [Phone admin app](../features/phone-admin-app.md)
@@ -423,3 +423,15 @@ Every variant fit the false-fire budget at its lowest threshold (0.2), so the bu
 | 2026-12-01 | Re-fire rule deployed (17:58). On the mini `WAKE_TRAIN_WEEKDAY=2`: the first weekly training runs that night (Wednesday 2026-12-02, 02:15) on 7 kept days, then every Wednesday. |
 | 2026-12-20 | The second look dropped a real request (09:39, "¿cuál es la frase del día?") whose name and words the room transcript held. At Eduardo's request, a failed look no longer drops a wake when that transcript has the name and at least four words after it. Of 29 drops since 12-14 it would have kept 1 or 2 (one real, one probably false). Check the `second_look_overruled` records around 2026-12-27: were they real calls? |
 | 2026-12-20 | Asleep, "Richie" said alone twice (22:23) woke him and was then dropped by the second look: left to pick the language the models heard Chinese or nothing; told English, the accurate model heard "Richie." both times. At Eduardo's request each second-look window now gets that English listen. Replaying the 71 drops from 12-06 to 12-20 it kept 11 (5 sound like calls, 1 room talk, 5 unclear). Check `model=accurate_en` second looks around 2026-12-27 for false wakes. |
+
+## 2026-12-29
+
+Seven rejected detections in three seconds prompted a change to rearming. Keep the stream warm, suppress the same sustained score, and test that a second call after a gap still works. A real repeated call with no score drop on the same head may wait for the cooldown.
+
+### Verification on 2026-12-29
+
+The sustained wake and offline message regressions failed before the fixes.
+`pytest tests/test_acoustic_wake_word.py tests/test_quick_commands.py tests/test_whatsapp.py tests/test_openai_live.py -q`
+passed 369 tests. The console and rejected-wake integration checks passed 107 tests after the console fake
+declared its replay support. `ruff check . --fix && ruff format . && mypy --pretty --show-error-codes && pytest tests/ -v`
+passed with 3,878 tests and four optional simulator/native checks skipped. Live household acceptance is pending.

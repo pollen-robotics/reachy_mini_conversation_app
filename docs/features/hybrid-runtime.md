@@ -1179,7 +1179,8 @@ the 90 s head test on 2026-10-29 had logged 6,912 warnings. Test:
 - **No deafness after a rejected wake.** After the name check rejects a fire, the wake model carries on where it
   was (`OpenWakeWordDetector.rearm`) when it was paused for at most 1.5 s (`_ACOUSTIC_RESUME_S`).
   - Before, the epoch change reset it, which left it deaf for about 1.3 s while its window refilled.
-  - Its 3 s cooldown also swallowed a repeated call.
+  - After a rejection, a continuous score from the same head keeps its 3 s cooldown. A drop below
+    threshold or a different winning head lets a new call through immediately (2026-12-29).
   - Longer pauses (a local command, a conversation) still reset it.
 - **Records.** The clip recorder is fed in `LOCAL_COMMAND` too, so fire clips keep 1.5 s after the fire. It starts
   over after a gap of more than 1 s (a conversation), and waiting clips are written when a conversation starts.
@@ -1207,3 +1208,11 @@ the 90 s head test on 2026-10-29 had logged 6,912 warnings. Test:
   - `test_missed_calls_are_marked_from_now_and_need_wake_clips`;
   - `test_a_recording_of_the_name_holds_wakes_and_returns_the_voice`.
 
+
+### Verification on 2026-12-29
+
+The sustained wake and offline message regressions failed before the fixes.
+`pytest tests/test_acoustic_wake_word.py tests/test_quick_commands.py tests/test_whatsapp.py tests/test_openai_live.py -q`
+passed 369 tests. The console and rejected-wake integration checks passed 107 tests after the console fake
+declared its replay support. `ruff check . --fix && ruff format . && mypy --pretty --show-error-codes && pytest tests/ -v`
+passed with 3,878 tests and four optional simulator/native checks skipped. Live household acceptance is pending.

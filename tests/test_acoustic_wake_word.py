@@ -372,6 +372,16 @@ def test_float32_scores_reach_the_wake_records_as_plain_numbers(tmp_path: Path) 
     assert type(detection.score) is float
 
 
+def test_rearming_does_not_repeat_the_same_sustained_wake() -> None:
+    """A single sustained sound should cause just one name check."""
+    detector = acoustic_wake_word.OpenWakeWordDetector(FakeWakeModel(scores=[0.6, 0.6, 0.6, 0.1, 0.8]))
+    frame = bytes(FRAME_SAMPLES * 2)
+    assert detector.process_audio(frame, SAMPLE_RATE) is not None
+    detector.rearm()
+    assert detector.process_audio(frame * 3, SAMPLE_RATE) is None
+    assert detector.process_audio(frame, SAMPLE_RATE) is not None
+
+
 def test_rearming_lets_a_repeated_call_wake_inside_the_cooldown() -> None:
     """After a rejected wake the next fire counts at once, without waiting out the 3 s or a fresh stream."""
     detector = acoustic_wake_word.OpenWakeWordDetector(FakeWakeModel(scores=[0.9, 0.1, 0.9, 0.1, 0.9]))

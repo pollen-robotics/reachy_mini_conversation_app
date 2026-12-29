@@ -6341,6 +6341,9 @@ async def test_a_rejected_wake_keeps_listening_without_a_reset_and_its_record_sa
         resets = model.resets
 
         await runtime.handle_frame((16000, np.full(1280, 222, dtype=np.int16)), capture_sequence=3)
+        assert runtime.mode is RuntimeMode.LOCAL_AMBIENT
+        await runtime.handle_frame((16000, np.full(1280, 111, dtype=np.int16)), capture_sequence=4)
+        await runtime.handle_frame((16000, np.full(1280, 222, dtype=np.int16)), capture_sequence=5)
         for _ in range(200):
             if sum(event["kind"] == "wake" for event in _wake_events(tmp_path)) == 2:
                 break
