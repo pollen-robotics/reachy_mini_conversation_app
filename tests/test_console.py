@@ -80,6 +80,8 @@ async def _wait_until(predicate: Any, timeout: float = 1.0) -> None:
 class _HybridTestHandler:
     """Provider stub whose lifecycle records the loop that owns it."""
 
+    supports_burst_audio_replay = True
+
     def __init__(self, *, connect_gate: threading.Event | None = None) -> None:
         self.output_queue: asyncio.Queue[Any] = asyncio.Queue()
         self.started = threading.Event()
