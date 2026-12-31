@@ -39,7 +39,7 @@ from websockets.exceptions import ConnectionClosed
 from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.qr_code import qr_svg
 from reachy_mini_conversation_app.whatsapp import WhatsAppLink
-from reachy_mini_conversation_app.admin.hats import HatError, link_hat, clear_hat, read_hats
+from reachy_mini_conversation_app.admin.hats import HatError, link_hat, clear_hat, link_card, read_hats
 from reachy_mini_conversation_app.admin.wake import WakeWord, WakeReminder
 from reachy_mini_conversation_app.json_lines import JsonLines
 from reachy_mini_conversation_app.admin.costs import PERIODS, breakdown
@@ -955,6 +955,23 @@ def create_app(
         except HatError as error:
             return _error(str(error), 409)
         audit.append({"who": _who(request), "action": "hat linked", "target": profile})
+        return JSONResponse(await read_hats(http, settings.daemon_url), headers=_NO_STORE)
+
+    @app.post("/api/hats/card")
+    async def _link_card(request: Request) -> Response:
+        payload = await _json_body(request)
+        if isinstance(payload, Response):
+            return payload
+        game, language = payload.get("game"), payload.get("language")
+        if not isinstance(game, str) or not isinstance(language, str):
+            return _error("game and language are required", 400)
+        try:
+            await link_card(http, settings.daemon_url, game, language)
+        except ValueError:
+            return _error("There is no such card.", 422)
+        except HatError as error:
+            return _error(str(error), 409)
+        audit.append({"who": _who(request), "action": "card made", "target": game})
         return JSONResponse(await read_hats(http, settings.daemon_url), headers=_NO_STORE)
 
     @app.post("/api/hats/clear")

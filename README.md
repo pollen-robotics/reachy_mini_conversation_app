@@ -730,13 +730,15 @@ Built-in motion content is published as open Hugging Face datasets:
 - Dances: [`pollen-robotics/reachy-mini-dances-library`](https://huggingface.co/datasets/pollen-robotics/reachy-mini-dances-library)
 
 <details>
-<summary>Hats (NFC accessory kit)</summary>
+<summary>Hats and cards (NFC accessory kit)</summary>
 
 With Pollen's NFC kit in his head, a hat with an NFC tag makes Reachy play its character, in its voice, from his
 next conversation until the hat comes off; his own instructions, tools and language stay. A tag carries a profile
 name in the format Pollen's app writes (`hf_<profile>`, `usr_<profile>`), so the pack's crown, chef hat and pirate
-hat work as they come (`queen_antennette`, which plays King Antennón, `chef_bot_appetit`, `captain_circuit`). The Hats sheet in the admin
-app's settings gives a hat on his head another character. Needs the Reachy Mini daemon 1.15 or later; without a
+hat work as they come (`queen_antennette`, which plays King Antennón, `chef_bot_appetit`, `captain_circuit`). Story and game
+cards work through the same reader: a card with an NTAG21x sticker, slipped into a hat with a slot, plays its story or
+kids' game, and taking it out pauses it (`card:<game>:<language>`). The Hats and cards sheet in the admin app's
+settings writes both kinds of tag. Needs the Reachy Mini daemon 1.15 or later; without a
 reader nothing changes. Details: [docs/features/nfc-hats.md](docs/features/nfc-hats.md).
 
 </details>

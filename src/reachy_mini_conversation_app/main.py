@@ -24,7 +24,7 @@ from reachy_mini_conversation_app.utils import (
     settings_behind_privacy_prompt,
 )
 from reachy_mini_conversation_app.privacy import PRIVACY, quiet_now, listening_allowed
-from reachy_mini_conversation_app.nfc_hats import STING_RATE, HAT_ON_NOTE, HatStings, HatWatcher, HatGreetings
+from reachy_mini_conversation_app.nfc_hats import STING_RATE, HAT_ON_NOTE, Card, HatStings, HatWatcher, HatGreetings
 from reachy_mini_conversation_app.wake_clips import WakeClipRecorder, wake_clips_directory
 from reachy_mini_conversation_app.control_api import ControlApi, load_or_create_token, start_control_server
 from reachy_mini_conversation_app.phone_story import PhoneStories
@@ -1630,7 +1630,29 @@ def run(
         if profile is not None:
             queue_intent_move(movement_manager, "amazed")  # blocks while the move library first loads
 
-    hats = HatWatcher(daemon_url, hat_changed)
+    def card_changed(card: Card | None) -> None:
+        """Play the story or game of a card put in his hat, waking him for it; pause it when the card comes out."""
+        runtime, host = hybrid_runtime, deps.games
+        loop = runtime.loop if runtime is not None else None
+        if runtime is None or host is None or loop is None:
+            return
+
+        async def on_runtime_loop() -> None:
+            if card is None:
+                host.card_out()
+                return
+            if not listening_allowed() or (deps.calls is not None and deps.calls.busy):
+                logger.info("Card not played: privacy, quiet hours or a call")
+                return
+            if movement_manager.sleeping:
+                movement_manager.wake_up()
+                runtime.set_asleep(False)
+            runtime.request_close("card")
+            host.card_in(card.game, card.language)
+
+        asyncio.run_coroutine_threadsafe(on_runtime_loop(), loop)
+
+    hats = HatWatcher(daemon_url, hat_changed, card_changed)
     if PRIVACY.on:
         privacy_changed(True)
 

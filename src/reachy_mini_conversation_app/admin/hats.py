@@ -1,4 +1,4 @@
-"""Hats as the admin app shows them: the hat on the reader in Reachy's head, and giving it a character.
+"""Hats and cards as the admin app shows them: the tag on the reader in Reachy's head, and writing it.
 
 Talks to the Reachy Mini daemon's NFC routes (``/api/nfc``) directly; the running app only reads tags (nfc_hats.py).
 """
@@ -8,8 +8,9 @@ from typing import Any, Final
 import httpx
 
 from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.nfc_hats import hat_token, hat_profile
+from reachy_mini_conversation_app.nfc_hats import Card, tag_card, hat_token, card_token, hat_profile
 from reachy_mini_conversation_app.personality import list_personalities
+from reachy_mini_conversation_app.games.catalog import GAMES, KIDS_GAMES
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME, canonical_profile_name
 
 
@@ -17,11 +18,11 @@ from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME, can
 WRITE_TIMEOUT_S: Final[float] = 15.0
 # The daemon's stable result codes, as the household reads them.
 WRITE_ERRORS: Final[dict[str, str]] = {
-    "NO_TAG": "There is no hat on his head.",
-    "TOO_LONG": "That name does not fit on this hat's tag.",
-    "LOCKED": "This hat's tag is locked and cannot be changed.",
-    "UNKNOWN_TAG": "This hat's tag is not one the reader can write.",
-    "COLLISION": "There is more than one tag on the reader. Put on just one hat.",
+    "NO_TAG": "There is no hat or card on his head.",
+    "TOO_LONG": "That name does not fit on this tag.",
+    "LOCKED": "This tag is locked and cannot be changed.",
+    "UNKNOWN_TAG": "This tag is not one the reader can write.",
+    "COLLISION": "There is more than one tag on the reader. Leave just one.",
     "BUSY": "The reader is busy. Try again.",
     "NOT_CONNECTED": "The hat reader is not connected.",
     "LINK_LOST": "The hat reader stopped answering.",
@@ -37,6 +38,15 @@ def hat_choices() -> list[str]:
     """Return the profiles a hat can be given: every personality but his everyday one."""
     everyday = canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE)
     return [name for name in list_personalities() if name not in (everyday, DEFAULT_PROFILE_NAME)]
+
+
+def card_choices() -> list[dict[str, Any]]:
+    """Return what a card can play, the stories and the kids' games, each with its languages."""
+    return [
+        {"game": game.key, "languages": list(game.languages)}
+        for game in GAMES.values()
+        if game.kind == "story" or game.key in KIDS_GAMES
+    ]
 
 
 async def read_hats(http: httpx.AsyncClient, daemon_url: str) -> dict[str, Any]:
@@ -68,8 +78,14 @@ async def read_hats(http: httpx.AsyncClient, daemon_url: str) -> dict[str, Any]:
     if on_reader.get("present"):
         content = on_reader.get("content") if isinstance(on_reader.get("content"), str) else None
         profile = hat_profile(content)
-        hat = {"profile": profile, "blank": bool(on_reader.get("blank")), "unknown": profile is None and bool(content)}
-    return {"reader": True, "problem": None, "hat": hat, "choices": choices}
+        card = tag_card(content)
+        hat = {
+            "profile": profile,
+            "card": {"game": card.game, "language": card.language} if card is not None else None,
+            "blank": bool(on_reader.get("blank")),
+            "unknown": profile is None and card is None and bool(content),
+        }
+    return {"reader": True, "problem": None, "hat": hat, "choices": choices, "cards": card_choices()}
 
 
 async def _write(http: httpx.AsyncClient, url: str, body: dict[str, Any]) -> None:
@@ -80,11 +96,11 @@ async def _write(http: httpx.AsyncClient, url: str, body: dict[str, Any]) -> Non
     if response.status_code == 503:
         raise HatError("The hat reader is switched off.")
     if response.status_code != 200:
-        raise HatError("The hat was not changed.")
+        raise HatError("The tag was not changed.")
     result = response.json()
     if not result.get("success"):
         code = str(result.get("error") or "")
-        raise HatError(WRITE_ERRORS.get(code, "The hat was not changed."))
+        raise HatError(WRITE_ERRORS.get(code, "The tag was not changed."))
 
 
 async def link_hat(http: httpx.AsyncClient, daemon_url: str, profile: str) -> None:
@@ -92,6 +108,13 @@ async def link_hat(http: httpx.AsyncClient, daemon_url: str, profile: str) -> No
     if profile not in hat_choices():
         raise ValueError(f"unknown personality {profile!r}")
     await _write(http, f"{daemon_url}/api/nfc/write", {"text": hat_token(profile)})
+
+
+async def link_card(http: httpx.AsyncClient, daemon_url: str, game: str, language: str) -> None:
+    """Make the tag on Reachy's head a card that plays ``game`` in ``language``."""
+    if not any(choice["game"] == game and language in choice["languages"] for choice in card_choices()):
+        raise ValueError(f"no card for {game!r} in {language!r}")
+    await _write(http, f"{daemon_url}/api/nfc/write", {"text": card_token(Card(game, language))})
 
 
 async def clear_hat(http: httpx.AsyncClient, daemon_url: str) -> None:

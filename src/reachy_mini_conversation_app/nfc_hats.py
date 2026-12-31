@@ -6,6 +6,9 @@ Pollen's conversation app writes (``hf_<profile>`` for a bundled profile, ``usr_
 ``user_personalities/``), so the hats of Pollen's accessory pack work as they come. While a hat is worn, its profile's
 instructions are added to the household's own (prompts.py) and its voice replaces his (console.py); taking it off
 puts both back.
+
+The reader also takes story and game cards, slipped into the book hat: ``card:<game>:<language>``. A card in plays
+its story or game; taken out, it pauses (``GameHost.card_in`` and ``card_out``).
 """
 
 import re
@@ -20,6 +23,7 @@ from dataclasses import dataclass
 from collections.abc import Callable
 
 from reachy_mini_conversation_app.config import USER_PERSONALITIES_DIRNAME
+from reachy_mini_conversation_app.games.catalog import GAMES
 from reachy_mini_conversation_app.profile_store import ProfileFormatError, read_profile
 from reachy_mini_conversation_app.games.kids_audio import JINGLE_DB, leveled
 from reachy_mini_conversation_app.games.big_brain_audio import RATE, Audio, Sounds
@@ -30,11 +34,12 @@ logger = logging.getLogger(__name__)
 TAG_PATH: Final[str] = "/api/nfc/tag"
 BUILTIN_PREFIX: Final[str] = "hf_"
 USER_PREFIX: Final[str] = "usr_"
+CARD_PREFIX: Final[str] = "card"
 POLL_INTERVAL_S: Final[float] = 0.5
 # No reader (an older daemon, the kit not plugged in, the daemon restarting): ask less often.
 UNAVAILABLE_POLL_INTERVAL_S: Final[float] = 5.0
 REQUEST_TIMEOUT_S: Final[float] = 2.0
-# A hat knocked askew and put straight again is not two changes of character.
+# A hat knocked askew, or a card that misses a read as he moves, is not two changes.
 REMOVAL_GRACE_S: Final[float] = 2.0
 # Reachy wakes and greets a hat put on him at most this often: kids swap hats, and each greeting opens a session.
 HAT_GREETING_INTERVAL_S: Final[float] = 5.0
@@ -75,6 +80,28 @@ def hat_profile(token: str | None) -> str | None:
     except (FileNotFoundError, ProfileFormatError):
         return None
     return profile
+
+
+@dataclass(frozen=True)
+class Card:
+    """A story or game card: the game it plays (a ``GAMES`` key) and in which language."""
+
+    game: str
+    language: str
+
+
+def card_token(card: Card) -> str:
+    """Return the text written on the tag of ``card``."""
+    return f"{CARD_PREFIX}:{card.game}:{card.language}"
+
+
+def tag_card(token: str | None) -> Card | None:
+    """Return the card a tag's text makes, or None when it names no game here or a language it is not played in."""
+    parts = (token or "").strip().split(":")
+    if len(parts) != 3 or parts[0] != CARD_PREFIX:
+        return None
+    game = GAMES.get(parts[1])
+    return Card(game.key, parts[2]) if game is not None and parts[2] in game.languages else None
 
 
 _worn: str | None = None
@@ -159,27 +186,36 @@ def tag_reading(payload: dict[str, Any]) -> TagReading:
 
 
 class HatWatcher:
-    """Poll the daemon's NFC reader in the background and report when Reachy puts on or takes off a hat."""
+    """Poll the daemon's NFC reader in the background and report each hat put on or taken off, and each card."""
 
     def __init__(
         self,
         daemon_url: str,
         on_change: Callable[[str | None], None],
+        on_card: Callable[[Card | None], None],
         *,
         fetch: TagFetcher | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """Prepare a watcher for the daemon at ``daemon_url``; ``on_change`` gets the new hat's profile, or None."""
+        """Prepare a watcher for the daemon at ``daemon_url``; ``on_change`` gets the new hat's profile, or None.
+
+        ``on_card`` gets the card put in, or None when it is taken out.
+        """
         self._url = daemon_url.rstrip("/") + TAG_PATH
         self._on_change = on_change
+        self._on_card = on_card
         self._fetch = fetch if fetch is not None else self._fetch_http
         self._clock = clock
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._available: bool | None = None
+        self._answered = False  # whether the reader has ever answered
         self._last_uid: str | None = None
         self._absent_since: float | None = None
         self._unknown_token: str | None = None
+        self._card: Card | None = None
+        self._last_read: tuple[str | None, str | None] | None = None  # UID and text of the last tag that read
+        self._last_read_at = 0.0
 
     def start(self) -> None:
         """Start polling; a no-op when already running."""
@@ -213,35 +249,59 @@ class HatWatcher:
 
     def _settle(self, reading: TagReading) -> None:
         global _worn
+        now = self._clock()
         if reading.present and not reading.readable:
             # Its text has not come through yet: the same tag stays what it was (older daemons give no UID, so
             # any tag is the same one); a new tag is no hat until its text reads.
             if reading.uid is None or reading.uid == self._last_uid:
                 self._absent_since = None
                 return
-            wanted = None
+            wanted, card = None, None
         else:
             wanted = hat_profile(reading.content) if reading.present else None
-        if reading.present and reading.content and wanted is None and reading.content != self._unknown_token:
-            logger.info("A tag on the reader names no profile this robot has")
-        self._unknown_token = reading.content if reading.present and wanted is None else None
+            card = tag_card(reading.content) if reading.present else None
+        unknown = reading.present and wanted is None and card is None
+        if unknown and reading.content and reading.content != self._unknown_token:
+            logger.info("A tag on the reader names no profile, story or game this robot has")
+        self._unknown_token = reading.content if unknown else None
         self._last_uid = reading.uid if reading.present else self._last_uid
-        if wanted == _worn:
+        # A card in the slot when the app starts, or written where it lies (the admin app), was not just put in.
+        already_there = not self._answered or self._just_written(reading, now)
+        self._answered = True
+        if reading.present and reading.readable:
+            self._last_read, self._last_read_at = (reading.uid, reading.content), now
+        if wanted == _worn and card == self._card:
             self._absent_since = None
             return
-        if wanted is None and not reading.present:
-            now = self._clock()
+        if not reading.present:
             if self._absent_since is None:
                 self._absent_since = now
             if now - self._absent_since < REMOVAL_GRACE_S:
                 return
         self._absent_since = None
-        _worn = wanted
-        logger.info("Hat %s", f"on: {wanted}" if wanted is not None else "off")
-        try:
-            self._on_change(wanted)
-        except Exception as error:  # the watcher must outlive whatever the app does with a change
-            logger.warning("Reacting to a hat change failed: %s", error)
+        if wanted != _worn:
+            _worn = wanted
+            logger.info("Hat %s", f"on: {wanted}" if wanted is not None else "off")
+            try:
+                self._on_change(wanted)
+            except Exception as error:  # the watcher must outlive whatever the app does with a change
+                logger.warning("Reacting to a hat change failed: %s", error)
+        if card != self._card:
+            self._card = card
+            logger.info("Card %s", f"in: {card.game} ({card.language})" if card is not None else "out")
+            if card is not None and already_there:
+                return
+            try:
+                self._on_card(card)
+            except Exception as error:
+                logger.warning("Reacting to a card failed: %s", error)
+
+    def _just_written(self, reading: TagReading, now: float) -> bool:
+        """Whether the tag that lay here a moment ago is still here, with another text."""
+        if self._last_read is None or reading.uid is None or now - self._last_read_at >= REMOVAL_GRACE_S:
+            return False
+        uid, content = self._last_read
+        return reading.uid == uid and reading.content != content
 
     def _run(self) -> None:
         while not self._stop_event.is_set():

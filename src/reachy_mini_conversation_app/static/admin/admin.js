@@ -11,7 +11,7 @@ const state = {
 // A request that hangs (the phone woke up, Tailscale reconnected) gives up instead of freezing the screen.
 const GET_TIMEOUT_MS = 20000;
 const CHANGE_TIMEOUT_MS = 45000;
-const SLOW_TIMEOUT_MS = { "/api/restart": 180000, "/api/hats/link": 20000, "/api/hats/clear": 20000 };
+const SLOW_TIMEOUT_MS = { "/api/restart": 180000, "/api/hats/link": 20000, "/api/hats/card": 20000, "/api/hats/clear": 20000 };
 
 async function send(path, options, timeout) {
   const controller = new AbortController();
@@ -3312,7 +3312,8 @@ const CHANGES = {
   "personality changed": () => "changed Reachy's personality",
   "personality reset": () => "put Reachy's personality back to the original",
   "hat linked": (t) => `made the hat on Reachy's head ${hatName(t)}`,
-  "hat cleared": () => "cleared the hat on Reachy's head",
+  "card made": (t) => `made a card for ${gameName(t)}`,
+  "hat cleared": () => "cleared the hat or card on Reachy's head",
   "memory corrected": (t) => (t ? `corrected something Reachy remembers about ${subjectName(t)}` : "corrected a memory"),
   "memory forgotten": (t) => (t ? `made Reachy forget something about ${subjectName(t)}` : "made Reachy forget something"),
   "picture deleted": (t) => (t === "photos" ? "deleted a photo" : "deleted a picture"),
@@ -3880,7 +3881,7 @@ for (const button of document.querySelectorAll("[data-close]")) {
   button.addEventListener("click", () => button.closest("dialog").close());
 }
 
-// Hats ------------------------------------------------------------------------------------------
+// Hats and cards ------------------------------------------------------------------------------------------
 
 const HAT_NAMES = { captain_circuit: "Captain Circuit", chef_bot_appetit: "Chef Bot Appétit", queen_antennette: "King Antennón (crown)" };
 
@@ -3894,7 +3895,41 @@ async function openHats() {
   if (!$("#hats-sheet").open) $("#hats-sheet").showModal();
   const hats = await run(null, () => api("/api/hats"));
   if (hats) renderHats(hats);
-  else $("#hats-body").replaceChildren(el("div", { className: "empty" }, [icon("alert"), el("p", {}, "The hats can't be checked right now.")]));
+  else $("#hats-body").replaceChildren(el("div", { className: "empty" }, [icon("alert"), el("p", {}, "The hat reader can't be checked right now.")]));
+}
+
+const LANGUAGE_NAMES = { es: "Spanish", it: "Italian", en: "English" };
+
+function tagName(hat) {
+  if (hat.profile) return hatName(hat.profile);
+  if (hat.card) return `${gameName(hat.card.game)}, in ${LANGUAGE_NAMES[hat.card.language]}`;
+  return hat.unknown ? "A tag from another robot" : "A blank hat or card";
+}
+
+// Stories are told in the language picked here, as on the Stories tab; games in the Games tab's.
+function cardRows(hats) {
+  const { language, storyLanguage } = gamePrefs();
+  const languages = el("div", { className: "segmented", role: "tablist", ariaLabel: "Story language" }, STORY_LANGUAGES.map(([code, label]) => {
+    const button = el("button", { type: "button", role: "tab", ariaSelected: String(code === storyLanguage) }, label);
+    button.addEventListener("click", () => {
+      saveGamePrefs({ storyLanguage: code });
+      showGameOptions();
+      renderHats(hats);
+    });
+    return button;
+  }));
+  const rows = hats.cards.map(({ game, languages: spoken }) => {
+    const wanted = isStory(game) ? storyLanguage : language;
+    const card = { game, language: spoken.includes(wanted) ? wanted : spoken[0] };
+    const current = hats.hat.card && hats.hat.card.game === card.game && hats.hat.card.language === card.language;
+    const row = el("button", { className: "row", type: "button", disabled: Boolean(current) }, [
+      el("span", { className: "row-text" }, el("span", { className: "row-label" }, gameName(game))),
+      current ? icon("check") : null,
+    ]);
+    row.addEventListener("click", () => linkCard(row, card, hats.hat));
+    return row;
+  });
+  return [el("p", { className: "hint" }, "Make it a card that plays:"), languages, el("div", { className: "panel" }, rows)];
 }
 
 function renderHats(hats) {
@@ -3903,13 +3938,14 @@ function renderHats(hats) {
     return;
   }
   const hat = hats.hat;
-  const now = !hat ? "Nothing on his head" : hat.profile ? hatName(hat.profile) : hat.unknown ? "A hat from another robot" : "A hat with no character yet";
+  const now = hat ? tagName(hat) : "Nothing on his head";
   const parts = [el("div", { className: "panel" }, el("div", { className: "row" }, [
     icon("kid"),
     el("span", { className: "row-text" }, [el("span", { className: "row-sub" }, "On his head now"), el("span", { className: "row-label" }, now)]),
   ]))];
   if (hat) {
-    parts.push(el("p", { className: "hint" }, "Give this hat a character:"));
+    parts.push(...cardRows(hats));
+    parts.push(el("p", { className: "hint" }, "Or a hat with a character:"));
     parts.push(el("div", { className: "panel" }, hats.choices.map((profile) => {
       const current = hat.profile === profile;
       const row = el("button", { className: "row", type: "button", disabled: current }, [
@@ -3919,29 +3955,39 @@ function renderHats(hats) {
       row.addEventListener("click", () => linkHat(row, profile, hat));
       return row;
     })));
-    if (hat.profile || hat.unknown) {
-      const clear = el("button", { className: "pill soft small", type: "button" }, [icon("x"), "Clear this hat"]);
+    if (!hat.blank) {
+      const clear = el("button", { className: "pill soft small", type: "button" }, [icon("x"), "Clear it"]);
       clear.addEventListener("click", async () => {
-        if (!(await ask({ title: "Clear this hat?", body: "It goes back to having no character.", yes: "Clear", danger: true }))) return;
+        if (!(await ask({ title: "Clear it?", body: "The hat or card goes back to blank.", yes: "Clear", danger: true }))) return;
         const updated = await run(clear, () => api("/api/hats/clear", { method: "POST", body: {} }));
         if (updated) {
-          toast("Hat cleared.");
+          toast("Cleared.");
           renderHats(updated);
         }
       });
       parts.push(clear);
     }
   } else {
-    parts.push(el("p", { className: "hint" }, "Put a hat on his head to give it a character."));
+    parts.push(el("p", { className: "hint" }, "Put a hat on his head, or a card in his hat, to set it up."));
   }
   $("#hats-body").replaceChildren(...parts);
 }
 
-async function linkHat(row, profile, hat) {
-  if (hat.profile || hat.unknown) {
-    const was = hat.profile ? hatName(hat.profile) : "another character";
-    if (!(await ask({ title: `Make it ${hatName(profile)}?`, body: `This hat is ${was} now.`, yes: "Change" }))) return;
+async function confirmChange(name, hat) {
+  return hat.blank || ask({ title: `Make it ${name}?`, body: `Now: ${tagName(hat)}.`, yes: "Change" });
+}
+
+async function linkCard(row, card, hat) {
+  if (!(await confirmChange(gameName(card.game), hat))) return;
+  const updated = await run(row, () => api("/api/hats/card", { method: "POST", body: card }));
+  if (updated) {
+    toast("Card ready. Take it out and put it back in to play it.");
+    renderHats(updated);
   }
+}
+
+async function linkHat(row, profile, hat) {
+  if (!(await confirmChange(hatName(profile), hat))) return;
   const updated = await run(row, () => api("/api/hats/link", { method: "POST", body: { profile } }));
   if (updated) {
     toast(`This hat is ${hatName(profile)} now.`);
@@ -4232,7 +4278,7 @@ function renderSettings() {
   open.addEventListener("click", () => openPersonality());
   const hatsRow = el("button", { className: "row open-row", type: "button" }, [
     icon("kid"),
-    el("span", { className: "row-text" }, [el("span", { className: "row-label" }, "Hats"), el("span", { className: "row-sub" }, "Characters he plays when he wears one")]),
+    el("span", { className: "row-text" }, [el("span", { className: "row-label" }, "Hats and cards"), el("span", { className: "row-sub" }, "Characters he wears, and cards that play a story")]),
     icon("chevron"),
   ]);
   hatsRow.addEventListener("click", () => openHats());

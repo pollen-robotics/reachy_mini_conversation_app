@@ -118,6 +118,8 @@ monedita de plata. The rhythm, the length (17–18 s) and the antennas stay the 
   game as `GameContext.kids` (the phone lobby can still switch it). Voice starts work as before, without kids
   mode. While a game runs, Home and the Games tab show it with Pause or Resume, End, and its join QR code
   (`GameContext.join_url`, drawn by the admin server at `GET /api/game/qr`).
+- **Starting by card:** a story or game card slid into Reachy's book hat starts it, and taking it out pauses it
+  ([hats and cards](nfc-hats.md)). The card is the yes; a story it starts counts as the kids'.
 - **Language:** the game speaks the language it was asked for in.
 - **While a game plays:** Spotify is paused (and not resumed afterwards), the game owns the e-ink screen (the
   music card waits), other announcements (Maribel's replies) wait until the game is paused or over, and the
@@ -328,7 +330,7 @@ flowchart LR
 
 ### Do not change without updating this document and its tests
 
-- Nothing starts without a yes: the spoken question, Gemini's rules-before-start, or a tap in the admin app.
+- Nothing starts without a yes: the spoken question, Gemini's rules-before-start, a tap in the admin app, or a card put in his hat.
 - A story the kids start is counted, and past 3 in this half of the day only a parent (voice or face) or the admin
   app starts one. A new way to start a story must go through `GameHost.start` with `by_parent` set honestly.
 - During a game every addressed request reaches the host first (quick commands and the cloud gate).

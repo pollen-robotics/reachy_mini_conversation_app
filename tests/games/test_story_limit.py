@@ -183,6 +183,18 @@ async def test_a_pat_past_the_limit_is_refused_out_loud(tmp_path: Path) -> None:
     assert reachy.said[-1] == "Ya les conté tres cuentos esta mañana. ¡En la tarde les cuento más!"
 
 
+@pytest.mark.asyncio
+async def test_a_card_past_the_limit_is_refused_out_loud(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nobody knows whose hand holds the card, so its story is the kids'."""
+    reachy = FakeReachy()
+    limit = _limit(tmp_path, _Clock(), told=PER_HALF)
+    host = GameHost(reachy.services, {"test_story": _limited_story(tmp_path, monkeypatch)}, limit)
+    host.card_in("test_story", "es")
+    await ticks(0.05)
+    assert host.state is GameState.IDLE
+    assert reachy.said == ["Ya les conté tres cuentos esta mañana. ¡En la tarde les cuento más!"]
+
+
 # Telling ---------------------------------------------------------------------------------------------
 
 

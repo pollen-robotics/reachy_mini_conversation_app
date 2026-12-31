@@ -837,9 +837,12 @@ def test_hats_with_the_daemon_down_show_no_reader(admin: Admin) -> None:
         missing = client.post("/api/hats/link", headers=SAME_ORIGIN, json={})
         refused = client.post("/api/hats/link", headers=SAME_ORIGIN, json={"profile": "captain_circuit"})
         cleared = client.post("/api/hats/clear", headers=SAME_ORIGIN, json={})
+        no_card = client.post("/api/hats/card", headers=SAME_ORIGIN, json={"game": "simon"})
+        card = client.post("/api/hats/card", headers=SAME_ORIGIN, json={"game": "simon", "language": "es"})
     assert payload["reader"] is False and payload["hat"] is None
     assert missing.status_code == 400
     assert refused.status_code == 409 and cleared.status_code == 409
+    assert no_card.status_code == 400 and card.status_code == 409
     assert admin.audit() == []
 
 

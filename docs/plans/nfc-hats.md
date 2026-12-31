@@ -1,7 +1,7 @@
 # Plan: Hats (NFC accessory kit)
 
 - Status: `in-progress`
-- Last updated: 2026-12-19
+- Last updated: 2026-12-31
 - Feature doc: [nfc-hats.md](../features/nfc-hats.md)
 
 ## Scope
@@ -46,8 +46,12 @@ comes off; the pack's three hats work as they come; the admin app gives a hat an
    note on `HybridRuntime.activate`, `HatGreetings` for when, taking a hat off stays silent. Done.
 8. Install the kit and try the three hats with the kids.
 
+9. Story and game cards (Eduardo, 2026-12-31): card in plays, card out pauses; written from the admin app. Built and
+   tested; the book hat's reading distance (about 4 mm) is being checked with a test print.
+
 ## Acceptance criteria
 
+- A card slid into the book hat plays its story within a few seconds; out, it pauses; back in, it plays on.
 - Putting the crown on wakes him and Queen Antennette greets whoever did it; the next "Richie" is answered by her in Kore's voice, in Spanish, and lights,
   timers and stories still work; with it off, the next is his own voice and character.
 - A hat knocked askew does not end a conversation.

@@ -16,13 +16,17 @@ from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.prompts import get_session_instructions
 from reachy_mini_conversation_app.nfc_hats import (
     STING_RATE,
+    REMOVAL_GRACE_S,
     HAT_GREETING_INTERVAL_S,
+    Card,
     HatStings,
     HatWatcher,
     HatGreetings,
+    tag_card,
     worn_hat,
     hat_token,
     hat_voice,
+    card_token,
     hat_profile,
 )
 from reachy_mini_conversation_app.personality import save_user_personality
@@ -31,6 +35,9 @@ from reachy_mini_conversation_app.games.big_brain_audio import write_wav
 
 PIRATE = {"present": True, "uid": "04A1", "content": "hf_captain_circuit", "readable": True, "blank": False}
 QUEEN = {"present": True, "uid": "04B2", "content": "hf_queen_antennette", "readable": True, "blank": False}
+HEN = {"present": True, "uid": "04C3", "content": "card:gallinita_roja:es", "readable": True, "blank": False}
+SIMON = {"present": True, "uid": "04D4", "content": "card:simon:en", "readable": True, "blank": False}
+BLANK = {"present": True, "uid": "04C3", "content": None, "readable": True, "blank": True}
 NOTHING = {"present": False}
 
 
@@ -67,9 +74,20 @@ class Clock:
         return self.now
 
 
-def watcher(reader: Reader, clock: Clock, changes: list[str | None]) -> HatWatcher:
-    """Return a watcher over ``reader`` that records each change in ``changes``."""
-    return HatWatcher("http://daemon", changes.append, fetch=reader, clock=clock)
+def watcher(
+    reader: Reader, clock: Clock, changes: list[str | None], cards: list[Card | None] | None = None
+) -> HatWatcher:
+    """Return a watcher over ``reader`` that records each hat change in ``changes`` and each card in ``cards``."""
+    on_card = cards.append if cards is not None else MagicMock()
+    return HatWatcher("http://daemon", changes.append, on_card, fetch=reader, clock=clock)
+
+
+def card_watcher() -> tuple[Reader, Clock, list[Card | None], HatWatcher]:
+    """Return a watcher that has already seen an empty reader, with the cards it reports."""
+    reader, clock, cards = Reader(), Clock(), []
+    hats = watcher(reader, clock, [], cards)
+    hats.poll_once()
+    return reader, clock, cards, hats
 
 
 def test_a_tag_names_a_bundled_or_a_user_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -211,7 +229,9 @@ def test_a_failing_reaction_does_not_stop_the_watcher() -> None:
     """What the app does with a change may fail; the hat still counts as worn."""
     reader = Reader()
     reader.tag = PIRATE
-    hats = HatWatcher("http://daemon", MagicMock(side_effect=RuntimeError("busy")), fetch=reader, clock=Clock())
+    hats = HatWatcher(
+        "http://daemon", MagicMock(side_effect=RuntimeError("busy")), MagicMock(), fetch=reader, clock=Clock()
+    )
 
     assert hats.poll_once()
     assert worn_hat() == "captain_circuit"
@@ -292,3 +312,89 @@ def test_a_hat_plays_its_own_sting_and_one_without_plays_none(tmp_path: Path) ->
     assert np.abs(sting).max() > np.abs(tone).max()  # levelled up to a jingle's loudness
     assert stings.get("chef_bot_appetit") is None
     assert HatStings(tmp_path / "missing").get("captain_circuit") is None
+
+
+def test_a_card_names_a_game_and_its_language() -> None:
+    """What the admin app writes reads back as the same card."""
+    card = Card("gallinita_roja", "it")
+    assert tag_card(card_token(card)) == card
+    assert hat_profile(card_token(card)) is None
+
+
+@pytest.mark.parametrize("text", ["card:nobody:es", "card:gallinita_roja:en", "card:gallinita_roja", "hf_x", "", None])
+def test_other_text_is_no_card(text: str | None) -> None:
+    """A game that is not here, a language it is not played in, or anything else plays nothing."""
+    assert tag_card(text) is None
+
+
+def test_a_card_is_reported_in_then_out_after_a_moment() -> None:
+    """A card plays at once; a missed read is not a removal, and a card taken out is one after the grace."""
+    reader, clock, cards, hats = card_watcher()
+    reader.tag = HEN
+    hats.poll_once()
+    hats.poll_once()
+    reader.tag = NOTHING
+    hats.poll_once()
+    reader.tag = HEN
+    clock.now = 1.0
+    hats.poll_once()
+    assert cards == [Card("gallinita_roja", "es")]
+    assert worn_hat() is None
+
+    reader.tag = NOTHING
+    hats.poll_once()
+    clock.now += REMOVAL_GRACE_S
+    hats.poll_once()
+    reader.tag = HEN
+    hats.poll_once()
+    assert cards == [Card("gallinita_roja", "es"), None, Card("gallinita_roja", "es")]
+
+
+def test_swapping_cards_reports_the_new_one_at_once() -> None:
+    """Another card does not wait for the first to count as out."""
+    reader, _, cards, hats = card_watcher()
+    reader.tag = HEN
+    hats.poll_once()
+    reader.tag = SIMON
+    hats.poll_once()
+    assert cards == [Card("gallinita_roja", "es"), Card("simon", "en")]
+
+
+def test_a_card_already_in_when_the_app_starts_does_not_play() -> None:
+    """A restart with a card left in his hat, even with the daemon up late, starts no story."""
+    reader, clock, cards = Reader(), Clock(), []
+    hats = watcher(reader, clock, [], cards)
+    reader.error = OSError("connection refused")
+    hats.poll_once()
+    reader.error, reader.tag = None, HEN
+    hats.poll_once()
+    assert cards == []
+
+
+def test_a_card_written_in_place_plays_only_once_it_is_put_back() -> None:
+    """Making cards in the admin app does not start each one's story."""
+    reader, clock, cards, hats = card_watcher()
+    reader.tag = BLANK
+    hats.poll_once()
+    reader.tag = HEN
+    clock.now = 0.5
+    hats.poll_once()
+    assert cards == []
+
+    reader.tag = NOTHING
+    hats.poll_once()
+    clock.now = 3.0
+    hats.poll_once()
+    reader.tag = HEN
+    hats.poll_once()
+    assert cards == [None, Card("gallinita_roja", "es")]
+
+
+def test_a_card_whose_text_comes_a_read_later_still_plays() -> None:
+    """The tag is seen before its text: that is not a card written in place."""
+    reader, _, cards, hats = card_watcher()
+    reader.tag = {**HEN, "content": None, "readable": False}
+    hats.poll_once()
+    reader.tag = HEN
+    hats.poll_once()
+    assert cards == [Card("gallinita_roja", "es")]

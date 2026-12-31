@@ -293,3 +293,59 @@ def test_every_host_line_is_cached() -> None:
     assert "Shall we play color hunt?" in phrases
     assert "Estamos jugando a los colores. ¿Lo terminamos?" in phrases
     assert "Paused. Keep playing, or stop?" in phrases
+
+
+@pytest.mark.asyncio
+async def test_a_card_plays_its_game_pauses_when_out_and_plays_on_when_back(room) -> None:
+    """The card is the play button: in starts, out pauses, the same card back in plays on from there."""
+    reachy, host, made = room
+    host.card_in("colors", "es")
+    await ticks(0.05)
+    assert host.state is GameState.PLAYING and len(made) == 1
+    host.card_out()
+    assert host.state is GameState.PAUSED
+    host.card_in("colors", "es")
+    await ticks(0.05)
+    assert host.state is GameState.PLAYING and len(made) == 1
+    assert "¡Seguimos!" in reachy.said
+
+
+@pytest.mark.asyncio
+async def test_a_touch_while_the_card_is_out_does_not_play_on(room) -> None:
+    """Fitting the next card moves his head; only a pause made another way ends with a pat."""
+    reachy, host, _ = room
+    host.card_in("colors", "es")
+    host.card_out()
+    reachy.pats += 1
+    await ticks()
+    assert host.state is GameState.PAUSED
+    host.card_in("colors", "es")
+    host.pause()
+    await ticks()
+    reachy.pats += 1
+    await ticks()
+    assert host.state is GameState.PLAYING
+
+
+@pytest.mark.asyncio
+async def test_another_card_ends_the_first_game(room) -> None:
+    """A new card replaces the paused game without a word about it."""
+    reachy, host, made = room
+    host._factories["simon"] = host._factories["colors"]
+    host.card_in("colors", "es")
+    host.card_out()
+    host.card_in("simon", "es")
+    await ticks(0.05)
+    assert host.state is GameState.PLAYING and len(made) == 2
+    assert reachy.said == []
+
+
+@pytest.mark.asyncio
+async def test_a_card_taken_out_leaves_another_game_alone(room) -> None:
+    """A card for a game that cannot play here starts nothing, and taking it out does not pause what is on."""
+    reachy, host, _ = room
+    await _playing(reachy, host)
+    host.card_in("treasure", "es")
+    host.card_out()
+    assert host.state is GameState.PLAYING
+    assert reachy.said == []

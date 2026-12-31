@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.admin.hats import HatError, link_hat, clear_hat, read_hats
+from reachy_mini_conversation_app.admin.hats import HatError, link_hat, clear_hat, link_card, read_hats
 
 
 DAEMON = "http://daemon"
@@ -62,7 +62,7 @@ def test_the_hat_on_his_head_is_named(daemon: Daemon) -> None:
     payload = hats(daemon, lambda http: read_hats(http, DAEMON))
 
     assert payload["reader"] is True
-    assert payload["hat"] == {"profile": "queen_antennette", "blank": False, "unknown": False}
+    assert payload["hat"] == {"profile": "queen_antennette", "card": None, "blank": False, "unknown": False}
     assert "captain_circuit" in payload["choices"]
     assert "household_companion" not in payload["choices"]
     assert "default" not in payload["choices"]
@@ -72,8 +72,14 @@ def test_the_hat_on_his_head_is_named(daemon: Daemon) -> None:
     ("tag", "expected"),
     [
         ({"present": False}, None),
-        ({"present": True, "content": None, "blank": True}, {"profile": None, "blank": True, "unknown": False}),
-        ({"present": True, "content": "usr_gone", "blank": False}, {"profile": None, "blank": False, "unknown": True}),
+        (
+            {"present": True, "content": None, "blank": True},
+            {"profile": None, "card": None, "blank": True, "unknown": False},
+        ),
+        (
+            {"present": True, "content": "usr_gone", "blank": False},
+            {"profile": None, "card": None, "blank": False, "unknown": True},
+        ),
     ],
     ids=["nothing", "blank", "unknown"],
 )
@@ -124,11 +130,36 @@ def test_only_known_personalities_can_be_linked(daemon: Daemon) -> None:
     assert daemon.written == []
 
 
+def test_a_card_in_his_hat_is_named_and_cards_can_be_made(daemon: Daemon) -> None:
+    """A card reads as its game and language; making one writes both on the tag."""
+    daemon.tag = {"present": True, "content": "card:gallinita_roja:it", "blank": False}
+
+    payload = hats(daemon, lambda http: read_hats(http, DAEMON))
+    hats(daemon, lambda http: link_card(http, DAEMON, "simon", "en"))
+
+    assert payload["hat"] == {
+        "profile": None,
+        "card": {"game": "gallinita_roja", "language": "it"},
+        "blank": False,
+        "unknown": False,
+    }
+    assert {"game": "gallinita_roja", "languages": ["es", "it"]} in payload["cards"]
+    assert daemon.written == [("/api/nfc/write", {"text": "card:simon:en"})]
+
+
+@pytest.mark.parametrize(("game", "language"), [("nobody", "es"), ("gallinita_roja", "en"), ("bigbrain", "es")])
+def test_only_stories_and_kids_games_make_cards(daemon: Daemon, game: str, language: str) -> None:
+    """An unknown game, a language a story is not told in, or a party game writes nothing."""
+    with pytest.raises(ValueError):
+        hats(daemon, lambda http: link_card(http, DAEMON, game, language))
+    assert daemon.written == []
+
+
 @pytest.mark.parametrize(
     ("result", "message"),
     [
-        ((200, {"success": False, "error": "NO_TAG"}), "There is no hat on his head."),
-        ((200, {"success": False, "error": "SOMETHING_NEW"}), "The hat was not changed."),
+        ((200, {"success": False, "error": "NO_TAG"}), "There is no hat or card on his head."),
+        ((200, {"success": False, "error": "SOMETHING_NEW"}), "The tag was not changed."),
         ((503, {"detail": "NFC reader disabled"}), "The hat reader is switched off."),
     ],
 )

@@ -196,6 +196,8 @@ class GameHost:
         self._head_held = False
         self._paused_at = 0.0
         self._resume_at: float | None = None
+        self._card: str | None = None  # the game of the card in his hat
+        self._card_out = False  # paused because its card was taken out
         self._background: set[asyncio.Task[Any]] = set()
 
     # State ---------------------------------------------------------------------------------------
@@ -325,8 +327,36 @@ class GameHost:
         """Start ``key`` after a yes (or a pat) to the start question; a story past the limit is refused aloud."""
         if self.start(key, language, by_parent=self._by_parent) is not None and self._is_story(key):
             self._set_state(GameState.IDLE)
-            spoken = language if language in _NO_MORE_STORIES else "es"
-            self._spawn(self._services.speak(self.no_more_stories(spoken), spoken), "game-say")
+            self._say_no_more_stories(language)
+
+    def _say_no_more_stories(self, language: str) -> None:
+        spoken = language if language in _NO_MORE_STORIES else "es"
+        self._spawn(self._services.speak(self.no_more_stories(spoken), spoken), "game-say")
+
+    def card_in(self, key: str, language: str) -> None:
+        """Play the game of a card put in his hat, or play on when it is the one under way.
+
+        Whoever holds the card is not known, so its story counts as the kids'; past their limit he says so.
+        """
+        self._card = key
+        if self.active and self._context is not None and self._context.info.key == key:
+            self.resume(say=True)
+            return
+        problem = self.start(key, language)
+        if problem is None:
+            return
+        logger.info("Card not played: %s", key)
+        if self._is_story(key) and key in self._factories:
+            if self._state is GameState.ASKING:
+                self._set_state(GameState.IDLE)
+            self._say_no_more_stories(language)
+
+    def card_out(self) -> None:
+        """Pause the game of the card just taken out; putting it back plays on."""
+        key, self._card = self._card, None
+        if self._state is GameState.PLAYING and self._context is not None and self._context.info.key == key:
+            self.pause()
+            self._card_out = True
 
     @staticmethod
     def _is_story(key: str) -> bool:
@@ -388,8 +418,7 @@ class GameHost:
                 logger.info("Game switched: %s to %s", context.info.key, following)
                 problem = self.start(following, context.language, kids=context.kids, by_parent=context.next_by_parent)
                 if problem is not None and self._is_story(following):
-                    spoken = context.language if context.language in _NO_MORE_STORIES else "es"
-                    self._spawn(self._services.speak(self.no_more_stories(spoken), spoken), "game-say")
+                    self._say_no_more_stories(context.language)
 
     # While playing -------------------------------------------------------------------------------
 
@@ -552,6 +581,7 @@ class GameHost:
 
     def _set_state(self, state: GameState) -> None:
         self._state = state
+        self._card_out = False
         if state is GameState.IDLE:
             self._services.hint_answers([])
         context = self._context
@@ -620,7 +650,8 @@ class GameHost:
                 elif now - context.active_at >= IDLE_END_S:
                     self.end("nobody playing")
             elif self._state is GameState.PAUSED:
-                if patted and not services.call_busy():
+                # With its card out, a touch is someone at the card slot, not a pat.
+                if patted and not self._card_out and not services.call_busy():
                     self.resume(say=True)
                 elif self._resume_at is not None and now >= self._resume_at:
                     self.resume()
