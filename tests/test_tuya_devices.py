@@ -221,6 +221,8 @@ async def test_home_devices_merges_systems_and_survives_one_failing() -> None:
 
         async def trigger_scene(self, scene_id: str) -> None: ...
 
+        async def keep_warm(self) -> None: ...
+
         async def close(self) -> None: ...
 
     ikea = _System([HubDevice("1", "light", "Lamp", None, False, True)])
@@ -239,6 +241,7 @@ class _CountingSystem:
 
     def __init__(self, failing: tuple[int, ...] = ()) -> None:
         self.readings = 0
+        self.warming = False
         self._failing = failing
 
     async def devices(self) -> list[HubDevice]:
@@ -253,6 +256,13 @@ class _CountingSystem:
     async def apply(self, device: HubDevice, change: LightChange) -> None: ...
 
     async def trigger_scene(self, scene: Any) -> None: ...
+
+    async def keep_warm(self) -> None:
+        self.warming = True
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.warming = False
 
     async def close(self) -> None: ...
 
@@ -309,10 +319,13 @@ async def test_a_reading_started_during_a_change_is_dropped_and_none_outlives_th
     assert system.readings == 3
 
     home.read_ahead()
+    await asyncio.sleep(0.01)
+    assert system.warming
+    home.read_ahead()
     assert home._ahead is not None
     reading = home._ahead[1]
     await home.close()
-    assert reading.cancelled() and home._ahead is None
+    assert reading.cancelled() and home._ahead is None and not system.warming
 
 
 class _NappingPlug(_FakePlug):

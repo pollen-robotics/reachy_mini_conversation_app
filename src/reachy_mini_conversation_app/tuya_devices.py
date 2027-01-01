@@ -133,6 +133,9 @@ class TuyaHome:
             self._poller = threading.Thread(target=self._poll, name="tuya-readings", daemon=True)
             self._poller.start()
 
+    async def keep_warm(self) -> None:
+        """Nothing to do: each change opens its own connection to the device."""
+
     async def close(self) -> None:
         """Stop the broadcast listener."""
         self._stop.set()

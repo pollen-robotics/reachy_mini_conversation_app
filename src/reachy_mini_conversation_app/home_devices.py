@@ -114,6 +114,10 @@ class HomeProvider(Protocol):
         """Run one scene."""
         ...
 
+    async def keep_warm(self) -> None:
+        """Stay ready for a change that may come within seconds."""
+        ...
+
     async def close(self) -> None:
         """Release connections."""
         ...
@@ -280,6 +284,7 @@ class HomeDevices:
         self._providers = providers
         self._layout = layout or HomeLayout()
         self._ahead: tuple[float, asyncio.Task[list[HubDevice]]] | None = None  # a reading started early
+        self._warming: asyncio.Task[None] | None = None
 
     @property
     def layout(self) -> HomeLayout:
@@ -296,6 +301,12 @@ class HomeDevices:
         task = asyncio.create_task(self._read_devices(), name="home-devices-ahead")
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())  # devices() reads again
         self._ahead = (time.monotonic(), task)
+        if self._warming is not None:
+            self._warming.cancel()
+        self._warming = asyncio.create_task(self._keep_warm(), name="home-devices-warm")
+
+    async def _keep_warm(self) -> None:
+        await asyncio.gather(*(p.keep_warm() for p in self._providers.values()), return_exceptions=True)
 
     def _drop_reading_ahead(self) -> None:
         if self._ahead is not None:
@@ -348,6 +359,9 @@ class HomeDevices:
 
     async def close(self) -> None:
         """Release every system's connections."""
+        if self._warming is not None:
+            self._warming.cancel()
+            await asyncio.gather(self._warming, return_exceptions=True)
         if self._ahead is not None:
             reading = self._ahead[1]
             self._drop_reading_ahead()

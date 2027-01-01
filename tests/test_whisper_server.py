@@ -163,7 +163,7 @@ class _FakeQwenSession:
 
     def transcribe(self, audio: Any, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
-        return SimpleNamespace(text=self.text, language="Spanish")
+        return SimpleNamespace(text=self.text, language="Spanish", truncated=False)
 
 
 def _qwen(session: _FakeQwenSession, hint: str = "Reachy, Richie, Maribel") -> Any:
@@ -180,7 +180,7 @@ def test_qwen_gets_the_names_as_a_hint_and_its_echo_is_removed(monkeypatch: pyte
     text, details = _qwen(session).transcribe(b"wav", language="es")
 
     assert text == "" and details["echo"] is True and details["language"] == "spanish"
-    assert session.calls == [{"context": "Reachy, Richie, Maribel", "language": "Spanish"}]
+    assert session.calls == [{"context": "Reachy, Richie, Maribel", "language": "Spanish", "max_new_tokens": 36}]
     assert "Maribel" not in str(details)  # the log line never carries words
 
 

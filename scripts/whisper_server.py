@@ -243,12 +243,15 @@ class QwenTranscriber:
             return "", {**details, "language": "none", "took_s": round(time.perf_counter() - started, 2)}
         # Qwen takes one forced language or none; it cannot choose among the household's.
         forced = QWEN_LANGUAGE_NAMES.get(language or "")
-        result = self.session.transcribe(audio, context=self.hint, language=forced)
+        # Qwen's own budget is at least 128 tokens however short the clip, far more than a second of speech holds.
+        budget = token_budget(duration)
+        result = self.session.transcribe(audio, context=self.hint, language=forced, max_new_tokens=budget)
         text, echoed = strip_hint_echo(result.text.strip(), self.hint) if self.hint else (result.text.strip(), False)
         return text, {
             **details,
             "language": str(result.language or "auto").lower(),
             "echo": echoed,
+            "capped": result.truncated,
             "took_s": round(time.perf_counter() - started, 2),
         }
 

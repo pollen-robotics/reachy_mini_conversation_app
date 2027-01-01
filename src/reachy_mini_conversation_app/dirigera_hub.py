@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 
 PORT: Final[int] = 8443
 REQUEST_TIMEOUT_S: Final[float] = 5.0
+# A secure connection takes the hub up to 1.5 s when several open at once, against 0.08 s for seven requests on
+# open ones (2027-01-01). It drops them after some seconds without a request, so they are kept busy for a while.
+WARM_CONNECTIONS: Final[int] = 8
+WARM_PING_S: Final[float] = 2.5
+WARM_FOR_S: Final[float] = 15.0
 _VERIFIER_ALPHABET: Final[str] = "_-~." + "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 _VERIFIER_LENGTH: Final[int] = 128
 # Device types Reachy controls; others (remotes, sensors, speakers, blinds) are left alone.
@@ -95,8 +100,15 @@ class DirigeraHub:
             headers={"Authorization": f"Bearer {token}"},
             verify=False,  # the hub's certificate is self-signed
             timeout=REQUEST_TIMEOUT_S,
+            limits=httpx.Limits(keepalive_expiry=2 * WARM_PING_S),
             transport=transport,
         )
+
+    async def keep_warm(self) -> None:
+        """Hold connections open for a command that is being spoken, so its lamps change together and at once."""
+        for _ in range(round(WARM_FOR_S / WARM_PING_S)):
+            await asyncio.gather(*(self._request("GET", "/hub/status") for _ in range(WARM_CONNECTIONS)))
+            await asyncio.sleep(WARM_PING_S)
 
     async def close(self) -> None:
         """Close the connection pool."""

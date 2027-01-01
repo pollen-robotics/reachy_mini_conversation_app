@@ -29,6 +29,8 @@ integration) is the path that scales.
 - A local light command reads the device list once. Every target in that command uses the same list. The next request reads the hub again.
   The reading starts when he begins listening (`HomeDevices.read_ahead`), so it is usually in when the command is
   understood. It is used once, for up to 10 s (`READ_AHEAD_S`), and dropped if anything changed a light meanwhile.
+- The hub's connections are opened at the same moment and kept open for 15 s (`DirigeraHub.keep_warm`). Seven requests
+  at once took 1.3–1.5 s on new connections and 0.08 s on open ones (2027-01-01); the hub drops idle ones within 8 s.
 - "What's on?" asks the hub for current states.
 - Names come from the IKEA app. They match without case or accents. A name
   that matches nothing returns the available rooms and names so Gemini can retry.

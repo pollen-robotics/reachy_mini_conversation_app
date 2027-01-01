@@ -4338,6 +4338,7 @@ async def test_acoustic_wake_transcribes_the_whole_request_as_one_clip() -> None
         wake_followup_timeout_s=0.2,
     )
     runtime.set_capture_barrier_provider(lambda: 1)
+    runtime._REQUEST_CLIP_EARLY_TRIES = 0  # the whole clip is transcribed once
     try:
         activation = asyncio.create_task(runtime.activate("acoustic_wake"))
         await wait_until(lambda: runtime.mode is RuntimeMode.LOCAL_COMMAND)
@@ -4607,6 +4608,7 @@ async def test_request_clip_keeps_audio_captured_before_activation_caught_up() -
         wake_followup_timeout_s=0.2,
     )
     runtime.set_capture_barrier_provider(lambda: 5)  # frames 2-5 were captured before activation
+    runtime._REQUEST_CLIP_EARLY_TRIES = 0  # the whole clip is transcribed once
     try:
         activation = asyncio.create_task(runtime.activate("acoustic_wake"))
         await wait_until(lambda: runtime.mode is RuntimeMode.LOCAL_COMMAND)
@@ -5555,6 +5557,7 @@ async def test_the_request_clip_starts_with_the_wake_audio_so_a_first_word_said_
         wake_followup_timeout_s=0.2,
     )
     runtime.set_capture_barrier_provider(lambda: 1)
+    runtime._REQUEST_CLIP_EARLY_TRIES = 0  # the whole clip is transcribed once
     runtime._wake_name_audio = wake_audio
     try:
         activation = asyncio.create_task(runtime.activate("acoustic_wake"))
@@ -5823,6 +5826,7 @@ async def test_an_antenna_touch_wakes_him_from_sleep_and_listens_for_the_request
         wake_followup_timeout_s=0.2,
     )
     runtime.set_capture_barrier_provider(lambda: 1)
+    runtime._REQUEST_CLIP_EARLY_TRIES = 0  # the whole clip is transcribed once
     runtime._asleep = True
     try:
         activation = asyncio.create_task(runtime.activate("antenna_touch"))

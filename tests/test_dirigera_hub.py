@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 import pytest
 
+from reachy_mini_conversation_app import dirigera_hub
 from reachy_mini_conversation_app.dirigera_hub import (
     DirigeraHub,
     DirigeraError,
@@ -156,3 +157,20 @@ def test_changes_become_dirigera_attributes() -> None:
         "colorSaturation": 1.0,
         "isOn": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_connections_are_kept_busy_for_a_while_and_then_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each round asks on every connection at once, so a command's lamps do not wait for new ones."""
+    monkeypatch.setattr(dirigera_hub, "WARM_PING_S", 0.01)
+    monkeypatch.setattr(dirigera_hub, "WARM_FOR_S", 0.03)
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    hub = _hub(handler)
+    await hub.keep_warm()
+    await hub.close()
+    assert asked == ["/v1/hub/status"] * (3 * dirigera_hub.WARM_CONNECTIONS)

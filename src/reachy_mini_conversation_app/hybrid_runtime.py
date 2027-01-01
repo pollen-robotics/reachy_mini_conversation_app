@@ -44,7 +44,6 @@ from reachy_mini_conversation_app.local_processing import (
     LocalProcessingBackend,
     NullLocalProcessingBackend,
 )
-from reachy_mini_conversation_app.request_endpoint import RequestSpeech
 from reachy_mini_conversation_app.activation_router import ActivationRouter, ActivationDecision, format_routing_note
 from reachy_mini_conversation_app.conversation_recap import (
     RESUMED_HEADER,
@@ -2310,7 +2309,7 @@ class HybridRuntime:
         speech_started_at: float | None = None
         silence_s = 0.0
         index = 0
-        speech_level = RequestSpeech(self._request_clip_vad.threshold, lead_in)
+        vad = self._request_clip_vad
         anchor_yaw = self._read_speaker_direction(1.5) if not game else None
         early: asyncio.Task[str] | None = None  # the clip so far being transcribed, in case the silence lasts
         early_tries = 0
@@ -2328,7 +2327,7 @@ class HybridRuntime:
                 clip = self._request_clip_frames()
                 for frame in clip[index:]:
                     try:
-                        speech = speech_level.is_talking(frame)
+                        speech = vad.is_speech(frame)
                     except (TypeError, ValueError):
                         speech = False
                     duration = self._frame_duration(frame)
