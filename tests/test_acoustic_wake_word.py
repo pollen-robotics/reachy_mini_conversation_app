@@ -489,6 +489,52 @@ def test_a_shadow_head_reports_its_fires_but_never_wakes() -> None:
     assert events[0].scores == {"reachy-official33": 0.0, "reachy-richi": 0.95}
 
 
+class ThreeHeadWakeModel:
+    """The main, live and shadow heads on one frame each."""
+
+    def __init__(self, scores: tuple[float, float, float]) -> None:
+        """Script one score per head."""
+        self._scores = scores
+
+    def predict(self, audio: NDArray[np.int16]) -> dict[str, float]:
+        """Return the scripted scores."""
+        return dict(zip(("reachy-official33", "live", "shadow"), self._scores, strict=True))
+
+    def reset(self) -> None:
+        """Nothing to clear."""
+
+
+@pytest.mark.parametrize(
+    ("live", "shadow", "muted", "wakes", "agreement"),
+    [
+        (0.8996, 0.88, False, True, "weak"),  # the call of 2027-01-01, just under the live head's 0.9
+        (0.5, 0.85, False, True, "weak"),
+        (0.49, 0.95, False, False, ""),  # the shadow head alone still never wakes
+        (0.8996, 0.84, False, False, ""),
+        (0.92, 0.87, False, True, "sure"),
+        (0.92, 0.5, False, True, ""),
+        (0.92, 0.87, True, False, ""),  # the TV is on
+    ],
+)
+def test_the_live_and_shadow_heads_wake_him_together(
+    live: float, shadow: float, muted: bool, wakes: bool, agreement: str
+) -> None:
+    """A shadow head over its threshold carries a live head that is nearly there; both over theirs is "sure"."""
+    detector = acoustic_wake_word.OpenWakeWordDetector(
+        ThreeHeadWakeModel((0.0, live, shadow)),
+        threshold=0.3,
+        head_scales={"live": 0.3 / 0.9},
+        shadow_heads={"shadow": 0.85},
+    )
+    detector.set_extra_heads_muted(lambda: muted)
+    detection = detector.process_audio(_pcm16(np.zeros(FRAME_SAMPLES, dtype=np.int16)), SAMPLE_RATE, observed_at=1.0)
+    assert (detection is not None) is wakes
+    if detection is not None:
+        assert detection.head == "live"
+        assert detection.agreement == agreement
+        assert detection.score is not None and detection.score < 0.8, "never sure enough to skip the name check"
+
+
 def test_a_missing_extra_head_fails_before_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A configured extra head that is not there stops startup with a clear error, before any import."""
     for name in acoustic_wake_word.OFFICIAL33_ASSETS:

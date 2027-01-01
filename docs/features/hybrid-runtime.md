@@ -1045,6 +1045,22 @@ calls, one of room talk and 5 with nothing clear (at most about one false wake e
 `Wake second look heard=True model=accurate_en`. Test:
 `test_a_second_look_keeps_a_wake_the_accurate_model_hears_only_when_told_it_is_english`.
 
+**Language check (2027-01-01).** When the name check hears nothing but both "Richie" heads were over their own
+thresholds (`WakeWordDetection.agreement == "sure"`) and he is awake, the accurate model listens twice more, told the audio is
+English and then Spanish (`_name_heard_in_each_language`), and he wakes only if it hears the name both times. Left to
+pick the language it had heard a plain "Richie" as Chinese and as nothing. Replayed on the 1,057 such wakes of 9 days
+at home (12-18 to 12-21, 12-28 to 01-01), English alone kept 21, among them "This is Richie" for "Esto es un
+problema"; both kept 8, nearly all a clear "Richie". It also kept 9 of the 10 likely missed calls English alone found,
+and English alone kept none of 172 from six days with the house empty. The wake record has `heard_by: "languages"`.
+
+**Missed answers (2027-01-01).** He asked whether to turn the light on, was answered on the heels of his own voice,
+and GPT-Live neither transcribed it nor replied. 27 synthetic sessions (pauses, overlap, his echo in the microphone)
+never reproduced it, so the runtime watches instead (`missed_answer.MissedAnswerWatch`): after a question, speech that
+starts within 6 s, lasts 0.3 to 5 s and gets no reaction for 2 s is transcribed locally and handed to the provider
+(`offer_missed_answer`), which decides whether it was an answer. Full-duplex GPT-Live only. Probed with synthetic
+text: it acted on "apaga" 2 of 2 times and stayed silent for side talk and noise 4 of 4. On 267 kept conversations it
+would have offered something in about 1 of 8. Log line: `No reaction to what was said after his question`.
+
 A failed second look is overruled (2026-12-20) when the room transcript holds the name and then at least
 `_SECOND_LOOK_OVERRULE_WORDS` (4) words; asleep, the name must also lead. The request goes on as text. Of the 29
 wakes the look dropped from 2026-12-14 to 12-20, 5 had the name in that transcript and only 2 of those more than a

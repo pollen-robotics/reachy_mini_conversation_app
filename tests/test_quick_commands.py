@@ -75,6 +75,9 @@ def _logged(activity: JsonLines) -> list[tuple[object, ...]]:
         ),
         ("lights off", "power", "en", {"on": False, "target": "lights"}),
         ("Apaga las luces", "power", "es", {"on": False, "target": "las luces"}),
+        ("haga la luz.", "power", "es", {"on": False, "target": "la luz"}),  # misheard "apaga", 2027-01-01
+        ("Para la luz.", "power", "es", {"on": False, "target": "la luz"}),
+        ("pueda apagar la luz, por favor.", "power", "es", {"on": False, "target": "la luz"}),
         ("apaga a luz", "power", "pt", {"on": False, "target": "a luz"}),
         ("spegni le luci", "power", "it", {"on": False, "target": "le luci"}),
         ("desliga as luzes", "power", "pt", {"on": False, "target": "as luzes"}),
@@ -129,6 +132,9 @@ def test_everyday_commands_are_recognized(text: str, kind: str, language: str, a
 @pytest.mark.parametrize(
     "text",
     [
+        "hágase la luz",
+        "paga la luz del mes",
+        "haga la tarea",
         "tell me a story about dinosaurs",
         "what's the capital of France",
         "play with me",

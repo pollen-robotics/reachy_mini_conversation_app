@@ -32,6 +32,7 @@ from reachy_mini_conversation_app.wake_clips import NAME_HEARD_MARGIN_S, NAME_HE
 from reachy_mini_conversation_app.local_speech import SAMPLE_RATE as SPEECH_SAMPLE_RATE
 from reachy_mini_conversation_app.local_speech import beep
 from reachy_mini_conversation_app.local_actions import LocalActionStatus, LocalActionExecutor
+from reachy_mini_conversation_app.missed_answer import MissedAnswerWatch
 from reachy_mini_conversation_app.whatsapp_calls import CALL_SAMPLE_RATE
 from reachy_mini_conversation_app.ambient_context import (
     TranscriptSegment,
@@ -549,6 +550,7 @@ class HybridRuntime:
     # Each window gets one more listen from the accurate model told the speech is English (_hear_name_in_english).
     # The audio after the fire normally arrives at once; without it within this much more, the wake stands.
     _SECOND_LOOK_WAIT_S = 1.0
+    _NAME_LANGUAGES = ("en", "es")
     # A failed second look does not drop a wake whose room transcript holds the name and then at least this many
     # words: on 2026-12-20 it threw away "Richie. ¿Cuál es la frase del día?", transcribed in full.
     _SECOND_LOOK_OVERRULE_WORDS = 4
@@ -719,6 +721,9 @@ class HybridRuntime:
         self._wake_lead_audio: tuple[int, NDArray[np.int16]] | None = None  # the wider window, for the second look
         self._second_look_failed: int | None = None  # the generation whose second look did not hear the name
         self._wake_score: float | None = None  # the wake model's score for that audio
+        self._wake_agreement = ""  # how far both "Richie" heads agreed on it (WakeWordDetection.agreement)
+        self._answer_watch = MissedAnswerWatch()
+        self._answer_offer_task: asyncio.Task[None] | None = None
         self._rejected_at: float | None = None  # when the latest acoustic wake was rejected (clock)
         self._wake_event: str | None = None  # that fire's id in the wake clip record
         self._name_event: str | None = None  # a room-transcript wake's id in the record
@@ -1637,6 +1642,7 @@ class HybridRuntime:
                     wake_audio = self._wake_name_audio if reason == "acoustic_wake" else None
                     wake_lead = self._wake_lead_audio if wake_audio is not None else None
                     wake_score = self._wake_score if wake_audio is not None else None
+                    wake_agreement = self._wake_agreement if wake_audio is not None else ""
                     wake_event = self._wake_event if reason == "acoustic_wake" else None
                     if reason == "wake_word":
                         name_event, transcript_check = self._name_event, self._transcript_check
@@ -1688,14 +1694,24 @@ class HybridRuntime:
                 since_rejected = self._clock() - self._rejected_at if self._rejected_at is not None else None
                 refire = since_rejected is not None and since_rejected <= self._REFIRE_S
                 heard_by: list[str] = []
-                heard, second_look = await self._check_wake_name(
-                    wake_audio,
-                    wake_lead if clip_request else None,
-                    asleep=asleep,
-                    generation=generation,
-                    accurate_only=refire,
-                    heard_by=heard_by,
-                )
+                second_look = None
+                if wake_agreement == "weak":
+                    heard = await self._name_heard_by_both_models(wake_audio, asleep=asleep, generation=generation)
+                    if heard:
+                        heard_by.append("both")
+                else:
+                    heard, second_look = await self._check_wake_name(
+                        wake_audio,
+                        wake_lead if clip_request else None,
+                        asleep=asleep,
+                        generation=generation,
+                        accurate_only=refire,
+                        heard_by=heard_by,
+                    )
+                if not heard and wake_agreement == "sure" and not asleep:
+                    heard = await self._name_heard_in_each_language(wake_audio)
+                    if heard:
+                        heard_by.append("languages")
                 trusted_unnamed = not heard and self._trusted_voice_wake(wake_audio, wake_score, asleep=asleep)
                 # How much audio the check had, which model heard the name and how soon after a rejected fire:
                 # enough to measure window rules on real wakes, which replayed clips do not reproduce.
@@ -1998,6 +2014,10 @@ class HybridRuntime:
                 return True
 
             ambient_text = await self._context_for_activation(before_sequence=wake_sequence)
+            if prewarm is None:
+                prewarm = await self._start_prewarm(generation)  # connect while the pre-router answers
+            if prewarm is not None and not prewarm.handler.supports_burst_audio_replay:
+                request_in_audio = False  # WebRTC gets the request as text: never announce a recording
             hint = request_audio_hint(addressed_text) if request_in_audio and addressed_text else ""
             if reason == "awaited_answer" and turn is not None and turn.prompt:
                 announced = f"You just announced to the room: {turn.prompt}\nThey are replying to that announcement."
@@ -2005,8 +2025,6 @@ class HybridRuntime:
             note = self._context_note() if self._context_note is not None else ""
             if note:
                 hint = f"{note}\n\n{hint}".strip()
-            if prewarm is None:
-                prewarm = await self._start_prewarm(generation)  # connect while the pre-router answers
             if routing_task is None and not opening_note:  # a note is no request to route
                 routing_task = self._start_routing(addressed_text or quick_text or "")
             eager_camera = False
@@ -2660,6 +2678,51 @@ class HybridRuntime:
             return transcriber(clip, language="en")
 
         return bool(await self._name_heard_by("accurate_en", english, audio, asleep=asleep, check="second look"))
+
+    async def _name_heard_by_both_models(
+        self, wake_audio: tuple[int, NDArray[np.int16]], *, asleep: bool, generation: int
+    ) -> bool:
+        """Whether the fast and the accurate model each hear the name, in the wake audio or with the rest of it.
+
+        For fires neither "Richie" head would have made alone: one model hearing the name was wrong in 7 of 8 of
+        them (2027-01-01), about 4 false wakes a day; both heard it only in the real one.
+        """
+        pending = {"fast": self._name_check_transcriber, "accurate": self._request_transcriber}
+        audio: tuple[int, NDArray[np.int16]] | None = wake_audio
+        for with_rest in (False, True):
+            if with_rest:
+                audio = await self._wake_audio_with_rest_of_name(wake_audio, generation)
+            if audio is None:
+                return False
+            for label, transcriber in list(pending.items()):
+                if transcriber is not None and await self._name_heard_by(
+                    label, transcriber, audio, asleep=asleep, check="check by both models"
+                ):
+                    del pending[label]
+            if not pending:
+                return True
+        return False
+
+    async def _name_heard_in_each_language(self, audio: tuple[int, NDArray[np.int16]]) -> bool:
+        """Whether the accurate model hears the name told the audio is English, and again told it is Spanish.
+
+        For fires both "Richie" heads are sure of that the name check turned away: picking the language itself, the
+        model heard a plain "Richie" as Chinese or as nothing (2027-01-01). English alone is not enough, as it makes
+        "Richie" out of Spanish talk ("Esto es un problema" became "This is Richie").
+        """
+        transcriber = self._request_transcriber
+        if transcriber is None:
+            return False
+        for language in self._NAME_LANGUAGES:
+
+            async def told(clip: AudioFrame, language: str = language) -> str:
+                return await transcriber(clip, language=language)
+
+            if not await self._name_heard_by(
+                f"accurate_{language}", told, audio, asleep=False, check="language check"
+            ):
+                return False
+        return True
 
     async def _audio_after_fire(
         self, rate: int, seconds: float, generation: int, *, wait_s: float | None = None
@@ -4194,11 +4257,60 @@ class HybridRuntime:
             try:
                 await handler.receive(copied_frame)
                 self._record_sent_audio(copied_frame)
+                if not closing:
+                    self._watch_for_missed_answer(handler, generation, copied_frame)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 logger.warning("Hybrid provider receive failed: %s", type(error).__name__)
                 await self._deactivate_cloud("provider_receive_failed")
+
+    def _watch_for_missed_answer(self, handler: ConversationHandler, generation: int, frame: AudioFrame) -> None:
+        """Offer the live model an answer to its question that it did not react to (``MissedAnswerWatch``)."""
+        if self._request_transcriber is None or not handler.takes_missed_answers:
+            return
+        with self._lifecycle_lock:
+            now = self._clock()
+            ended_at = self._playback_until
+            asked = self._last_reply_was_question and not self._interaction_busy and 0.0 < ended_at <= now
+            reacted_at = self._last_conversation_activity
+        if handler.tools_running or not handler.output_queue.empty():
+            asked = False
+        speech = self._answer_watch.feed(
+            frame[0],
+            audio_to_mono_int16(frame[1]),
+            now,
+            question_ended_at=ended_at if asked else None,
+            reacted_at=reacted_at,
+        )
+        if speech is not None and (self._answer_offer_task is None or self._answer_offer_task.done()):
+            self._answer_offer_task = asyncio.create_task(
+                self._offer_missed_answer(handler, generation, speech, reacted_at), name="hybrid-missed-answer"
+            )
+
+    async def _offer_missed_answer(
+        self, handler: ConversationHandler, generation: int, speech: AudioFrame, reacted_at: float
+    ) -> None:
+        transcriber = self._request_transcriber
+        if transcriber is None:
+            return
+        try:
+            text = await asyncio.wait_for(transcriber(speech), self._REQUEST_CLIP_STT_TIMEOUT_S)
+            if not text.strip() or not is_mostly_latin(text):
+                # Left to pick the language, the model often hears one word as Chinese or as nothing.
+                text = await asyncio.wait_for(transcriber(speech, language="es"), self._REQUEST_CLIP_STT_TIMEOUT_S)
+            with self._lifecycle_lock:
+                reacted = self._last_conversation_activity > reacted_at
+            if not text.strip() or not is_mostly_latin(text) or reacted:
+                return
+            if not self._is_current_handler(handler, generation):
+                return
+            logger.info("No reaction to what was said after his question; offering it to the live model")
+            await handler.offer_missed_answer(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("Missed answer could not be offered: %s", type(error).__name__)
 
     async def _enqueue_local_frame(self, frame: AudioFrame, *, wait_for_completion: bool) -> None:
         """Queue one copied frame for ordered local processing without blocking capture."""
@@ -4342,6 +4454,7 @@ class HybridRuntime:
                     self._wake_name_audio = (rate, name_window) if window.size else None
                     self._wake_lead_audio = (rate, window) if window.size else None
                     self._wake_score = detection.score
+                    self._wake_agreement = detection.agreement
             # Activate in its own task: awaiting it here would stall this worker, so frames after the wake
             # (the spoken request) would not reach local STT until activation finished.
             task = asyncio.create_task(self.activate("acoustic_wake"), name="hybrid-acoustic-activation")
@@ -4836,6 +4949,7 @@ class HybridRuntime:
                         self._audio_request_fallback_task,
                         self._acoustic_ack_task,
                         self._addressee_task,
+                        self._answer_offer_task,
                     )
                     self._generation += 1
                     self._active_handler = None
@@ -4847,6 +4961,7 @@ class HybridRuntime:
                     self._audio_request_fallback_task = None
                     self._acoustic_ack_task = None
                     self._addressee_task = None
+                    self._answer_offer_task = None
                     self._close_requested = None
                     self._pending_activation_text = None
                     self._audio_request_fallback_text = None

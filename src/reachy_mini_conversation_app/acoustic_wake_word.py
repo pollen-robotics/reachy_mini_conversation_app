@@ -5,7 +5,7 @@ import time
 import hashlib
 import logging
 import importlib
-from typing import Protocol
+from typing import Final, Literal, Protocol
 from pathlib import Path
 from dataclasses import dataclass
 from collections.abc import Callable
@@ -22,6 +22,11 @@ logger = logging.getLogger(__name__)
 # Score events that rise above this floor but stay under the threshold are logged as near misses,
 # so the threshold can be calibrated on new microphones from scores alone (no audio kept).
 NEAR_MISS_FLOOR = 0.2
+# How sure the live "Richie" head must be when the shadow head is over its own threshold. On 2027-01-01 a call scored
+# 0.8996 against 0.9 while the shadow head had it. On the fixed test days the pair caught 169 of 214 calls against 158
+# for 11% more fires (live alone at 0.85: 169 for 36% more); on December days neither trained on, 194 of 285 against
+# 190 for 15% more.
+AGREED_EXTRA_SCORE: Final[float] = 0.5
 
 OFFICIAL33_ASSETS = {
     "reachy-official33.onnx": "f94693ce16d970d8ab0524f36854491d7f6067ae0f46b23cea624e86e5928427",
@@ -73,7 +78,8 @@ class OpenWakeWordDetector:
 
         With more than one head, ``head_scales`` maps each extra head's name to the factor that puts its score on
         the main head's scale (the main threshold over its own); the strongest scaled score counts.
-        ``shadow_heads`` maps heads that never wake Reachy to the threshold at which their fires are reported.
+        ``shadow_heads`` maps heads that never wake Reachy alone to the threshold at which their fires are
+        reported; over it, one also carries an extra head that is at least ``AGREED_EXTRA_SCORE`` sure.
         ``frame_observer`` gets the model's newest 96 input features (from ``frame_source``) every 80 ms.
         """
         if not math.isfinite(threshold) or not 0 < threshold <= 1:
@@ -224,6 +230,18 @@ class OpenWakeWordDetector:
                     score, head = scaled, name
             instant = self._samples
             self._samples += 1280
+            agreement: Literal["", "sure", "weak"] = ""
+            if not muted:
+                shadow_hit = any(prediction[name] >= limit for name, limit in self._shadow_heads.items())
+                extra = max((prediction[name] for name in self._head_scales), default=0.0)
+                if shadow_hit and any(
+                    prediction[name] * scale >= self._threshold for name, scale in self._head_scales.items()
+                ):
+                    agreement = "sure"
+                if shadow_hit and score < self._threshold and extra >= AGREED_EXTRA_SCORE:
+                    score = self._threshold  # the two heads together are enough; the name check still decides
+                    head = max(self._head_scales, key=prediction.__getitem__)
+                    agreement = "weak"
             if self._frame_observer is not None and self._frame_source is not None:
                 self._frame_observer(self._frame_source())
             if self._score_observer is not None:
@@ -258,6 +276,7 @@ class OpenWakeWordDetector:
                 score=score,
                 head=head,
                 head_scores=tuple((name, round(raw, 4)) for name, raw in prediction.items()),
+                agreement=agreement,
             )
         return detection
 

@@ -903,6 +903,69 @@ async def test_gpt_live_1_websocket_omits_speech_eagerness(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
+async def test_a_late_delegation_still_gets_the_seeded_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GPT-Live delegated 4-6 s after a cut-off request was seeded, and the request was dropped as too old."""
+    monkeypatch.setattr(config.config, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1.2")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "webrtc")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", False)
+    monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(openai_live, "_DELEGATION_TRANSCRIPT_WAIT_S", 0.01)
+    peer = FakePeer()
+    backend = FakeBackend("the light is off")
+    handler = OpenAILiveHandler(
+        _deps(), startup_voice="lino", webrtc_connect=AsyncMock(return_value=peer), delegation_backend=backend
+    )
+    handler.set_startup_greeting_enabled(False)
+    startup = asyncio.create_task(handler.start_up())
+    await _wait_until(lambda: handler.connection is peer)
+    peer.push({"type": "session.started"})
+    await _wait_until(handler._is_connected)
+
+    await handler.seed_live_utterance("apaga la luz")
+    peer.push(
+        {"type": "session.delegation.created", "offset_ms": 6_500, "delegation": {"id": "late-1", "target": "client"}}
+    )
+    await _wait_until(lambda: any(ev.get("delegation_id") == "late-1" and ev.get("content") for ev in peer.sent))
+    assert [call[0] for call in backend.calls] == ["apaga la luz"]
+    await _stop(handler, startup)
+
+
+@pytest.mark.asyncio
+async def test_an_offered_answer_is_the_task_of_the_delegation_it_leads_to(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live decides whether it was an answer; it stays out of the transcript, as it may be other people talking."""
+    monkeypatch.setattr(config.config, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_MODEL", "gpt-live-1.2")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_TRANSPORT", "webrtc")
+    monkeypatch.setattr(config.config, "OPENAI_LIVE_VIDEO_ENABLED", False)
+    monkeypatch.setattr(openai_live.core_tools, "get_tool_specs", lambda: [])
+    peer = FakePeer()
+    backend = FakeBackend("the light is off")
+    handler = OpenAILiveHandler(
+        _deps(), startup_voice="lino", webrtc_connect=AsyncMock(return_value=peer), delegation_backend=backend
+    )
+    handler.set_startup_greeting_enabled(False)
+    startup = asyncio.create_task(handler.start_up())
+    await _wait_until(lambda: handler.connection is peer)
+    peer.push({"type": "session.started"})
+    await _wait_until(handler._is_connected)
+
+    assert handler.takes_missed_answers
+    await handler.offer_missed_answer("apaga " * 100)
+    offer = str(peer.sent[-1]["content"])
+    assert "apaga" in offer and "say nothing" in offer
+    assert len(offer.encode()) <= openai_live._MAX_APPEND_BYTES
+    assert not handler._transcript_fragments
+    await handler.offer_missed_answer("apaga")
+    peer.push(
+        {"type": "session.delegation.created", "offset_ms": 20_000, "delegation": {"id": "a-1", "target": "client"}}
+    )
+    await _wait_until(lambda: bool(backend.calls))
+    assert backend.calls[0][0] == "apaga"
+    await _stop(handler, startup)
+
+
+@pytest.mark.asyncio
 async def test_webrtc_prewarm_holds_media_until_release_and_seeds_noisy_utterance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

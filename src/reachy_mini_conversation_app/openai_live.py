@@ -132,6 +132,11 @@ _LIVE_DELEGATION_POLICY: Final[str] = (
     "Once the backend confirms a completed result in thinking or commentary, treat that action as done and do not delegate the same request again unless the user explicitly asks again."
 )
 
+_MISSED_ANSWER_OPENING: Final[str] = 'You asked a question and did not react to this, heard right after it: "'
+_MISSED_ANSWER_DIRECTIONS: Final[str] = (
+    '". It may be misheard. If it can answer your question, act on it now: reply, or delegate if it needs a tool. '
+    "If it is people talking to each other, say nothing."
+)
 # Longer than GPT-Live 1.2 took to speak or delegate in any answered probe (2.1 s).
 _DIRECT_TURN_WAIT_S: Final[float] = 2.5
 # The turn comes before the directions: with them first, GPT-Live 1.2 sometimes stayed silent or made up an answer.
@@ -1532,7 +1537,8 @@ class OpenAILiveHandler(ConversationHandler):
             if self._session_started_at is not None
             else 0
         )
-        self._append_transcript_fragment("user", content, start_ms=0, end_ms=elapsed_ms)
+        # Live often delegates this 4-6 s later, too late for the transcript's recency check: hand it the turn.
+        self._direct_turn = self._append_transcript_fragment("user", content, start_ms=0, end_ms=elapsed_ms)
         prompt = (
             f'The user woke you in a noisy room and said so far: "{content[:240]}". '
             "If their request is already complete, act or delegate now while keeping listening; "
@@ -1547,6 +1553,27 @@ class OpenAILiveHandler(ConversationHandler):
             }
         )
         self._mark_activity("seed_utterance")
+
+    @property
+    def takes_missed_answers(self) -> bool:
+        """Full duplex only: over WebSocket the injected turn would be read back aloud."""
+        return self._peer is not None
+
+    async def offer_missed_answer(self, text: str) -> None:
+        """Let Live judge a possible answer it did not react to; it may be other people talking."""
+        content = text.strip()
+        if not content or not self._is_connected():
+            return
+        # Not added to the transcript, as it may not be for him; only a delegation made for it gets it as its task.
+        self._direct_turn = _TranscriptFragment("user", content, None, None, self._transcript_sequence - 1)
+        await self._send_event(
+            {
+                "type": "session.commentary.append",
+                "event_id": self._new_event_id("missed_answer"),
+                "delegation_id": None,
+                "content": f"{_MISSED_ANSWER_OPENING}{self._bound_append_text(content, 160)}{_MISSED_ANSWER_DIRECTIONS}",
+            }
+        )
 
     async def _live_takes_turn(self, turn: _TranscriptFragment) -> bool:
         """Give Live the turn; False when it neither spoke nor delegated in time."""

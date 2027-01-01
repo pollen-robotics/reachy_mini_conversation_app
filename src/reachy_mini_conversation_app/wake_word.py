@@ -34,6 +34,8 @@ class WakeWordDetection:
     score: float | None = None  # the acoustic model's score at the detection; None for a transcript wake
     head: str | None = None  # the acoustic head that fired
     head_scores: tuple[tuple[str, float], ...] = ()  # every head's raw score at the detection
+    # Live and shadow head: "sure", both over their own thresholds; "weak", it took the two together to fire.
+    agreement: Literal["", "sure", "weak"] = ""
 
     @property
     def command_text(self) -> str:

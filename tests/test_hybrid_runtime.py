@@ -5198,6 +5198,109 @@ async def test_a_second_look_keeps_a_wake_the_accurate_model_hears_only_when_tol
         await runtime.close()
 
 
+@pytest.mark.parametrize(
+    ("sure", "asleep", "hears", "wakes"),
+    [
+        (True, False, {"en", "es"}, True),
+        (True, False, {"en"}, False),  # English alone makes "Richie" out of Spanish talk
+        (False, False, {"en", "es"}, False),
+        (True, True, {"en", "es"}, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_wake_both_heads_are_sure_of_is_checked_again_in_each_language(
+    sure: bool, asleep: bool, hears: set[str], wakes: bool
+) -> None:
+    """On 2027-01-01 a plain "Richie" came back as Chinese and as nothing; told the language, it was heard."""
+    runtime, handler, acknowledged, _listening, _asked = _runtime_with_wake_audio("", "", asleep=asleep)
+    runtime._wake_agreement = "sure" if sure else ""
+
+    async def accurate(_audio: Any, *, language: str = "") -> str:
+        return "Richie." if language in hears else ""
+
+    runtime._request_transcriber = accurate
+    try:
+        assert await asyncio.wait_for(runtime.activate("acoustic_wake"), timeout=4.0) is wakes
+        assert acknowledged == (["acoustic_wake"] if wakes else [])
+        assert handler.started.is_set() is wakes or wakes
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("fast", "accurate", "wakes"), [("Reachy.", "Richie.", True), ("Reachy.", "", False), ("", "Richie.", False)]
+)
+@pytest.mark.asyncio
+async def test_a_wake_it_took_both_heads_to_make_needs_both_models_to_hear_the_name(
+    fast: str, accurate: str, wakes: bool
+) -> None:
+    """One model alone heard the name in room talk about four times a day."""
+    runtime, _handler, acknowledged, _listening, _asked = _runtime_with_wake_audio(fast, accurate)
+    runtime._wake_agreement = "weak"
+    try:
+        assert await asyncio.wait_for(runtime.activate("acoustic_wake"), timeout=4.0) is wakes
+        assert acknowledged == (["acoustic_wake"] if wakes else [])
+    finally:
+        await runtime.close()
+
+
+class MissedAnswerHandler(FakeHandler):
+    """A full-duplex provider that takes answers it did not react to."""
+
+    takes_missed_answers = True
+
+    def __init__(self) -> None:
+        """Keep the offers."""
+        super().__init__()
+        self.offered: list[str] = []
+
+    async def offer_missed_answer(self, text: str) -> None:
+        """Record one offer."""
+        self.offered.append(text)
+
+
+@pytest.mark.parametrize(
+    ("question", "reacts", "offered"), [(True, False, ["apaga"]), (True, True, []), (False, False, [])]
+)
+@pytest.mark.asyncio
+async def test_an_answer_the_live_model_ignored_is_offered_to_it(
+    question: bool, reacts: bool, offered: list[str]
+) -> None:
+    """On 2027-01-01 he asked about the light, was told, and sat silent until the conversation closed."""
+    now = [100.0]
+    languages: list[str] = []
+
+    async def transcribe(_audio: AudioFrame, *, language: str = "") -> str:
+        languages.append(language)
+        return "apaga" if language == "es" else ""
+
+    handler = MissedAnswerHandler()
+    runtime = HybridRuntime(lambda: handler, request_transcriber=transcribe, clock=lambda: now[0])
+    try:
+        assert await runtime.activate("keyboard", addressed_text="haga la luz")
+        await handler.started.wait()
+        handler.set_connected(True)
+        await handler.say_called.wait()
+        runtime._on_handler_transcript(
+            handler, runtime._generation, "assistant", "¿Quieres que prenda la luz?" if question else "Listo.", True
+        )
+        runtime.note_playback_queued(1.0)
+        now[0] += 1.0
+        quiet, loud = np.full(1_600, 100, dtype=np.int16), np.full(1_600, 4_000, dtype=np.int16)
+        for index, block in enumerate([quiet] * 5 + [loud] * 8 + [quiet] * 35):
+            if reacts and index == 20:
+                runtime._on_handler_activity(handler, runtime._generation, "user_transcription")
+            await runtime.handle_frame((16_000, block))
+            now[0] += 0.1
+        task = runtime._answer_offer_task
+        if task is not None:
+            await task
+        assert handler.offered == offered
+        assert languages == (["", "es"] if offered else [])
+    finally:
+        await runtime.close()
+
+
 @pytest.mark.asyncio
 async def test_the_cue_does_not_wait_for_the_second_look() -> None:
     """The antennas move once the first check hears the name; the second look runs while he listens."""
@@ -6773,6 +6876,33 @@ async def test_the_conversation_connects_while_the_request_is_transcribed_and_se
         assert handler.events.count("start") == 1, "the early connection is the conversation's"
         assert handler.request_replay, "Gemini hearing the request again keeps the thinking tilt going"
         assert thinking == [True], "the tilt starts when the speaker stops"
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_provider_sent_the_request_as_text_is_not_promised_a_recording() -> None:
+    """GPT-Live over WebRTC gets only the text, yet was told to go by a recording that never came."""
+
+    async def quick(_text: str) -> _QuickReply | None:
+        return None  # for the conversation
+
+    class TextOnlyHandler(GatedHandler):
+        supports_burst_audio_replay = False
+
+    handler = TextOnlyHandler()
+    runtime = _wake_request_runtime(
+        handler, quick=quick, log=[], thinking=[], router=RecordingRouter(ActivationDecision(young_child=True), [])
+    )
+    try:
+        activation = await _say_request(runtime)
+        assert await asyncio.wait_for(activation, timeout=5.0)
+        await wait_until(lambda: any(event.startswith("seeded:") for event in handler.events))
+
+        assert "recording of the request" not in handler.get_initial_context()
+        assert not handler.request_replay
+        handler.set_connected(True)
+        await wait_until(lambda: handler.say_texts == ["is Taiwan in the UN"])
     finally:
         await runtime.close()
 

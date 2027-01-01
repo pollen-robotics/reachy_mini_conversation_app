@@ -108,6 +108,14 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         await self.say(text)
 
     @property
+    def takes_missed_answers(self) -> bool:
+        """Return whether ``offer_missed_answer`` does anything."""
+        return False
+
+    async def offer_missed_answer(self, text: str) -> None:
+        """Offer what local speech recognition heard after a question the live model did not react to."""
+
+    @property
     def playback_active(self) -> bool:
         """Return whether local playback is currently consuming provider output."""
         return self._playback_until > time.monotonic()

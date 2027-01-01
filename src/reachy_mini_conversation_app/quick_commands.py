@@ -104,7 +104,7 @@ def normalize(text: str) -> str:
 
 _PREFIX = re.compile(
     r"^(?:(?:hey|hi|ok|okay|so|and|please|now|can you|could you|would you|will you|i want you to|"
-    r"oye|eh|vale|bueno|y|por favor|puedes|podrias|me puedes|quiero que|"
+    r"oye|eh|vale|bueno|y|por favor|puedes|pueda|podrias|me puedes|quiero que|"
     r"ehi|allora|e|per favore|puoi|potresti|mi puoi|"
     r"olha|entao|podes|pode|voce pode|consegues)\s+)+"
 )
@@ -271,6 +271,8 @@ _ON_OFF = [
     ("it", re.compile(r"^(?P<verb>accend\w*|speg\w*|spent\w*)\s+(?P<target>.+)$")),
     ("pt", re.compile(r"^(?P<verb>deslig\w*|lig\w*|acend\w*)\s+(?P<target>.+)$")),
 ]
+# What Whisper made of "apaga la luz" (2027-01-01: "haga la luz", "para la luz"); only with nothing but the light after it.
+_MISHEARD_LIGHTS_OFF = re.compile(r"^(?:haga|paga|para|a pagar)\s+(?P<target>(?:la luz|las luces))$")
 _DIM_WORDS = r"(?:dim|lower|dim down)"
 _BRIGHT_WORDS = r"(?:brighten|brighten up|raise)"
 _PERCENT = r"(?:\s*(?:percent|por ciento|per cento|por cento))?"
@@ -713,6 +715,9 @@ def _parse(text: str) -> QuickCommand | None:
             return QuickCommand(
                 "volume", _language(found[0], command), {"level": level, "device": _volume_device(found[1])}
             )
+    misheard = _MISHEARD_LIGHTS_OFF.match(command)
+    if misheard:
+        return QuickCommand("power", "es", {"on": False, "target": misheard.group("target")})
     for language, pattern in _ON_OFF:
         match = pattern.match(command)
         if not match:

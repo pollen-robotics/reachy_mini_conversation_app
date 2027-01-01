@@ -351,6 +351,13 @@ remote audio track ─→ 24 kHz PCM16 ─→ quiet-packet guard ─→ +5 dB �
   The turn must come before the directions: with the directions first, 3 of 8 tool requests got silence or a
   made-up answer; with the turn first, 7 of 50 got silence. So when Live neither speaks nor delegates within
   2.5 s, the turn runs through Luna as before.
+- **Late delegations (2027-01-01).** A request cut off by room noise goes through `seed_live_utterance()`. Its
+  transcript is stamped at the session's start, so a delegation more than 3 s later was judged to have no request and
+  dropped, and Live was told to wait for the user: silence. The seed is now also the direct turn, which the next
+  delegation takes whatever its age. The context also no longer announces a recording of the request, which WebRTC
+  never gets.
+- **Missed answers.** `offer_missed_answer()` hands Live what was said after its question when it did not react; see
+  [hybrid-runtime.md](hybrid-runtime.md). The offer stays out of the transcript, as it may be other people talking.
 - **Output level.** GPT-Live speaks about 5 dB below Gemini Live, so Reachy sounded quieter after the
   switch. Measured 2026-12-19 with one synthetic Spanish sentence, three runs each, on the Mac mini: speech RMS
   -20.6 dBFS (`gpt-live-1.2`, voice `meridian`, WebRTC) against -16.7 dBFS (Gemini Live), peaks -3 vs -1 dBFS.
