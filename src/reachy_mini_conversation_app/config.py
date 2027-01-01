@@ -141,6 +141,8 @@ HYBRID_CLOUD_INACTIVITY_SECONDS_ENV = "HYBRID_CLOUD_INACTIVITY_SECONDS"
 HYBRID_FOLLOW_UP_SECONDS_ENV = "HYBRID_FOLLOW_UP_SECONDS"
 HYBRID_ADDRESSEE_CHECK_ENABLED_ENV = "HYBRID_ADDRESSEE_CHECK_ENABLED"
 ACTIVATION_ROUTER_ENABLED_ENV = "ACTIVATION_ROUTER_ENABLED"
+COMMAND_GUESS_ENV = "COMMAND_GUESS"
+COMMAND_GUESS_MODES = ("off", "log", "on")
 HYBRID_EARLY_CONNECT_ENABLED_ENV = "HYBRID_EARLY_CONNECT_ENABLED"
 HYBRID_AMBIENT_BUFFER_SECONDS_ENV = "HYBRID_AMBIENT_BUFFER_SECONDS"
 LOCAL_CONTEXT_STRATEGY_ENV = "LOCAL_CONTEXT_STRATEGY"
@@ -231,6 +233,15 @@ def _warn_on_obsolete_backend_env() -> None:
 def _csv_set(value: str) -> frozenset[str]:
     """Return the lowercase, comma-separated names in ``value``."""
     return frozenset(part.strip().lower() for part in value.split(",") if part.strip())
+
+
+def resolve_command_guess() -> str:
+    """Return whether a second opinion on unrecognized commands is off, only logged, or acted on."""
+    value = (os.getenv(COMMAND_GUESS_ENV) or "log").strip().lower()
+    if value not in COMMAND_GUESS_MODES:
+        logger.warning("Ignoring invalid %s=%r; using log", COMMAND_GUESS_ENV, value)
+        return "log"
+    return value
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -860,6 +871,7 @@ class Config:
     HYBRID_FOLLOW_UP_SECONDS = resolve_hybrid_follow_up_seconds()
     HYBRID_ADDRESSEE_CHECK_ENABLED = _env_flag(HYBRID_ADDRESSEE_CHECK_ENABLED_ENV, default=True)
     ACTIVATION_ROUTER_ENABLED = _env_flag(ACTIVATION_ROUTER_ENABLED_ENV, default=True)
+    COMMAND_GUESS = resolve_command_guess()
     HYBRID_EARLY_CONNECT_ENABLED = _env_flag(HYBRID_EARLY_CONNECT_ENABLED_ENV, default=True)
     HYBRID_AMBIENT_BUFFER_SECONDS = resolve_hybrid_ambient_buffer_seconds()
     LOCAL_CONTEXT_STRATEGY = resolve_local_context_strategy()
@@ -1164,6 +1176,7 @@ def refresh_runtime_config_from_env() -> None:
     config.HYBRID_FOLLOW_UP_SECONDS = resolve_hybrid_follow_up_seconds()
     config.HYBRID_ADDRESSEE_CHECK_ENABLED = _env_flag(HYBRID_ADDRESSEE_CHECK_ENABLED_ENV, default=True)
     config.ACTIVATION_ROUTER_ENABLED = _env_flag(ACTIVATION_ROUTER_ENABLED_ENV, default=True)
+    config.COMMAND_GUESS = resolve_command_guess()
     config.HYBRID_EARLY_CONNECT_ENABLED = _env_flag(HYBRID_EARLY_CONNECT_ENABLED_ENV, default=True)
     config.HYBRID_AMBIENT_BUFFER_SECONDS = resolve_hybrid_ambient_buffer_seconds()
     config.LOCAL_CONTEXT_STRATEGY = resolve_local_context_strategy()

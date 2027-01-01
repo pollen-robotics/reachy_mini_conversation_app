@@ -44,6 +44,7 @@ from reachy_mini_conversation_app.local_processing import (
     LocalProcessingBackend,
     NullLocalProcessingBackend,
 )
+from reachy_mini_conversation_app.request_endpoint import RequestSpeech
 from reachy_mini_conversation_app.activation_router import ActivationRouter, ActivationDecision, format_routing_note
 from reachy_mini_conversation_app.conversation_recap import (
     RESUMED_HEADER,
@@ -407,6 +408,31 @@ def _request_word_count(text: str) -> int:
     return len(re.findall(r"\w+(?:['’]\w+)*", _WAKE_WORD_TRANSCRIPT_PATTERN.sub(" ", text)))
 
 
+@dataclass(frozen=True)
+class _RoomRequest:
+    """A request as the room transcript holds it, in up to two segments around the wake."""
+
+    wake_text: str = ""
+    followup_text: str = ""
+    wake_word_found: bool = False
+    wake_text_is_request: bool = False
+    cut_mid_request: bool = False
+
+    def quick_text(self) -> str:
+        """Return the words addressed to Reachy, which quick commands may act on."""
+        if self.wake_word_found:
+            return " ".join(part for part in (request_after_wake(self.wake_text), self.followup_text) if part)
+        if self.followup_text and not self.wake_text_is_request:
+            return self.followup_text  # the next sentence after "Reachy" alone
+        return request_after_misheard_wake(self.wake_text) if self.wake_text_is_request else ""
+
+    def words_after_name(self, *, asleep: bool) -> int:
+        """Count the words after the name; asleep, only a sentence that opens with it counts."""
+        if not self.wake_word_found or (asleep and not _name_leads(self.wake_text)):
+            return 0
+        return _request_word_count(self.quick_text())
+
+
 # Everyday commands answered without the cloud (quick_commands.QuickCommands.handle): returns a reply
 # with ``text``, ``language``, ``kind``, ``sleep`` and ``after``, or None to open the conversation.
 QuickCommandHandler: TypeAlias = Callable[[str], Awaitable[object | None]]
@@ -490,6 +516,14 @@ class HybridRuntime:
     _REQUEST_CLIP_START_S = 3.0
     _REQUEST_CLIP_SILENCE_S = 0.8
     _REQUEST_CLIP_MAX_S = 8.0
+    # Transcription starts at this much silence and is used if the silence lasts: the text is then ready sooner,
+    # and no request ends earlier than before. Each clip may guess wrong this many times.
+    _REQUEST_CLIP_EARLY_S = 0.4
+    _REQUEST_CLIP_EARLY_TRIES = 2
+    # Nothing said this long after the wake: the request may have been over before the wake model fired.
+    _REQUEST_CLIP_BEFORE_WAKE_S = 0.8
+    # With the clip's text in, the room transcript gets this much longer before the conversation opens.
+    _ROOM_TRANSCRIPT_GRACE_S = 0.3
     # Full-duplex WebRTC hands noisy-room speech over live rather than waiting 8 s for room silence.
     _DUPLEX_REQUEST_CLIP_MAX_S = 3.5
     _REQUEST_CLIP_STT_TIMEOUT_S = 6.0
@@ -668,6 +702,7 @@ class HybridRuntime:
         addressee_check: AddresseeChecker | None = None,
         activation_router: ActivationRouter | None = None,
         quick_commands: QuickCommandHandler | None = None,
+        command_guesser: Callable[[str], Awaitable[str | None]] | None = None,
         reply_speaker: ReplySpeaker | None = None,
         speaking_callback: Callable[[bool], None] | None = None,
         request_transcriber: RequestTranscriber | None = None,
@@ -741,6 +776,8 @@ class HybridRuntime:
         self._intent_router = intent_router
         self._action_executor = action_executor
         self._quick_commands = quick_commands
+        # Names the command a request no quick command took most likely was (command_guess.py), or None.
+        self._command_guesser = command_guesser
         self._reply_speaker = reply_speaker
         self._speaking_callback = speaking_callback
         # Transcribes the whole request after an acoustic wake as one clip (the accurate local model).
@@ -766,6 +803,7 @@ class HybridRuntime:
         # The last request clip stopped at its length cap while the speaker was still talking.
         self._request_clip_cut_off = False
         self._request_clip_spoke = False  # someone spoke in the last clip (even if no text came of it)
+        self._request_clip_before_wake = False  # the last request was all in the wake audio
         # A voice message is being recorded into _request_clip: post-activation audio is not kept for Gemini.
         self._recording_message = False
         # During a WhatsApp call, every captured frame goes here instead of the post-activation queue.
@@ -1590,6 +1628,8 @@ class HybridRuntime:
         prewarm: _Prewarm | None = None
         prewarm_committed = False
         routing_task: asyncio.Task[ActivationDecision] | None = None
+        room_task: asyncio.Task[_RoomRequest] | None = None
+        room_is_late = False  # the request clip's text came before the room transcript's
         turn, self._next_turn = self._next_turn, None
         try:
             async with self._state_lock:
@@ -1823,30 +1863,18 @@ class HybridRuntime:
                     if prewarm is not None and not prewarm.handler.supports_burst_audio_replay:
                         with self._lifecycle_lock:
                             self._request_clip_max_s_override = (generation, self._DUPLEX_REQUEST_CLIP_MAX_S)
-                await self._settle_local_transcript()
-                wake_text = self._segment_text(wake_segment_sequence)
-                wake_word_found = _WAKE_WORD_TRANSCRIPT_PATTERN.search(wake_text) is not None
-                followup_text = ""
-                # A segment of a word or two at the wake is the wake word itself (or a fragment of it): the
-                # request follows, so wait for it rather than sending the fragment as the request.
-                wake_text_is_request = len(wake_text.split()) > self._WAKE_ONLY_MAX_WORDS
-                # A short segment without a recognizable name, cut at the wake while the person kept talking,
-                # is the name misheard ("Reachy, can..." as "which you can't"): the request is still coming.
-                processor = self._context_processor
-                cut_mid_request = (
-                    not wake_word_found
-                    and wake_text_is_request
-                    and len(wake_text.split()) <= self._UNNAMED_WAKE_MAX_WORDS
-                    and processor is not None
-                    and (processor.has_open_segment or processor.latest_sequence > (wake_segment_sequence or -1))
+                room_task = asyncio.create_task(
+                    self._hear_room_request(wake_segment_sequence), name=f"hybrid-room-request-{generation}"
                 )
-                if cut_mid_request:
-                    wake_text_is_request = False
-                if not wake_text_is_request or (wake_word_found and not request_after_wake(wake_text)):
-                    followup_segment, _ = await self._wait_for_wake_followup()
-                    followup_text = followup_segment.text if followup_segment is not None else ""
-                else:
-                    self._clear_wake_followup_waiter()
+                # The clip holds the whole request, so a command in it does not wait for the room transcript; a
+                # wake still to be confirmed by that transcript does.
+                if clip_task is not None and not confirm_wake and not trusted_unnamed:
+                    await asyncio.wait({room_task, clip_task}, return_when=asyncio.FIRST_COMPLETED)
+                    room_is_late = not room_task.done() and bool(await self._await_request_clip(clip_task))
+                room = _RoomRequest() if room_is_late else await room_task
+                wake_text, followup_text = room.wake_text, room.followup_text
+                wake_word_found = room.wake_word_found
+                wake_text_is_request, cut_mid_request = room.wake_text_is_request, room.cut_mid_request
                 # Send the whole utterance around the wake as the user's turn: it carries the request (and
                 # what it refers to) without depending on how local STT spelled the wake word.
                 parts = (
@@ -1855,14 +1883,8 @@ class HybridRuntime:
                     else ((wake_text,) if wake_text_is_request or cut_mid_request else ())
                 )
                 request_text = " ".join(part for part in parts if part).strip()
-                if wake_word_found:
-                    quick_text = " ".join(part for part in (request_after_wake(wake_text), followup_text) if part)
-                    if not asleep or _name_leads(wake_text):
-                        room_request_words = _request_word_count(quick_text)
-                elif followup_text and not wake_text_is_request:
-                    quick_text = followup_text  # the next sentence after "Reachy" alone
-                elif wake_text_is_request:
-                    quick_text = request_after_misheard_wake(wake_text)
+                quick_text = room.quick_text()
+                room_request_words = room.words_after_name(asleep=asleep)
                 if request_text:
                     addressed_text = request_text[: self._MAX_ADDRESSED_TEXT_CHARS]
                     with self._lifecycle_lock:
@@ -1881,7 +1903,8 @@ class HybridRuntime:
                 if prewarm is not None and (second_look is None or second_look.done()):
                     # Ask the pre-router now, from the fast transcript and the room audio, while the clip is
                     # transcribed: its answer is in before the conversation opens instead of delaying it.
-                    routing_task = self._start_routing(addressed_text)
+                    heard_first = await self._await_request_clip(clip_task) if room_is_late else ""
+                    routing_task = self._start_routing(addressed_text or heard_first)
                 clip_text = await self._await_request_clip(clip_task)
                 clip_task = None
                 name_in_request = wake_word_found or bool(
@@ -1901,7 +1924,7 @@ class HybridRuntime:
                         self._pending_acoustic_ack_generation = None
                     # If it goes to the conversation, Gemini hears the clip's audio rather than this text:
                     # on 2026-10-19 it played music on "Start the music." when the user had said "stop".
-                    request_in_audio = self._queue_request_clip_audio()
+                    request_in_audio = not self._request_clip_before_wake and self._queue_request_clip_audio()
                 elif addressed_text and (wake_word_found or followup_text):
                     self._clear_postactivation_queue()  # the fast transcript's text carries the request
                     if wake_segment_sequence is not None:
@@ -1923,6 +1946,8 @@ class HybridRuntime:
                 except Exception as error:
                     logger.warning("Wake second look failed: %s", type(error).__name__)
                     confirmed = True
+                if not confirmed and room_is_late and room_task is not None:
+                    room_request_words = (await room_task).words_after_name(asleep=asleep)
                 if not confirmed and room_request_words >= self._SECOND_LOOK_OVERRULE_WORDS:
                     logger.info(
                         "Second look did not hear the name again, but the room transcript holds it and a request "
@@ -1966,6 +1991,11 @@ class HybridRuntime:
             if reason != "awaited_answer":
                 if quick_text and await self._try_quick_command(quick_text, generation, cut_off=cut_off):
                     return True
+                if room_is_late and room_task is not None:
+                    await asyncio.wait({room_task}, timeout=self._ROOM_TRANSCRIPT_GRACE_S)
+                    late_text = room_task.result().quick_text() if room_task.done() else ""
+                    if late_text.casefold() != quick_text.casefold():
+                        segment_quick_text = late_text
                 # The clip can still miss words the fast transcript caught; try that before the conversation.
                 if segment_quick_text and await self._try_quick_command(
                     segment_quick_text, generation, cut_off=cut_off
@@ -1985,6 +2015,10 @@ class HybridRuntime:
                         return True
                 if accurate:
                     addressed_text = accurate[: self._MAX_ADDRESSED_TEXT_CHARS]
+            if quick_text and reason != "awaited_answer" and not trusted_unnamed and not self._cloud_gate_active():
+                guessed = await self._command_guesser(quick_text) if self._command_guesser is not None else None
+                if guessed and await self._try_quick_command(guessed, generation, cut_off=cut_off):
+                    return True
             if (
                 not quick_text
                 and addressed_text
@@ -2192,6 +2226,8 @@ class HybridRuntime:
                 clip_task.cancel()
             if second_look is not None and not second_look.done():
                 second_look.cancel()
+            if room_task is not None and not room_task.done():
+                room_task.cancel()
             if transcript_check is not None and not transcript_check.done():
                 transcript_check.cancel()
             with self._lifecycle_lock:
@@ -2263,118 +2299,177 @@ class HybridRuntime:
 
         ``on_speech_end`` is called once the speaker has stopped, before transcription: the request is in.
         """
-        transcriber = self._request_transcriber
         self._request_clip_cut_off = False
         self._request_clip_audio_s = None
+        self._request_clip_before_wake = False
         self._request_clip_spoke = False  # someone spoke in the last clip (even if no text came of it)
-        if transcriber is None:
+        if self._request_transcriber is None:
             return ""
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         speech_started_at: float | None = None
         silence_s = 0.0
         index = 0
-        vad = self._request_clip_vad
+        speech_level = RequestSpeech(self._request_clip_vad.threshold, lead_in)
         anchor_yaw = self._read_speaker_direction(1.5) if not game else None
+        early: asyncio.Task[str] | None = None  # the clip so far being transcribed, in case the silence lasts
+        early_tries = 0
+        before_wake: asyncio.Task[str] | None = None  # the wake audio, in case the request was all in it
         shift_started_at: float | None = None
         shift_frame_index: int | None = None
         trim_to_index: int | None = None
-        while True:
-            await asyncio.sleep(0.05)
-            if self._request_clip is None or not self._quick_generation_current(generation):
-                return ""
-            if self._second_look_failed == generation:
-                return ""  # the wake is being dropped: the antennas go down now, not when the speaker stops
-            clip = self._request_clip_frames()
-            for frame in clip[index:]:
-                try:
-                    speech = vad.is_speech(frame)
-                except (TypeError, ValueError):
-                    speech = False
-                duration = self._frame_duration(frame)
-                if speech:
-                    silence_s = 0.0
-                    if speech_started_at is None:
-                        speech_started_at = loop.time()
-                        if not game and anchor_yaw is None:
-                            anchor_yaw = self._read_speaker_direction(1.5)
-                elif speech_started_at is not None:
-                    silence_s += duration
-            index = len(clip)
-            now = loop.time()
-            if speech_started_at is None:
-                if now - started_at > start_s:
-                    self._note_wake(wake_event, request_chars=0)  # nothing said after the wake
+        try:
+            while True:
+                await asyncio.sleep(0.05)
+                if self._request_clip is None or not self._quick_generation_current(generation):
                     return ""
-                continue
-            if silence_s >= self._REQUEST_CLIP_SILENCE_S:
-                break
-            if (
-                not game
-                and anchor_yaw is not None
-                and now - speech_started_at >= self._REQUEST_CLIP_SHIFT_MIN_SPEECH_S
-            ):
-                current_yaw = self._read_speaker_direction(self._REQUEST_CLIP_SHIFT_WINDOW_S)
-                if current_yaw is not None and abs(current_yaw - anchor_yaw) >= self._REQUEST_CLIP_SHIFT_RAD:
-                    if shift_started_at is None:
-                        shift_started_at = now
-                        shift_frame_index = index
-                    elif now - shift_started_at >= self._REQUEST_CLIP_SHIFT_HOLD_S:
-                        trim_to_index = shift_frame_index
-                        logger.info(
-                            "Request clip ended on speaker direction shift delta_deg=%.0f",
-                            math.degrees(abs(current_yaw - anchor_yaw)),
-                        )
-                        break
-                else:
-                    shift_started_at = None
-                    shift_frame_index = None
-            max_clip_s = self._REQUEST_CLIP_MAX_S
-            with self._lifecycle_lock:
+                if self._second_look_failed == generation:
+                    return ""  # the wake is being dropped: the antennas go down now, not when the speaker stops
+                clip = self._request_clip_frames()
+                for frame in clip[index:]:
+                    try:
+                        speech = speech_level.is_talking(frame)
+                    except (TypeError, ValueError):
+                        speech = False
+                    duration = self._frame_duration(frame)
+                    if speech:
+                        silence_s = 0.0
+                        if early is not None:
+                            early.cancel()
+                            early = None
+                        if speech_started_at is None:
+                            speech_started_at = loop.time()
+                            if not game and anchor_yaw is None:
+                                anchor_yaw = self._read_speaker_direction(1.5)
+                    elif speech_started_at is not None:
+                        silence_s += duration
+                index = len(clip)
+                now = loop.time()
+                if speech_started_at is None:
+                    if before_wake is None and lead_in is not None and not game:
+                        if now - started_at >= self._REQUEST_CLIP_BEFORE_WAKE_S:
+                            before_wake = asyncio.create_task(self._request_in_wake_audio(lead_in))
+                    elif before_wake is not None and before_wake.done() and before_wake.result():
+                        said = before_wake.result()
+                        logger.info("Request was over before the wake model fired chars=%d", len(said))
+                        self._request_clip_before_wake = True
+                        self._note_wake(wake_event, request_chars=len(said))
+                        return said
+                    if now - started_at > start_s:
+                        self._note_wake(wake_event, request_chars=0)  # nothing said after the wake
+                        return ""
+                    continue
+                if silence_s >= self._REQUEST_CLIP_SILENCE_S:
+                    break
                 if (
-                    self._request_clip_max_s_override is not None
-                    and self._request_clip_max_s_override[0] == generation
+                    silence_s >= self._REQUEST_CLIP_EARLY_S
+                    and early is None
+                    and not game
+                    and early_tries < self._REQUEST_CLIP_EARLY_TRIES
                 ):
-                    max_clip_s = self._request_clip_max_s_override[1]
-            if now - speech_started_at > max_clip_s:
-                self._request_clip_cut_off = True
-                break
-        frames = self._request_clip_frames()
-        if trim_to_index is not None and 0 < trim_to_index < len(frames):
-            frames = frames[:trim_to_index]
-        if not frames:
+                    early_tries += 1
+                    early = asyncio.create_task(self._hear_request(self._with_lead_in(lead_in, clip), language))
+                    # Speech going on drops it unread; its error then matters to nobody.
+                    early.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+                if (
+                    not game
+                    and anchor_yaw is not None
+                    and now - speech_started_at >= self._REQUEST_CLIP_SHIFT_MIN_SPEECH_S
+                ):
+                    current_yaw = self._read_speaker_direction(self._REQUEST_CLIP_SHIFT_WINDOW_S)
+                    if current_yaw is not None and abs(current_yaw - anchor_yaw) >= self._REQUEST_CLIP_SHIFT_RAD:
+                        if shift_started_at is None:
+                            shift_started_at = now
+                            shift_frame_index = index
+                        elif now - shift_started_at >= self._REQUEST_CLIP_SHIFT_HOLD_S:
+                            trim_to_index = shift_frame_index
+                            logger.info(
+                                "Request clip ended on speaker direction shift delta_deg=%.0f",
+                                math.degrees(abs(current_yaw - anchor_yaw)),
+                            )
+                            break
+                    else:
+                        shift_started_at = None
+                        shift_frame_index = None
+                max_clip_s = self._REQUEST_CLIP_MAX_S
+                with self._lifecycle_lock:
+                    if (
+                        self._request_clip_max_s_override is not None
+                        and self._request_clip_max_s_override[0] == generation
+                    ):
+                        max_clip_s = self._request_clip_max_s_override[1]
+                if now - speech_started_at > max_clip_s:
+                    self._request_clip_cut_off = True
+                    break
+            frames = self._request_clip_frames()
+            if trim_to_index is not None and 0 < trim_to_index < len(frames):
+                frames = frames[:trim_to_index]
+            if not frames:
+                return ""
+            self._request_clip_spoke = True
+            if on_speech_end is not None:
+                on_speech_end()
+            sample_rate, audio = self._with_lead_in(lead_in, frames)
+            self._request_clip_audio_s = round(audio.size / sample_rate, 1)
+            heard = await self._hear_game_answer((sample_rate, audio)) if game else None
+            if heard is not None:
+                self._note_wake(wake_event, request_chars=len(heard), cut_off=self._request_clip_cut_off)
+                if config.QUICK_COMMANDS_LOG_TEXT:
+                    logger.info("Request clip text: %r", heard)
+                return heard
+            text = ""
+            # Silence ended the clip, so what was being transcribed already is all of it.
+            if early is not None and silence_s >= self._REQUEST_CLIP_SILENCE_S and trim_to_index is None:
+                try:
+                    text = await early
+                except Exception as error:
+                    logger.warning("Early request transcription failed: %s", type(error).__name__)
+            if not text.strip():
+                text = await self._hear_request((sample_rate, audio), language)
+            logger.info(
+                "Request clip transcribed audio_s=%.1f chars=%d cut_off=%s early=%s",
+                audio.size / sample_rate,
+                len(text.strip()),
+                self._request_clip_cut_off,
+                early is not None,
+            )
+            if config.QUICK_COMMANDS_LOG_TEXT:
+                logger.info("Request clip text: %r", text)
+            self._note_wake(wake_event, request_chars=len(text.strip()), cut_off=self._request_clip_cut_off)
+            return text
+        finally:
+            for task in (early, before_wake):
+                if task is not None:
+                    task.cancel()
+
+    async def _hear_request(self, audio: AudioFrame, language: str = "") -> str:
+        """Transcribe a request with the accurate model, again in ``language`` when it comes back in another script."""
+        transcriber = self._request_transcriber
+        if transcriber is None:
             return ""
-        self._request_clip_spoke = True
-        if on_speech_end is not None:
-            on_speech_end()
+        text = await asyncio.wait_for(transcriber(audio), self._REQUEST_CLIP_STT_TIMEOUT_S)
+        if language and isinstance(text, str) and not is_mostly_latin(text):
+            logger.info("Request clip not in Latin script; transcribing again in %s", language)
+            text = await asyncio.wait_for(transcriber(audio, language=language), self._REQUEST_CLIP_STT_TIMEOUT_S)
+        return text if isinstance(text, str) else ""
+
+    async def _request_in_wake_audio(self, wake_audio: tuple[int, NDArray[np.int16]]) -> str:
+        """Return the wake audio's text if something follows the name in it ("" otherwise, or on failure)."""
+        try:
+            text = await self._hear_request(wake_audio)
+        except Exception as error:
+            logger.warning("Wake audio transcription failed: %s", type(error).__name__)
+            return ""
+        return text if _request_word_count(request_after_wake(text)) else ""
+
+    @staticmethod
+    def _with_lead_in(lead_in: tuple[int, NDArray[np.int16]] | None, frames: list[AudioFrame]) -> AudioFrame:
+        """Join ``frames`` into one mono clip, after the wake audio when there is one."""
         sample_rate = frames[0][0]
         parts = [audio_to_mono_int16(frame[1]) for frame in frames if frame[0] == sample_rate]
         if lead_in is not None and lead_in[0] == sample_rate and lead_in[1].size:
             parts.insert(0, lead_in[1])
-        audio = np.concatenate(parts)
-        self._request_clip_audio_s = round(audio.size / sample_rate, 1)
-        heard = await self._hear_game_answer((sample_rate, audio)) if game else None
-        if heard is not None:
-            self._note_wake(wake_event, request_chars=len(heard), cut_off=self._request_clip_cut_off)
-            if config.QUICK_COMMANDS_LOG_TEXT:
-                logger.info("Request clip text: %r", heard)
-            return heard
-        text = await asyncio.wait_for(transcriber((sample_rate, audio)), self._REQUEST_CLIP_STT_TIMEOUT_S)
-        if language and isinstance(text, str) and not is_mostly_latin(text):
-            logger.info("Request clip not in Latin script; transcribing again in %s", language)
-            text = await asyncio.wait_for(
-                transcriber((sample_rate, audio), language=language), self._REQUEST_CLIP_STT_TIMEOUT_S
-            )
-        logger.info(
-            "Request clip transcribed audio_s=%.1f chars=%d cut_off=%s",
-            audio.size / sample_rate,
-            len(text.strip()),
-            self._request_clip_cut_off,
-        )
-        if config.QUICK_COMMANDS_LOG_TEXT:
-            logger.info("Request clip text: %r", text)
-        self._note_wake(wake_event, request_chars=len(text.strip()), cut_off=self._request_clip_cut_off)
-        return text if isinstance(text, str) else ""
+        return sample_rate, np.concatenate(parts)
 
     def _read_speaker_direction(self, window_s: float) -> float | None:
         if self._speaker_direction is None:
@@ -3556,6 +3651,34 @@ class HybridRuntime:
             if segment.sequence == sequence:
                 return segment.text.strip()
         return ""
+
+    async def _hear_room_request(self, wake_segment_sequence: int | None) -> _RoomRequest:
+        """Return the request as the room transcript has it: the sentence at the wake and, if needed, the next one."""
+        await self._settle_local_transcript()
+        wake_text = self._segment_text(wake_segment_sequence)
+        wake_word_found = _WAKE_WORD_TRANSCRIPT_PATTERN.search(wake_text) is not None
+        # A segment of a word or two at the wake is the wake word itself (or a fragment of it): the
+        # request follows, so wait for it rather than sending the fragment as the request.
+        wake_text_is_request = len(wake_text.split()) > self._WAKE_ONLY_MAX_WORDS
+        # A short segment without a recognizable name, cut at the wake while the person kept talking,
+        # is the name misheard ("Reachy, can..." as "which you can't"): the request is still coming.
+        processor = self._context_processor
+        cut_mid_request = (
+            not wake_word_found
+            and wake_text_is_request
+            and len(wake_text.split()) <= self._UNNAMED_WAKE_MAX_WORDS
+            and processor is not None
+            and (processor.has_open_segment or processor.latest_sequence > (wake_segment_sequence or -1))
+        )
+        if cut_mid_request:
+            wake_text_is_request = False
+        followup_text = ""
+        if not wake_text_is_request or (wake_word_found and not request_after_wake(wake_text)):
+            followup_segment, _ = await self._wait_for_wake_followup()
+            followup_text = followup_segment.text if followup_segment is not None else ""
+        else:
+            self._clear_wake_followup_waiter()
+        return _RoomRequest(wake_text, followup_text, wake_word_found, wake_text_is_request, cut_mid_request)
 
     async def _settle_local_transcript(self) -> None:
         """Wait, within a short bound, for the sentence closed at an acoustic wake to finish transcribing.

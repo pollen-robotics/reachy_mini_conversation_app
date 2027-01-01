@@ -1201,12 +1201,24 @@ def run(
             logger.info("Gemini activation pre-router enabled: pre-loads skills, eager camera, child tone")
 
         quick, reply_speaker = _build_quick_commands(deps)
+        command_guesser = None
+        if quick is not None and gemini_key and config.COMMAND_GUESS != "off":
+            from reachy_mini_conversation_app.command_guess import CommandGuesser
+
+            command_guesser = CommandGuesser(
+                api_key=gemini_key,
+                routines=lambda: deps.home_hub.layout.routines if deps.home_hub is not None else (),
+                act=config.COMMAND_GUESS == "on",
+            )
+            logger.info("Second opinion on unrecognized commands: %s", config.COMMAND_GUESS)
 
         async def on_listening(listening: bool) -> None:
             """Lower Spotify the moment Reachy hears his name, like a smart speaker; restore it afterwards."""
             from reachy_mini_conversation_app.tools.spotify_control import SPOTIFY_DUCKER
 
             if listening:
+                if deps.home_hub is not None:
+                    deps.home_hub.read_ahead()  # most requests are about the lights
                 await SPOTIFY_DUCKER.session_started()
             else:
                 await SPOTIFY_DUCKER.session_ended()
@@ -1237,6 +1249,7 @@ def run(
             addressee_check=addressee_check,
             activation_router=activation_router,
             quick_commands=quick.handle if quick is not None else None,
+            command_guesser=command_guesser,
             reply_speaker=reply_speaker,
             speaking_callback=getattr(movement_manager, "set_speaking", None),
             request_transcriber=request_transcriber,

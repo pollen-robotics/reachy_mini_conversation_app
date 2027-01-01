@@ -59,6 +59,22 @@ Rooms, areas and device names match across languages ("comedor" → Dining, "sal
 - A command that times out is not handed to Gemini (it may have half run); a reply that stalls is
   abandoned after a cap so Reachy listens for his name again.
 
+## Fewer waits — 2027-01-01
+
+Simple commands took a median 6.5 s from the wake to the light changing. What changed (not yet measured live):
+
+- A command in the request clip no longer waits for the room transcript, which came up to 3 s later. If the clip's
+  text is no command, the room transcript gets 0.3 s more (`_ROOM_TRANSCRIPT_GRACE_S`) before the conversation opens.
+  Wakes that the room transcript must confirm still wait for it.
+- Transcription starts at 0.4 s of silence and is used if the silence reaches the usual 0.8 s, so no request ends
+  earlier than before. Two tries per clip.
+- The clip ends when the person who called stops, not when the room is silent (`request_endpoint.RequestSpeech`): only
+  sound within about 10 dB of their own level counts. 55 of 83 clips had run to their cap on room noise.
+- If nothing is said for 0.8 s after the wake, the wake audio itself is searched for a request after the name.
+- The lamps are read as soon as he listens (see [home-lights.md](home-lights.md)).
+- A request no command took may get a second opinion, for now only logged (`COMMAND_GUESS`, see
+  [gemini-decisions.md](gemini-decisions.md)).
+
 ## Hearing the request — 2026-10-18
 
 The first live tries failed in Whisper, not in the grammar: the continuous segmenter splits speech at

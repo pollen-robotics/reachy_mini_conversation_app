@@ -705,3 +705,15 @@ def test_openai_live_model_selects_transport_and_video(
     assert {"lino", "senda", "luciernaga", "destello", "calandria", "compas", "hornero"} <= set(
         config.OPENAI_LIVE_AVAILABLE_VOICES
     )
+
+
+def test_the_second_opinion_on_commands_is_only_logged_unless_told_otherwise(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It acts only when asked to; a typing mistake must not switch it on."""
+    monkeypatch.delenv(config.COMMAND_GUESS_ENV, raising=False)
+    assert config.resolve_command_guess() == "log"
+    for value, expected in (("ON", "on"), (" off ", "off"), ("yes", "log")):
+        monkeypatch.setenv(config.COMMAND_GUESS_ENV, value)
+        assert config.resolve_command_guess() == expected
+    assert config.COMMAND_GUESS_ENV in caplog.text

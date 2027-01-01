@@ -1,10 +1,12 @@
 import json
+import asyncio
 from typing import Any
 from pathlib import Path
 from dataclasses import replace
 
 import pytest
 
+from reachy_mini_conversation_app import home_devices
 from reachy_mini_conversation_app.home_devices import HubDevice, HomeDevices, LightChange, HomeDeviceError
 from reachy_mini_conversation_app.tuya_devices import TuyaHome, TuyaEntry, load_entries
 
@@ -230,6 +232,87 @@ async def test_home_devices_merges_systems_and_survives_one_failing() -> None:
 
     with pytest.raises(HomeDeviceError):
         await HomeDevices({"tuya": tuya}).devices()
+
+
+class _CountingSystem:
+    """A home system that counts its readings; the readings listed in ``failing`` (from 1) fail."""
+
+    def __init__(self, failing: tuple[int, ...] = ()) -> None:
+        self.readings = 0
+        self._failing = failing
+
+    async def devices(self) -> list[HubDevice]:
+        self.readings += 1
+        if self.readings in self._failing:
+            raise HomeDeviceError("down")
+        return [HubDevice("1", "light", "Lamp", None, False, True)]
+
+    async def scenes(self) -> list[Any]:
+        return []
+
+    async def apply(self, device: HubDevice, change: LightChange) -> None: ...
+
+    async def trigger_scene(self, scene: Any) -> None: ...
+
+    async def close(self) -> None: ...
+
+
+@pytest.mark.asyncio
+async def test_a_reading_started_ahead_is_used_once() -> None:
+    """The lights command finds the devices already read; the next one reads them again."""
+    system = _CountingSystem()
+    home = HomeDevices({"dirigera": system})
+    home.read_ahead()
+    await asyncio.sleep(0.01)
+    assert [device.id for device in await home.devices()] == ["1"] and system.readings == 1
+    await home.devices()
+    assert system.readings == 2
+
+
+@pytest.mark.asyncio
+async def test_a_reading_from_before_a_change_or_a_failed_or_old_one_is_not_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each of them means a new reading, so a command never acts on what the lights were."""
+    system = _CountingSystem(failing=(3,))
+    home = HomeDevices({"dirigera": system})
+    home.read_ahead()
+    await asyncio.sleep(0.01)
+    [lamp] = await home.devices()
+    home.read_ahead()
+    await asyncio.sleep(0.01)
+    await home.apply(lamp, LightChange(on=True))
+    home.read_ahead()  # reading 3 fails
+    await asyncio.sleep(0.01)
+    assert await home.devices() and system.readings == 4
+
+    home.read_ahead()
+    await asyncio.sleep(0.01)
+    monkeypatch.setattr(home_devices, "READ_AHEAD_S", -1.0)
+    assert await home.devices() and system.readings == 6
+
+
+@pytest.mark.asyncio
+async def test_a_reading_started_during_a_change_is_dropped_and_none_outlives_the_home() -> None:
+    """It may hold the light as it was; and closing the systems leaves nothing reading from them."""
+    system = _CountingSystem()
+    home = HomeDevices({"dirigera": system})
+    [lamp] = await home.devices()
+
+    async def slow_change(_device: HubDevice, _change: LightChange) -> None:
+        home.read_ahead()
+        await asyncio.sleep(0.01)
+
+    system.apply = slow_change  # type: ignore[method-assign]
+    await home.apply(lamp, LightChange(on=True))
+    await home.devices()
+    assert system.readings == 3
+
+    home.read_ahead()
+    assert home._ahead is not None
+    reading = home._ahead[1]
+    await home.close()
+    assert reading.cancelled() and home._ahead is None
 
 
 class _NappingPlug(_FakePlug):

@@ -26,6 +26,7 @@ from reachy_mini_conversation_app.hybrid_runtime import (
     RuntimeMode,
     HybridRuntime,
     LocalCommandOutcome,
+    _RoomRequest,
     _merge_local_items,
     frame_activation_context,
 )
@@ -5566,6 +5567,183 @@ async def test_the_request_clip_starts_with_the_wake_audio_so_a_first_word_said_
         assert clips == [(pytest.approx(2.5), 300)]  # 1 s of wake audio, then 1.5 s recorded after the wake
         assert seen[0] == "lights out."
         assert not handler.started.is_set()
+    finally:
+        await runtime.close()
+
+
+_WAKE_AUDIO: AudioFrame = (16_000, np.full(16_000, 300, dtype=np.int16))
+
+
+def _runtime_for_a_request(
+    *,
+    clip: Callable[[], Awaitable[str]],
+    in_wake_audio: str = "Richie",
+    commands: tuple[str, ...] = (),
+    command_guesser: Callable[[str], Awaitable[str | None]] | None = None,
+) -> tuple[HybridRuntime, FakeHandler, list[str]]:
+    """Return a runtime woken by name that runs ``commands``, and the requests its quick commands were asked."""
+    seen: list[str] = []
+
+    async def quick(text: str) -> _QuickReply | None:
+        seen.append(text)
+        return _QuickReply(None) if text in commands else None
+
+    async def fast(audio: AudioFrame) -> str:
+        return "Richie" if audio is _WAKE_AUDIO else ""
+
+    async def accurate(audio: AudioFrame) -> str:
+        return in_wake_audio if audio is _WAKE_AUDIO else await clip()
+
+    processor = _processor_with_open_wake_segment("Reachy")
+    handler = FakeHandler()
+    runtime = HybridRuntime(
+        lambda: handler,
+        context_processor=processor,
+        local_processing_close_callback=processor.close,
+        quick_commands=quick,
+        command_guesser=command_guesser,
+        request_transcriber=accurate,
+        name_check_transcriber=fast,
+        wake_followup_timeout_s=0.1,
+    )
+    runtime.set_capture_barrier_provider(lambda: 1)
+    runtime._wake_name_audio = _WAKE_AUDIO
+    return runtime, handler, seen
+
+
+async def _say(runtime: HybridRuntime, levels: list[int], *, first_sequence: int = 2, pace_s: float = 0.0) -> None:
+    """Feed 100 ms frames at ``levels`` once the request clip is recording."""
+    await _eventually(lambda: runtime._request_clip is not None)
+    for sequence, level in enumerate(levels, start=first_sequence):
+        await runtime.handle_frame((16_000, np.full(1_600, level, dtype=np.int16)), capture_sequence=sequence)
+        await asyncio.sleep(pace_s)
+
+
+@pytest.mark.parametrize("clip_has_it", [True, False])
+@pytest.mark.asyncio
+async def test_a_command_in_the_clip_does_not_wait_for_the_room_transcript(clip_has_it: bool) -> None:
+    """The room transcript took up to 3 s longer than the clip; it is only asked when the clip's text is no command."""
+
+    async def clip() -> str:
+        return "Richie, lights out." if clip_has_it else "Richie, likes out."
+
+    runtime, handler, seen = _runtime_for_a_request(clip=clip, commands=("lights out.", "lights out"))
+    room_may_answer = asyncio.Event()
+
+    async def room(_sequence: int | None) -> _RoomRequest:
+        await room_may_answer.wait()
+        return _RoomRequest("Reachy, lights out", wake_word_found=True, wake_text_is_request=True)
+
+    runtime._hear_room_request = room  # type: ignore[method-assign]
+    runtime._ROOM_TRANSCRIPT_GRACE_S = 5.0
+    try:
+        activation = asyncio.create_task(runtime.activate("acoustic_wake"))
+        await _say(runtime, [3_000] * 5 + [0] * 10)
+        if not clip_has_it:
+            await _eventually(lambda: seen == ["likes out."])
+            room_may_answer.set()
+        assert await asyncio.wait_for(activation, timeout=5.0)
+        assert seen == (["lights out."] if clip_has_it else ["likes out.", "lights out"])
+        assert not handler.started.is_set()
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_room_transcript_that_never_comes_does_not_hold_up_the_conversation() -> None:
+    """With the clip's text in, the room transcript only gets a moment more."""
+
+    async def clip() -> str:
+        return "Richie, why is the sky blue?"
+
+    runtime, handler, seen = _runtime_for_a_request(clip=clip)
+
+    async def room(_sequence: int | None) -> _RoomRequest:
+        await asyncio.Event().wait()
+        raise AssertionError("never set")
+
+    runtime._hear_room_request = room  # type: ignore[method-assign]
+    runtime._ROOM_TRANSCRIPT_GRACE_S = 0.05
+    try:
+        activation = asyncio.create_task(runtime.activate("acoustic_wake"))
+        await _say(runtime, [3_000] * 5 + [0] * 10)
+        await asyncio.wait_for(handler.started.wait(), timeout=5.0)
+        assert seen == ["why is the sky blue?"]
+        assert await asyncio.wait_for(activation, timeout=5.0)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("goes_on", [False, True])
+@pytest.mark.asyncio
+async def test_transcription_starts_before_the_silence_is_over_and_counts_only_if_it_lasts(goes_on: bool) -> None:
+    """The text is ready sooner, and a pause mid-sentence still gives the whole request."""
+    asked: list[int] = []
+
+    async def clip() -> str:
+        asked.append(len(asked))
+        return "Richie, lights out." if len(asked) == (2 if goes_on else 1) else "Richie, lights"
+
+    runtime, _handler, seen = _runtime_for_a_request(clip=clip, commands=("lights out.",))
+    try:
+        activation = asyncio.create_task(runtime.activate("acoustic_wake"))
+        await _say(runtime, [3_000] * 5 + [0] * 5, pace_s=0.01)
+        await _eventually(lambda: len(asked) == 1)  # 0.5 s of silence: not over yet
+        assert runtime._request_clip is not None and not activation.done()
+        await _say(runtime, ([3_000] * 5 if goes_on else []) + [0] * 10, first_sequence=12)
+        assert await asyncio.wait_for(activation, timeout=5.0)
+        assert seen == ["lights out."]
+        assert len(asked) == (2 if goes_on else 1)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize(("in_wake_audio", "expected"), [("Richie, lights out.", ["lights out."]), ("Richie.", [])])
+@pytest.mark.asyncio
+async def test_a_request_already_over_when_the_wake_fires_is_found_in_the_wake_audio(
+    in_wake_audio: str, expected: list[str]
+) -> None:
+    """Nothing follows a wake that fired late, so he used to wait 3 s for a request he already had."""
+
+    async def clip() -> str:
+        raise AssertionError("nothing was said after the wake")
+
+    runtime, handler, seen = _runtime_for_a_request(clip=clip, in_wake_audio=in_wake_audio, commands=("lights out.",))
+    runtime._REQUEST_CLIP_BEFORE_WAKE_S = 0.1
+    runtime._REQUEST_CLIP_START_S = 0.5
+    try:
+        activation = asyncio.create_task(runtime.activate("acoustic_wake"))
+        await _say(runtime, [0] * 5)
+        assert await asyncio.wait_for(activation, timeout=5.0)
+        assert seen == expected
+        assert handler.started.is_set() is not bool(expected)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("guess", ["lights out.", None])
+@pytest.mark.asyncio
+async def test_a_request_no_command_took_gets_a_second_opinion(guess: str | None) -> None:
+    """A sure guess runs as a quick command; without one the conversation opens with what was heard."""
+    asked: list[str] = []
+
+    async def guesser(text: str) -> str | None:
+        asked.append(text)
+        return guess
+
+    async def clip() -> str:
+        return "Richie, likes out."
+
+    runtime, handler, seen = _runtime_for_a_request(clip=clip, commands=("lights out.",), command_guesser=guesser)
+    try:
+        activation = asyncio.create_task(runtime.activate("acoustic_wake"))
+        await _say(runtime, [3_000] * 5 + [0] * 10)
+        assert await asyncio.wait_for(activation, timeout=5.0)
+        assert asked == ["likes out."]
+        assert seen == ["likes out.", *([guess] if guess else [])]
+        if guess is None:
+            await asyncio.wait_for(handler.started.wait(), timeout=3.0)
+        assert handler.started.is_set() is (guess is None)
     finally:
         await runtime.close()
 

@@ -2258,6 +2258,121 @@ async def test_hybrid_capture_pressure_keeps_ordered_local_processing_off_captur
         await runtime.close()
 
 
+class _StickyMedia:
+    """A microphone that gives 10 ms frames in real time until ``stuck``; rebuilding the pipeline clears it."""
+
+    def __init__(self, *, cures: bool = True, works: bool = True) -> None:
+        self.calls: list[str] = []
+        self.stuck = not works
+        self._cures = cures
+
+    def get_input_audio_samplerate(self) -> int:
+        return 16_000
+
+    def get_audio_sample(self) -> np.ndarray | None:
+        time.sleep(0.01)
+        return None if self.stuck else np.zeros((160, 2), dtype=np.float32)
+
+    def stop_playing(self) -> None:
+        self.calls.append("stop_playing")
+
+    def stop_recording(self) -> None:
+        self.calls.append("stop_recording")
+
+    def start_recording(self) -> None:
+        self.calls.append("start_recording")
+        if self._cures:
+            self.stuck = False
+
+    def start_playing(self) -> None:
+        self.calls.append("start_playing")
+
+
+_REBUILD = ["stop_playing", "stop_recording", "start_recording", "start_playing"]
+
+
+def _stream_with_quick_microphone_checks(media: _StickyMedia, monkeypatch: pytest.MonkeyPatch) -> LocalStream:
+    monkeypatch.setattr(console_mod, "MIC_CHECK_S", 0.15)
+    monkeypatch.setattr(console_mod, "MIC_SETTLE_S", 0.05)
+    handler = MagicMock()
+    handler.receive = AsyncMock()
+    return LocalStream(handler, SimpleNamespace(media=media))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cures", [True, False])
+async def test_a_microphone_gone_deaf_gets_its_pipeline_rebuilt(cures: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On 2027-01-01 94% of the audio was lost for over two hours until a restart; now it recovers by itself."""
+    media = _StickyMedia(cures=cures)
+    stream = _stream_with_quick_microphone_checks(media, monkeypatch)
+    record_task = asyncio.create_task(stream.record_loop())
+    try:
+        await asyncio.sleep(0.4)
+        assert media.calls == []
+        media.stuck = True
+        await _wait_until(lambda: len(media.calls) >= (4 if cures else 8), timeout=3.0)
+        assert media.calls[:4] == _REBUILD
+        if cures:
+            await asyncio.sleep(0.4)
+            assert media.calls == _REBUILD  # once was enough
+    finally:
+        stream._stop_event.set()
+        await asyncio.wait_for(record_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_a_deaf_microphone_waits_for_him_to_finish_speaking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rebuilding the pipeline cuts playback off, so it happens once he is quiet."""
+    media = _StickyMedia()
+    stream = _stream_with_quick_microphone_checks(media, monkeypatch)
+    record_task = asyncio.create_task(stream.record_loop())
+    try:
+        await asyncio.sleep(0.4)
+        stream._playback_until = time.monotonic() + 60.0
+        media.stuck = True
+        await asyncio.sleep(0.5)
+        assert media.calls == []
+        stream._playback_until = 0.0
+        await _wait_until(lambda: media.calls == _REBUILD, timeout=3.0)
+    finally:
+        stream._stop_event.set()
+        await asyncio.wait_for(record_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_speech_waits_for_a_restart_and_a_closed_stream_is_not_started_again() -> None:
+    """Audio pushed into a stopped pipeline is lost; a restart after the shutdown would leave it running."""
+    media = _StickyMedia()
+    media.push_audio_sample = MagicMock()  # type: ignore[attr-defined]
+    stream = LocalStream(MagicMock(), SimpleNamespace(media=media))
+    stream._paced_playback.append((np.zeros(160, dtype=np.float32), 16_000))
+    stream._media_restarting = True
+    assert stream._push_due_playback()
+    media.push_audio_sample.assert_not_called()  # type: ignore[attr-defined]
+    stream._media_restarting = False
+    stream._push_due_playback()
+    media.push_audio_sample.assert_called_once()  # type: ignore[attr-defined]
+
+    stream.close()
+    media.calls.clear()
+    stream._restart_media()
+    assert media.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_robot_without_a_working_microphone_is_left_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A microphone that never gave audio is missing, not stuck."""
+    media = _StickyMedia(works=False)
+    stream = _stream_with_quick_microphone_checks(media, monkeypatch)
+    record_task = asyncio.create_task(stream.record_loop())
+    try:
+        await asyncio.sleep(0.5)
+        assert media.calls == []
+    finally:
+        stream._stop_event.set()
+        await asyncio.wait_for(record_task, timeout=1.0)
+
+
 @pytest.mark.asyncio
 async def test_blocked_capture_does_not_block_event_loop_or_close() -> None:
     """A stuck SDK pull cannot starve the loop or delay bounded shutdown."""

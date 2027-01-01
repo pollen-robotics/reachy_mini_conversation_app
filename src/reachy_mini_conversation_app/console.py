@@ -142,6 +142,9 @@ BACKEND_RETRY_DELAY_SECONDS = 5.0
 CAPTURE_QUEUE_SIZE = 200  # about 2 s of 10 ms SDK frames, enough to ride out event-loop stalls
 CAPTURE_POLL_INTERVAL_SECONDS = 0.005
 CAPTURE_STOP_JOIN_TIMEOUT_SECONDS = 0.1
+MIC_CHECK_S = 10.0  # how much audio the microphone gave is counted over this
+MIC_HEALTHY_SHARE = 0.5  # a stuck pipeline gives ~6% of real time; ordinary hiccups lose under a second
+MIC_SETTLE_S = 5.0  # a restarted pipeline is not judged before this
 PLAYBACK_LEAD_SECONDS = 0.3  # SDK audio kept ahead of the speaker; bounds talk-over after an interruption
 PLAYBACK_PIECE_SECONDS = 0.1
 HYBRID_ACTIVATION_TIMEOUT_SECONDS = 10.0
@@ -192,6 +195,7 @@ class _AudioCaptureWorker:
         self._thread: threading.Thread | None = None
         self._failure_type: str | None = None
         self._dropped_frames = 0
+        self._captured_s = 0.0
         self._sequence = 0
         self._capture_epoch = 0
         self._stop_warning_logged = False
@@ -201,6 +205,12 @@ class _AudioCaptureWorker:
         """Return the number of frames dropped because the queue was full."""
         with self._state_lock:
             return self._dropped_frames
+
+    @property
+    def captured_s(self) -> float:
+        """Return how many seconds of audio the microphone has given so far."""
+        with self._state_lock:
+            return self._captured_s
 
     @property
     def failure_type(self) -> str | None:
@@ -281,6 +291,7 @@ class _AudioCaptureWorker:
                 with self._state_lock:
                     self._sequence += 1
                     sequence = self._sequence
+                    self._captured_s += len(audio_frame) / sample_rate
                 if self._diagnostics is not None and previous_capture_at is not None:
                     self._diagnostics.observe("capture_gap", captured_at - previous_capture_at)
                 previous_capture_at = captured_at
@@ -392,6 +403,9 @@ class LocalStream:
         # When the speech handed to the speaker so far ends (monotonic), on either output path.
         self._playback_until = 0.0
         self._speaker_output: SpeakerOutput | None = None
+        self._media_lock = threading.Lock()  # a restart of the sound pipeline never undoes the shutdown's stop
+        self._media_closed = False
+        self._media_restarting = False  # paced playback waits meanwhile
         self._speaker_output_factory = speaker_output_factory
         # JSON-RPC control surface (mounted at /rpc in _init_settings_ui_if_needed).
         # Notifications (conversation.turn/phase/transcript/activity) are pushed
@@ -1793,15 +1807,17 @@ class LocalStream:
 
         # Stop media pipelines FIRST before cancelling async tasks
         # This ensures clean shutdown before PortAudio cleanup
-        try:
-            self._robot.media.stop_recording()
-        except Exception as e:
-            logger.debug("Error stopping recording (may already be stopped): %s", type(e).__name__)
+        with self._media_lock:
+            self._media_closed = True
+            try:
+                self._robot.media.stop_recording()
+            except Exception as e:
+                logger.debug("Error stopping recording (may already be stopped): %s", type(e).__name__)
 
-        try:
-            self._robot.media.stop_playing()
-        except Exception as e:
-            logger.debug("Error stopping playback (may already be stopped): %s", type(e).__name__)
+            try:
+                self._robot.media.stop_playing()
+            except Exception as e:
+                logger.debug("Error stopping playback (may already be stopped): %s", type(e).__name__)
 
         speaker_output = self._speaker_output
         if speaker_output is not None:
@@ -1911,6 +1927,7 @@ class LocalStream:
             if self._audio_diagnostics is not None
             else None
         )
+        microphone_task = asyncio.create_task(self._keep_microphone_alive(capture_worker), name="microphone-health")
         logged_sample_rate = False
         try:
             while not self._stop_event.is_set():
@@ -1941,6 +1958,8 @@ class LocalStream:
                         self._audio_diagnostics.observe_input_level(_channel0_rms(audio_frame))
                     self._emit_level("user", audio_frame)
         finally:
+            microphone_task.cancel()
+            await asyncio.gather(microphone_task, return_exceptions=True)
             if diagnostics_task is not None:
                 diagnostics_task.cancel()
                 await asyncio.gather(diagnostics_task, return_exceptions=True)
@@ -1954,6 +1973,50 @@ class LocalStream:
             self._audio_diagnostics = None
             if self._capture_worker is capture_worker:
                 self._capture_worker = None
+
+    async def _keep_microphone_alive(self, capture_worker: _AudioCaptureWorker) -> None:
+        """Restart the sound pipeline when the microphone gives only a trickle of audio.
+
+        After a few USB audio hiccups the SDK's pipeline can get stuck losing ~94% of what it records (2026-12-20,
+        12-30 and 2027-01-01, for up to 2.3 hours); only rebuilding it clears that.
+        """
+        was_healthy = False  # a robot without a working microphone is left alone
+        restarted = False
+        while True:
+            captured_s, started_at = capture_worker.captured_s, time.monotonic()
+            await asyncio.sleep(MIC_CHECK_S)
+            share = (capture_worker.captured_s - captured_s) / (time.monotonic() - started_at)
+            if share >= MIC_HEALTHY_SHARE:
+                if restarted:
+                    logger.info("Microphone is back")
+                was_healthy, restarted = True, False
+                continue
+            if not was_healthy or self._paced_playback or self._playback_until > time.monotonic():
+                continue  # the restart would cut off what he is saying; the next check is soon
+            logger.error("Microphone gave only %.0f%% of its audio; restarting the sound pipeline", share * 100)
+            self._media_restarting = True
+            try:
+                await asyncio.to_thread(self._restart_media)
+            except Exception as error:
+                logger.error("Restarting the sound pipeline failed: %s", type(error).__name__)
+            finally:
+                self._media_restarting = False
+            restarted = True
+            await asyncio.sleep(MIC_SETTLE_S)
+
+    def _restart_media(self) -> None:
+        """Rebuild the SDK's sound pipeline, which recording and its own playback share."""
+        media = self._robot.media
+        sdk_playback = self._speaker_output is None
+        with self._media_lock:
+            if self._media_closed:
+                return
+            if sdk_playback:
+                media.stop_playing()
+            media.stop_recording()
+            media.start_recording()
+            if sdk_playback:
+                media.start_playing()
 
     async def _monitor_audio(self, capture_worker: _AudioCaptureWorker) -> None:
         diagnostics = self._audio_diagnostics
@@ -2003,6 +2066,8 @@ class LocalStream:
     def _push_due_playback(self) -> float | None:
         """Feed paced SDK audio while less than the lead is queued; return seconds until the next push."""
         while self._paced_playback:
+            if self._media_restarting:
+                return PLAYBACK_PIECE_SECONDS
             wait_s = self._paced_playback_until - time.monotonic() - PLAYBACK_LEAD_SECONDS
             if wait_s > 0:
                 return wait_s

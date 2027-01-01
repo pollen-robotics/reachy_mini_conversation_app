@@ -6,6 +6,7 @@ Each provider lists its devices as ``HubDevice`` and applies a provider-neutral 
 
 from __future__ import annotations
 import json
+import time
 import shutil
 import asyncio
 import hashlib
@@ -18,6 +19,9 @@ from collections.abc import Sequence
 
 
 logger = logging.getLogger(__name__)
+
+# A reading started while the request was still being spoken is used this long after it began.
+READ_AHEAD_S = 10.0
 
 
 class HomeDeviceError(RuntimeError):
@@ -275,6 +279,7 @@ class HomeDevices:
         """Use ``providers`` keyed by the ``source`` their devices carry, grouped by ``layout``."""
         self._providers = providers
         self._layout = layout or HomeLayout()
+        self._ahead: tuple[float, asyncio.Task[list[HubDevice]]] | None = None  # a reading started early
 
     @property
     def layout(self) -> HomeLayout:
@@ -285,8 +290,30 @@ class HomeDevices:
         """Use ``layout`` from now on (routines edited in the admin app)."""
         self._layout = layout
 
+    def read_ahead(self) -> None:
+        """Start reading the devices now, for a request that is still being spoken."""
+        self._drop_reading_ahead()
+        task = asyncio.create_task(self._read_devices(), name="home-devices-ahead")
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())  # devices() reads again
+        self._ahead = (time.monotonic(), task)
+
+    def _drop_reading_ahead(self) -> None:
+        if self._ahead is not None:
+            self._ahead[1].cancel()
+            self._ahead = None
+
     async def devices(self) -> list[HubDevice]:
-        """List every system's devices; a system that fails is skipped unless all fail."""
+        """List every system's devices: a reading just started ahead, used once, or else a new one."""
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None and time.monotonic() - ahead[0] <= READ_AHEAD_S:
+            try:
+                return await ahead[1]
+            except HomeDeviceError:
+                logger.info("Early device reading failed; reading again")
+        return await self._read_devices()
+
+    async def _read_devices(self) -> list[HubDevice]:
+        """Read every system's devices; a system that fails is skipped unless all fail."""
         results = await asyncio.gather(*(p.devices() for p in self._providers.values()), return_exceptions=True)
         devices: list[HubDevice] = []
         errors: list[BaseException] = []
@@ -307,12 +334,22 @@ class HomeDevices:
 
     async def apply(self, device: HubDevice, change: LightChange) -> None:
         """Change one device through its own system."""
-        await self._providers[device.source].apply(device, change)
+        try:
+            await self._providers[device.source].apply(device, change)
+        finally:
+            self._drop_reading_ahead()  # it may hold what was before this change
 
     async def trigger_scene(self, scene: HubScene) -> None:
         """Run a scene in its own system."""
-        await self._providers[scene.source].trigger_scene(scene.id)
+        try:
+            await self._providers[scene.source].trigger_scene(scene.id)
+        finally:
+            self._drop_reading_ahead()
 
     async def close(self) -> None:
         """Release every system's connections."""
+        if self._ahead is not None:
+            reading = self._ahead[1]
+            self._drop_reading_ahead()
+            await asyncio.gather(reading, return_exceptions=True)
         await asyncio.gather(*(p.close() for p in self._providers.values()), return_exceptions=True)

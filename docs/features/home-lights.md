@@ -27,6 +27,8 @@ integration) is the path that scales.
 - Brightness or warmth on its own also turns the light on. Plugs only switch on
   and off.
 - A local light command reads the device list once. Every target in that command uses the same list. The next request reads the hub again.
+  The reading starts when he begins listening (`HomeDevices.read_ahead`), so it is usually in when the command is
+  understood. It is used once, for up to 10 s (`READ_AHEAD_S`), and dropped if anything changed a light meanwhile.
 - "What's on?" asks the hub for current states.
 - Names come from the IKEA app. They match without case or accents. A name
   that matches nothing returns the available rooms and names so Gemini can retry.
